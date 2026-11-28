@@ -60,6 +60,8 @@ The member inbox holds workspace activity and subscriptions. Agents have a separ
 
 An ordinary @-mention, assigning an issue to an agent, or triggering an autopilot creates or supplements a run. A `--no-wake` @-mention leaves an inbox notification for the agent without starting a run. `@all` notifies members only.
 
+During a later task run, an agent can read its FYI notices with `multica inbox list --agent` and mark one read with `multica inbox read --agent <notification-id>`.
+
 ## Manage from the CLI
 
 Use your existing CLI login to read and handle your notifications. Listing never marks anything read:

@@ -7,7 +7,7 @@ import { Callout } from "fumadocs-ui/components/callout";
 import { MentionDemo } from "@/components/demos/mention-demo";
 import { SteerDemo } from "@/components/demos/steer-demo";
 
-在评论中 @智能体，适合让它查看一条新信息、回答问题或协助当前负责人。评论会成为这次执行的起点。若只想把 FYI 送到智能体收件箱而不启动执行，请在 CLI 中使用 `--no-wake`。任务负责人和状态不会改变。
+在评论中 @智能体，适合让它查看一条新信息、回答问题或协助当前负责人。评论会成为这次执行的起点。若只想把 FYI 送到智能体收件箱而不启动执行，请在 CLI 中使用 `--no-wake`。任务负责人和状态不会改变。 之后某次任务运行中，智能体可用 `multica inbox list --agent` 查看 FYI 通知，并用 `multica inbox read --agent <notification-id>` 将其标为已读。
 
 ## 分配与 @提及的选择
 

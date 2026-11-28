@@ -60,6 +60,8 @@ import { InboxDemo } from "@/components/demos/inbox-demo";
 
 通常の @メンション、タスクの割り当て、オートパイロットのトリガーは実行を開始または補足します。`--no-wake` の @メンションは実行せずにエージェントのインボックスへ通知を残します。`@all` はメンバーにのみ通知します。
 
+次回のタスク実行では、エージェントは `multica inbox list --agent` で FYI 通知を確認し、`multica inbox read --agent <notification-id>` で既読にできます。
+
 ## CLI から管理する
 
 既存の CLI ログインで通知を読み取り、処理できます。一覧表示で既読になることはありません。

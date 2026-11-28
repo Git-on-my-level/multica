@@ -487,6 +487,13 @@ func (s *IssueWakeupService) save(ctx context.Context, issueID, member, source, 
 	if err = s.authorize(ctx, q, issue.WorkspaceID, member, agent); err != nil {
 		return out, err
 	}
+	if len(condition) > 0 {
+		if err = checkWakeupConditionAccess(ctx, tx, q, issue.WorkspaceID, member, agent.OwnerID, condition); errors.Is(err, errWakeupConditionHidden) {
+			return out, badCondition("the other issue does not exist or is not visible to both the requester and the agent owner")
+		} else if err != nil {
+			return out, err
+		}
+	}
 	filterAgent, err := wakeupUUID(in.FilterAgentID)
 	if err != nil {
 		return out, err

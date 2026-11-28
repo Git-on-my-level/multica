@@ -7,7 +7,7 @@ import { Callout } from "fumadocs-ui/components/callout";
 import { MentionDemo } from "@/components/demos/mention-demo";
 import { SteerDemo } from "@/components/demos/steer-demo";
 
-新しい情報を確認してほしい、質問に答えてほしい、現在の担当者を手伝ってほしいときは、コメントでエージェントを @メンションします。そのコメントが実行の起点になります。実行せず FYI だけをエージェントの受信箱に届けるには、CLI で `--no-wake` を使います。タスクの担当者とステータスは変わりません。
+新しい情報を確認してほしい、質問に答えてほしい、現在の担当者を手伝ってほしいときは、コメントでエージェントを @メンションします。そのコメントが実行の起点になります。実行せず FYI だけをエージェントの受信箱に届けるには、CLI で `--no-wake` を使います。タスクの担当者とステータスは変わりません。 次回のタスク実行では、エージェントは `multica inbox list --agent` で FYI 通知を確認し、`multica inbox read --agent <notification-id>` で既読にできます。
 
 ## 割り当てと @メンションの使い分け
 

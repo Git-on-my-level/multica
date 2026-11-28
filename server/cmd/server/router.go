@@ -2722,7 +2722,15 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				r.Post("/{id}/reject", h.RejectAppRequest)
 			})
 
-			// Inbox. Every handler here calls requireInboxOwnerAccess;
+			// Agent-owned mention notices are available only to the active
+			// task token that names the recipient agent.
+			r.Route("/api/agent/inbox", func(r chi.Router) {
+				r.Get("/", h.ListAgentInbox)
+				r.Get("/unread-count", h.CountAgentInbox)
+				r.Post("/{id}/read", h.MarkAgentInboxRead)
+			})
+
+			// Runtime owner's member inbox. Every handler here calls requireInboxOwnerAccess;
 			// TestEveryInboxRouteDeniesMachineCredentialsWithoutOwnerTrigger
 			// walks these routes and fails on one that skips it.
 			r.Route("/api/inbox", func(r chi.Router) {

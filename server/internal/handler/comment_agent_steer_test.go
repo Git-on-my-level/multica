@@ -58,6 +58,25 @@ func steeredAgent(created CommentResponse, agentID string) bool {
 	return ok && outcome.Status == DispatchSteered
 }
 
+func TestMemberMentionRespectsExplicitAfterRunChoice(t *testing.T) {
+	f := newSupplementFixture(t, "claude", "running", true)
+	content := agentMention("Target", f.agentID) + " continue after this run"
+	req := newRequest(http.MethodPost, "/api/issues/"+f.issueID+"/comments", map[string]any{
+		"content": content, "steer_task_ids": []string{},
+	})
+	var created CommentResponse
+	testutil.Call(t, testHandler.CreateComment, withURLParam(req, "id", f.issueID)).Want(http.StatusCreated).JSON(&created)
+	if steeredAgent(created, f.agentID) {
+		t.Fatal("explicit after-run choice was steered into the active turn")
+	}
+	if got := dbfx.Count(t, `SELECT count(*) FROM task_supplement WHERE comment_id=$1`, created.ID); got != 0 {
+		t.Fatalf("after-run mention created %d supplements", got)
+	}
+	if got := dbfx.Count(t, `SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND status='queued' AND trigger_comment_id=$3`, f.issueID, f.agentID, created.ID); got != 1 {
+		t.Fatalf("after-run mention queued %d follow-up tasks, want 1", got)
+	}
+}
+
 func TestAgentCommentSteersAnAgentItMayInvoke(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

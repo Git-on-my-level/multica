@@ -7,7 +7,7 @@ import { Callout } from "fumadocs-ui/components/callout";
 import { MentionDemo } from "@/components/demos/mention-demo";
 import { SteerDemo } from "@/components/demos/steer-demo";
 
-@-mention an agent in a comment when you want it to look at new information, answer a question, or help the current assignee. The comment becomes the starting point for the run; use `--no-wake` from the CLI for an FYI that should only reach the agent's inbox. The issue's assignee and status stay unchanged.
+@-mention an agent in a comment when you want it to look at new information, answer a question, or help the current assignee. The comment becomes the starting point for the run; use `--no-wake` from the CLI for an FYI that should only reach the agent's inbox. The issue's assignee and status stay unchanged. In a later run, the agent can read FYIs with `multica inbox list --agent` and mark one read with `multica inbox read --agent <notification-id>`.
 
 ## Assigning vs. @-mentioning
 

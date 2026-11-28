@@ -60,6 +60,8 @@ La boîte de réception des membres rassemble l'activité de l'espace de travail
 
 Une @mention ordinaire, l'assignation d'une tâche à un agent ou le déclenchement d'une automatisation démarre ou complète une exécution. Une @mention avec `--no-wake` laisse une notification dans la boîte de réception de l'agent sans démarrer d'exécution. `@all` ne notifie que les membres.
 
+Lors d’une exécution ultérieure, l’agent peut consulter ses FYI avec `multica inbox list --agent` et marquer une notification comme lue avec `multica inbox read --agent <notification-id>`.
+
 ## Gérer depuis le CLI
 
 Utilisez votre connexion CLI existante pour lire et traiter vos notifications. Lister ne marque rien comme lu :

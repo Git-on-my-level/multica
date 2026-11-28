@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
@@ -26,6 +27,8 @@ const (
 	conditionPollInterval     = 30 * time.Second
 	conditionDiagnosticPrefix = "Condition pending: "
 )
+
+var errWakeupConditionHidden = errors.New("wakeup condition issue is not visible")
 
 // WakeupCondition is a structured predicate the platform evaluates itself, so
 // a rule only wakes its agent when the predicate becomes true. It compares
@@ -68,7 +71,7 @@ var (
 )
 
 func conditionDiagnostic(err error) bool {
-	return errors.Is(err, errPRSnapshotsUnavailable) || errors.Is(err, errPRNotLinked) || errors.Is(err, errPRSnapshotPending) || errors.Is(err, errPRConflictsUnsupported)
+	return errors.Is(err, errPRSnapshotsUnavailable) || errors.Is(err, errPRNotLinked) || errors.Is(err, errPRSnapshotPending) || errors.Is(err, errPRConflictsUnsupported) || errors.Is(err, errWakeupConditionHidden)
 }
 
 func badCondition(msg string) error {
@@ -233,6 +236,42 @@ func validateCondition(ctx context.Context, tx pgx.Tx, issue db.Issue, raw json.
 	}
 	normalized, _ := json.Marshal(out)
 	return normalized, events, nil
+}
+
+// checkWakeupConditionAccess ensures a run can only observe another issue's
+// private state when both the wakeup creator and the target agent's owner can
+// see that project. Read only project_id here; the condition evaluator reads
+// the actual state later, after this check has passed.
+func checkWakeupConditionAccess(ctx context.Context, rows interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, q *db.Queries, workspaceID, requesterID, agentOwnerID pgtype.UUID, raw []byte) error {
+	var c WakeupCondition
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil // Let validateCondition return the input error on save.
+	}
+	if c.Type != "other_issue_changes" {
+		return nil
+	}
+	issueID, err := util.ParseUUID(c.IssueID)
+	if err != nil {
+		return nil // Let validateCondition return the input error on save.
+	}
+	var projectID pgtype.UUID
+	err = rows.QueryRow(ctx, "SELECT project_id FROM issue WHERE workspace_id=$1 AND id=$2", workspaceID, issueID).Scan(&projectID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errWakeupConditionHidden
+	}
+	if err != nil {
+		return err
+	}
+	hidden, err := projectaccess.ForPrincipals(ctx, q, workspaceID, requesterID, agentOwnerID)
+	if err != nil {
+		return fmt.Errorf("resolve wakeup condition project access: %w", err)
+	}
+	if !hidden.CanSeeProject(projectID) {
+		return errWakeupConditionHidden
+	}
+	return nil
 }
 
 // evaluateCondition reports whether the predicate holds, a fingerprint of the
@@ -530,11 +569,33 @@ func (s *IssueWakeupService) pollCondition(ctx context.Context, tx pgx.Tx, q *db
 	if !hinted && w.NextFireAt.Valid && w.NextFireAt.Time.After(now) {
 		return w.NextFireAt, nil
 	}
-	met, fingerprint, observed, err := s.evaluateCondition(ctx, tx, q, w)
-	if err != nil && !conditionDiagnostic(err) {
+	var c WakeupCondition
+	if err := json.Unmarshal(w.Condition, &c); err != nil {
 		return w.NextFireAt, err
 	}
-	if err = saveConditionDiagnostic(ctx, q, w, err); err != nil {
+	var met bool
+	var fingerprint string
+	var observed map[string]any
+	var diagnostic error
+	if c.Type == "other_issue_changes" {
+		agent, err := q.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{ID: w.AgentID, WorkspaceID: w.WorkspaceID})
+		if err != nil {
+			return w.NextFireAt, err
+		}
+		if err := checkWakeupConditionAccess(ctx, tx, q, w.WorkspaceID, w.CreatedBy, agent.OwnerID, w.Condition); err != nil {
+			if !errors.Is(err, errWakeupConditionHidden) {
+				return w.NextFireAt, err
+			}
+			diagnostic = errWakeupConditionHidden
+		}
+	}
+	if diagnostic == nil {
+		met, fingerprint, observed, diagnostic = s.evaluateCondition(ctx, tx, q, w)
+	}
+	if diagnostic != nil && !conditionDiagnostic(diagnostic) {
+		return w.NextFireAt, diagnostic
+	}
+	if err := saveConditionDiagnostic(ctx, q, w, diagnostic); err != nil {
 		return w.NextFireAt, err
 	}
 	// condition_state dedups a satisfied predicate; each new satisfaction

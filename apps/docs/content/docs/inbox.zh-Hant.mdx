@@ -60,6 +60,8 @@ import { InboxDemo } from "@/components/demos/inbox-demo";
 
 一般 @提及、將任務分配給 AI 代理或觸發自動化會啟動或補充執行。`--no-wake` @提及會在不執行的情況下，為 AI 代理收件匣留下一則通知。`@all` 也只通知成員。
 
+之後某次任務執行中，AI 代理可用 `multica inbox list --agent` 查看 FYI 通知，並用 `multica inbox read --agent <notification-id>` 將其標為已讀。
+
 ## 用 CLI 管理
 
 沿用現有 CLI 登入讀取和處理通知。列出通知不會將其標為已讀：

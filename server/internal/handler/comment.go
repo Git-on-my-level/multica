@@ -1779,9 +1779,12 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 	// always a normal trigger. A member's explicit skill selection is the
 	// same: the text-only channel cannot invoke a skill, so the comment
 	// needs a turn of its own.
-	steer := commentSteerRequest{TaskIDs: steerTaskIDs, All: req.Steer}
+	// When the field is present, the client sent an explicit per-recipient
+	// choice (including an empty list for "start after this run"). Older and
+	// CLI clients omit it, so direct mentions keep the default auto-steer.
+	steer := commentSteerRequest{TaskIDs: steerTaskIDs, All: req.Steer, DisableAutoMentionSteer: req.SteerTaskIDs != nil}
 	if len(attachmentIDs) > 0 || (authorType == "member" && strings.Contains(req.Content, "](slash://skill/")) {
-		steer = commentSteerRequest{}
+		steer = commentSteerRequest{DisableAutoMentionSteer: true}
 	}
 
 	// sourceTaskID captures the agent's currently-executing task when it posts
@@ -2059,9 +2062,10 @@ func (h *Handler) triggerTasksForComment(ctx context.Context, issue db.Issue, co
 	}
 	triggers, targets := h.computeCommentAgentTriggers(ctx, issue, comment.Content, parentComment, actorType, actorID, computeOpts)
 	triggers = filterSuppressedCommentAgentTriggers(triggers, suppressAgentIDs)
-	if mentionsAgent {
-		// An ordinary @mention should reach an already-running turn the same
-		// way as --steer, instead of scheduling a full follow-up run.
+	if mentionsAgent && !steer.DisableAutoMentionSteer {
+		// Direct CLI and older-client mentions steer by default. New web/desktop
+		// clients send their per-recipient steer_task_ids choice, so an explicit
+		// after_run choice and text-only restrictions remain authoritative.
 		steer.All = true
 	}
 	h.noteBlockedRuntimeTargets(ctx, issue, targets)

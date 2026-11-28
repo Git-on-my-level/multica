@@ -7,7 +7,7 @@ import { Callout } from "fumadocs-ui/components/callout";
 import { MentionDemo } from "@/components/demos/mention-demo";
 import { SteerDemo } from "@/components/demos/steer-demo";
 
-在評論中 @ AI 代理，適合讓它檢視新資訊、回答問題或協助目前負責人。評論會成為這次執行的起點。若只想把 FYI 送到 AI 代理收件匣而不啟動執行，請在 CLI 使用 `--no-wake`。任務負責人和狀態都不會改變。
+在評論中 @ AI 代理，適合讓它檢視新資訊、回答問題或協助目前負責人。評論會成為這次執行的起點。若只想把 FYI 送到 AI 代理收件匣而不啟動執行，請在 CLI 使用 `--no-wake`。任務負責人和狀態都不會改變。 之後某次任務執行中，AI 代理可用 `multica inbox list --agent` 查看 FYI 通知，並用 `multica inbox read --agent <notification-id>` 將其標為已讀。
 
 ## 分配與 @提及的選擇
 

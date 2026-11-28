@@ -474,6 +474,40 @@ func TestInboxCount(t *testing.T) {
 	}
 }
 
+func TestAgentInboxCommandsUseAgentRoutes(t *testing.T) {
+	requests := fakeInboxServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"GET /api/agent/inbox":                          reply(`[]`),
+		"GET /api/agent/inbox/unread-count":             reply(`{"count":1}`),
+		"POST /api/agent/inbox/" + inboxItemA + "/read": reply(`{"count":1}`),
+	})
+	if _, err := runInboxCommand(t, registerInboxListFlags, runInboxList, nil, map[string]string{"agent": "true", "output": "json"}); err != nil {
+		t.Fatalf("list agent inbox: %v", err)
+	}
+	registerAgentCountFlags := func(cmd *cobra.Command) {
+		registerInboxOutputFlag(cmd)
+		cmd.Flags().Bool("agent", false, "current agent inbox")
+	}
+	if _, err := runInboxCommand(t, registerAgentCountFlags, runInboxCount, nil, map[string]string{"agent": "true", "output": "json"}); err != nil {
+		t.Fatalf("count agent inbox: %v", err)
+	}
+	if _, err := runInboxCommand(t, registerInboxReadFlags, runInboxRead, []string{inboxItemA}, map[string]string{"agent": "true", "output": "json"}); err != nil {
+		t.Fatalf("read agent inbox item: %v", err)
+	}
+	want := []string{
+		"GET /api/agent/inbox",
+		"GET /api/agent/inbox/unread-count",
+		"POST /api/agent/inbox/" + inboxItemA + "/read",
+	}
+	if len(*requests) != len(want) {
+		t.Fatalf("agent inbox requests = %v, want %v", *requests, want)
+	}
+	for i, request := range *requests {
+		if got := request.method + " " + request.uri; got != want[i] {
+			t.Errorf("request %d = %q, want %q", i, got, want[i])
+		}
+	}
+}
+
 func TestInboxCommandsRegisteredWithoutDelete(t *testing.T) {
 	for _, name := range []string{"list", "count", "read", "unread", "archive", "unarchive", "snooze", "unsnooze"} {
 		cmd, _, err := rootCmd.Find([]string{"inbox", name})

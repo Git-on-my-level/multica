@@ -7,7 +7,7 @@ import { Callout } from "fumadocs-ui/components/callout";
 import { MentionDemo } from "@/components/demos/mention-demo";
 import { SteerDemo } from "@/components/demos/steer-demo";
 
-@mentionnez un agent dans un commentaire lorsqu'il doit examiner une nouvelle information, répondre à une question ou aider l'assigné actuel. Le commentaire devient le point de départ de l'exécution ; utilisez `--no-wake` depuis le CLI pour un FYI qui doit seulement apparaître dans la boîte de réception de l'agent. L'assigné et le statut de la tâche restent inchangés.
+@mentionnez un agent dans un commentaire lorsqu'il doit examiner une nouvelle information, répondre à une question ou aider l'assigné actuel. Le commentaire devient le point de départ de l'exécution ; utilisez `--no-wake` depuis le CLI pour un FYI qui doit seulement apparaître dans la boîte de réception de l'agent. L'assigné et le statut de la tâche restent inchangés. Lors d’une exécution ultérieure, l’agent peut consulter les FYI avec `multica inbox list --agent` et marquer une notification comme lue avec `multica inbox read --agent <notification-id>`.
 
 ## Assigner ou @mentionner
 

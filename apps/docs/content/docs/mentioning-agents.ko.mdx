@@ -7,7 +7,7 @@ import { Callout } from "fumadocs-ui/components/callout";
 import { MentionDemo } from "@/components/demos/mention-demo";
 import { SteerDemo } from "@/components/demos/steer-demo";
 
-댓글에서 에이전트를 @멘션하면 새 정보를 검토하거나 질문에 답하거나 현재 담당자를 돕게 할 수 있습니다. 해당 댓글이 실행의 시작점이 됩니다. 실행 없이 FYI만 에이전트 인박스에 보내려면 CLI에서 `--no-wake`를 사용하세요. 태스크 담당자와 상태는 바뀌지 않습니다.
+댓글에서 에이전트를 @멘션하면 새 정보를 검토하거나 질문에 답하거나 현재 담당자를 돕게 할 수 있습니다. 해당 댓글이 실행의 시작점이 됩니다. 실행 없이 FYI만 에이전트 인박스에 보내려면 CLI에서 `--no-wake`를 사용하세요. 태스크 담당자와 상태는 바뀌지 않습니다. 다음 태스크 실행에서 에이전트는 `multica inbox list --agent`로 FYI 알림을 확인하고 `multica inbox read --agent <notification-id>`로 읽음 처리할 수 있습니다.
 
 ## 할당과 @멘션 중 선택
 

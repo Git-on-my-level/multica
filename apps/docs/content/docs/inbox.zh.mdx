@@ -60,6 +60,8 @@ import { InboxDemo } from "@/components/demos/inbox-demo";
 
 普通 @提及、将任务分配给智能体或触发自动化会启动或补充运行。`--no-wake` @提及会在不运行的情况下给智能体收件箱留下一条通知。`@all` 也只通知成员。
 
+之后某次任务运行中，智能体可用 `multica inbox list --agent` 查看 FYI 通知，并用 `multica inbox read --agent <notification-id>` 将其标为已读。
+
 ## 用 CLI 管理
 
 复用现有 CLI 登录读取和处理通知。列出通知不会将其标为已读：
