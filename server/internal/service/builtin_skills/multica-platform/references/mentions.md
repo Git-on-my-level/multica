@@ -257,6 +257,11 @@ multica issue comment add <issue-id> \
   --content '[@Agent](mention://agent/<agent-id>) FYI, rollout is next week.' --no-wake
 ```
 
+In a later agent task, read these notices with `multica inbox list --agent` and
+mark an individual notice read with `multica inbox read --agent <notification-id>`.
+Both commands require the current agent task token and never read the runtime
+owner's member inbox.
+
 For a deliberate correction or new instruction to a particular run, you can
 still select it explicitly:
 
