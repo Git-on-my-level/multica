@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -134,8 +135,9 @@ func TestWakeupOtherIssueChangesChecksProjectAccessOnSaveAndPoll(t *testing.T) {
 }
 
 func TestWakeupOtherIssueChangesRequiresBothPrincipalsForPrivateProjects(t *testing.T) {
-	f, _, _, agent := conditionFixture(t)
-	agentOwner := f.member(t, "condition agent owner")
+	f, agentCreator := newPrincipalFixture(t)
+	agentOwner := f.member(t, fmt.Sprintf("condition-agent-owner-%d", time.Now().UnixNano()))
+	agent := f.privateAgentOwnedBy(t, agentCreator, "wake condition access")
 	f.Exec(t, "UPDATE agent_runtime SET owner_id=$2 WHERE id=(SELECT runtime_id FROM agent WHERE id=$1)", agent, agentOwner)
 	f.Exec(t, "UPDATE agent SET owner_id=$2 WHERE id=$1", agent, agentOwner)
 	invocableByWorkspace(t, f, agent)
