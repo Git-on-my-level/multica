@@ -136,12 +136,16 @@ multica issue wakeup create OPS-56 --event comment.created \
 
 # 태스크가 검토 중이 될 때까지 기다리기
 multica issue wakeup create OPS-56 --until-status in_review --instruction "결과물을 확인하고 정리"
+
+# 다른 태스크의 변경을 기다리고, 최대 3일 후에 종료
+multica issue wakeup create OPS-56 --until-issue-change OPS-49 \
+  --expires-in 72h --on-timeout wake --instruction "배포 업데이트를 확인하고 계속 진행"
 ```
 
 - **시간**: `--kind at`에 `--after 10m` 또는 `--at <RFC3339 시간>`. `--kind every --every 1h`는 고정 간격(최소 1분). `--kind cron --cron "<5개 필드 표현식>"`에는 `--timezone`을 붙입니다(기본 UTC).
 - **이벤트**: `--event` 뒤에 이벤트 이름을 쉼표로 구분해 씁니다. `multica issue wakeup events`가 모든 이벤트와 필터를 보여 줍니다. `--mode continuous`는 반복 깨우기로 만듭니다.
-- **조건**: `--until-status`, `--until-assignee`, `--until-label`, `--until-property`, `--until-children-done [--stage N]`, `--until-pr checks|merged|conflicts`, `--until-issue <태스크> --until-issue-state done|ended|in_review|blocked`. 깨우기 하나에 `--until-*`는 하나만 쓸 수 있고 `--event`와 함께 쓸 수 없습니다.
-- **끝내는 방법**: CLI는 대기 기한을 자동으로 붙이지 않습니다. `--expires-in 72h`나 `--expires-at <RFC3339 시간>`으로 끝을 정하세요. `--on-timeout wake`를 붙이면 이벤트 규칙이 기한이 되었을 때 한 번 더 깨웁니다. `--max-fires N`(1–1000)은 반복 규칙의 실행 횟수에 상한을 둡니다.
+- **조건**: `--until-status`, `--until-assignee`, `--until-label`, `--until-property`, `--until-children-done [--stage N]`, `--until-pr checks|merged|conflicts`, `--until-issue <태스크> --until-issue-state done|ended|in_review|blocked`, `--until-issue-change <태스크>`. 마지막 옵션은 다른 태스크의 상태, current_state 기록, 현재 담당자의 댓글을 감시합니다. 서버가 30초마다 확인하고 변경이 생긴 뒤에만 깨웁니다. 깨우기 하나에 `--until-*`는 하나만 쓸 수 있고 `--event`와 함께 쓸 수 없습니다.
+- **끝내는 방법과 제한**: CLI는 대기 기한을 자동으로 붙이지 않습니다. `--expires-in 72h`나 `--expires-at <RFC3339 시간>`으로 끝을 정하세요. `--on-timeout wake`를 붙이면 이벤트 규칙이 기한이 되었을 때 한 번 더 깨웁니다. 타이머만으로 실행되는 깨우기는 같은 에이전트와 태스크마다 2시간에 한 번으로 제한되며, 깨울 태스크가 차단된 동안에는 미뤄집니다. 반복 타이머 대신 변경 조건을 쓰고 기한을 예비 수단으로 두세요. `--max-fires N`(1–1000)은 반복 규칙의 실행 횟수에 상한을 둡니다.
 - **답이 남는 곳**: `--parent <댓글 ID>`를 붙이면 깨운 뒤의 답글이 원래 스레드에 남습니다.
 
 기존 규칙 관리:

@@ -7,7 +7,7 @@ import { Callout } from "fumadocs-ui/components/callout";
 import { MentionDemo } from "@/components/demos/mention-demo";
 import { SteerDemo } from "@/components/demos/steer-demo";
 
-@-mention an agent in a comment when you want it to look at a new piece of information, answer a question, or help the current assignee. The comment becomes the starting point for the run; the issue's assignee and status stay unchanged.
+@-mention an agent in a comment when you want it to look at new information, answer a question, or help the current assignee. The comment becomes the starting point for the run; use `--no-wake` from the CLI for an FYI that should only reach the agent's inbox. The issue's assignee and status stay unchanged.
 
 ## Assigning vs. @-mentioning
 
@@ -71,21 +71,27 @@ After you send, the comment shows "Waiting for … to read it", which changes to
 
 ## Coalescing consecutive comments
 
-When the same agent already has a waiting run on the issue, new comments merge into that pending run and are handled together when it starts. If the agent is already running, each comment is handled the way you chose in the comment box; see the previous section. You can keep adding information without waiting for the agent to reply.
+When an explicitly mentioned agent already has a queued run on the same issue, the comment merges into that run even if it is in another thread. If the agent is already running on the issue, the mention is added to that turn when it accepts supplements; otherwise it follows the normal queue path. You can keep adding information without starting a separate full run for every comment.
 
 When one comment @-mentions several different agents, each agent gets its own run; multiple mentions resolving to the same agent keep only one.
 
 ## Comments that don't trigger agents
 
-There are two ways:
+There are three ways:
 
 - Start the comment with `/note`: it's posted as a note between members and triggers no agent.
+- Use `--no-wake` with `multica issue comment add` to put an FYI mention in the agent's inbox without starting or steering a run:
+
+  ```bash
+  multica issue comment add OPS-56 --content '[@Agent](mention://agent/<agent-id>) FYI, rollout is next week.' --no-wake
+  ```
+
 - Use `@all`: it notifies every workspace member and switches off this comment's automatic trigger for the assignee.
 
 If the trigger preview still lists an agent, untick it before sending.
 
 <Callout type="info">
-`@all` does not include agents. Agents have no inbox; to put one to work, @-mention it explicitly, reply in its discussion, or assign the issue to it.
+`@all` does not include agents. Use `--no-wake` for an inbox FYI or a regular @-mention when you want the agent to act.
 </Callout>
 
 ## Access restrictions

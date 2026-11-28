@@ -73,7 +73,7 @@ func TestAgentCommentSteersAnAgentItMayInvoke(t *testing.T) {
 		{name: "steer resolves the running turn", wantSteered: true, body: func(f agentSteerFixture) map[string]any {
 			return map[string]any{"content": agentMention("Target", f.agentID) + " only fix web", "steer": true}
 		}},
-		{name: "no steer intent keeps the normal trigger", body: func(f agentSteerFixture) map[string]any {
+		{name: "mention automatically steers the running turn", wantSteered: true, body: func(f agentSteerFixture) map[string]any {
 			return map[string]any{"content": agentMention("Target", f.agentID) + " only fix web"}
 		}},
 		{name: "chain that may not invoke the target", noOriginator: true, body: func(f agentSteerFixture) map[string]any {

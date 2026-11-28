@@ -28,6 +28,23 @@ var ErrWakeupForbidden = errors.New("wakeup permission denied")
 // transactional capture into matching receipts, including non-HTTP writers.
 var WakeupEventTypes = eventcontract.WakeupTypes
 
+const (
+	timerOnlyWakeupInterval = 2 * time.Hour
+	wakeupBlockedRetry      = 30 * time.Second
+)
+
+func timerOnlyWakeupReceipts(receipts []db.IssueWakeupReceipt) bool {
+	if len(receipts) == 0 {
+		return false
+	}
+	for _, receipt := range receipts {
+		if receipt.EventType != "time.due" {
+			return false
+		}
+	}
+	return true
+}
+
 type WakeupInput struct {
 	AgentID         string     `json:"agent_id"`
 	Instruction     string     `json:"instruction"`
@@ -1247,6 +1264,26 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 		ids = append(ids, r.ID)
 		manual = manual && r.EventType == wakeupManualEventType
 	}
+	timerOnly := !manual && timerOnlyWakeupReceipts(receipts)
+	if timerOnly && !timedOut {
+		if issue.Status == "blocked" {
+			retryAt := now.Add(wakeupBlockedRetry)
+			if w.ExpiresAt.Valid && w.ExpiresAt.Time.Before(retryAt) {
+				retryAt = w.ExpiresAt.Time
+			}
+			if w.Kind == "at" {
+				enabled = true
+			}
+			next = pgtype.Timestamptz{Time: retryAt, Valid: true}
+			if err = q.AdvanceIssueWakeup(ctx, db.AdvanceIssueWakeupParams{ID: w.ID, Enabled: enabled, NextFireAt: next}); err != nil {
+				return err
+			}
+			slog.InfoContext(ctx, "issue wakeup deferred", "action", "deferred", "reason", "issue_blocked",
+				"wakeup_id", util.UUIDToString(w.ID), "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(w.AgentID),
+				"retry_at", retryAt.UTC().Format(time.RFC3339Nano))
+			return commit()
+		}
+	}
 	if w.Mode == "once" {
 		enabled = false
 		next = pgtype.Timestamptz{}
@@ -1297,6 +1334,58 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 			return commit()
 		}
 	}
+	if !taskExists && timerOnly {
+		if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('issue-wakeup-timer:' || $1::text || ':' || $2::text, 0))", w.AgentID, issue.ID); err != nil {
+			return err
+		}
+		var lastTimer pgtype.Timestamptz
+		err = tx.QueryRow(ctx, `SELECT max(t.created_at) FROM agent_task_queue t
+			WHERE t.issue_id=$1 AND t.agent_id=$2 AND t.created_at>now()-interval '2 hours'
+			AND (
+				t.context->>'wakeup_timer_only'='true'
+				OR (
+					t.context->>'wakeup_id' IS NOT NULL
+					AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(t.context->'wakeup_evidence'->'facts')='array' THEN t.context->'wakeup_evidence'->'facts' ELSE '[]'::jsonb END) f WHERE f->>'event_type'='time.due')
+					AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(t.context->'wakeup_evidence'->'facts')='array' THEN t.context->'wakeup_evidence'->'facts' ELSE '[]'::jsonb END) f WHERE f->>'event_type'<>'time.due')
+				)
+			)`, issue.ID, w.AgentID).Scan(&lastTimer)
+		if err != nil {
+			return err
+		}
+		if lastTimer.Valid {
+			retryAt := lastTimer.Time.Add(timerOnlyWakeupInterval)
+			if timedOut || (w.ExpiresAt.Valid && !w.ExpiresAt.Time.After(now)) {
+				if err = q.DiscardWakeupReceipts(ctx, w.ID); err != nil {
+					return err
+				}
+				if err = q.AdvanceIssueWakeup(ctx, db.AdvanceIssueWakeupParams{ID: w.ID, Enabled: false, LastTaskID: w.LastTaskID}); err != nil {
+					return err
+				}
+				if timedOut {
+					if err = markTimedOut(); err != nil {
+						return err
+					}
+				}
+				slog.InfoContext(ctx, "issue wakeup dropped", "action", "dropped", "reason", "timer_only_rate_limit_deadline",
+					"wakeup_id", util.UUIDToString(w.ID), "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(w.AgentID))
+				return commit()
+			}
+			if w.ExpiresAt.Valid && w.ExpiresAt.Time.Before(retryAt) {
+				retryAt = w.ExpiresAt.Time
+			}
+			if w.Kind == "at" {
+				enabled = true
+			}
+			next = pgtype.Timestamptz{Time: retryAt, Valid: true}
+			if err = q.AdvanceIssueWakeup(ctx, db.AdvanceIssueWakeupParams{ID: w.ID, Enabled: enabled, NextFireAt: next}); err != nil {
+				return err
+			}
+			slog.InfoContext(ctx, "issue wakeup deferred", "action", "deferred", "reason", "timer_only_rate_limit",
+				"wakeup_id", util.UUIDToString(w.ID), "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(w.AgentID),
+				"retry_at", retryAt.UTC().Format(time.RFC3339Nano), "limit_seconds", int(timerOnlyWakeupInterval.Seconds()))
+			return commit()
+		}
+	}
 	var chain []string
 	if !taskExists {
 		var loop bool
@@ -1334,7 +1423,7 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 	}
 	noteText, evidence := mergeWakeupEvidence(w, task, receipts)
 	if taskExists {
-		task, err = q.ReplaceWakeupEvidence(ctx, db.ReplaceWakeupEvidenceParams{ID: task.ID, HandoffNote: pgtype.Text{String: noteText, Valid: true}, WakeupEvidence: evidence})
+		task, err = q.ReplaceWakeupEvidence(ctx, db.ReplaceWakeupEvidenceParams{ID: task.ID, HandoffNote: pgtype.Text{String: noteText, Valid: true}, WakeupEvidence: evidence, TimerOnly: timerOnly})
 	} else {
 		if err = guardIssueNotInTriage(ctx, q, issue.ID, OriginNamed); err != nil {
 			return err
@@ -1353,7 +1442,7 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 				squadID = squad.ID
 			}
 		}
-		contextJSON, _ := json.Marshal(map[string]any{"wakeup_id": util.UUIDToString(w.ID), "wakeup_revision": w.Revision, "wakeup_evidence": evidence, "wakeup_chain": chain})
+		contextJSON, _ := json.Marshal(map[string]any{"wakeup_id": util.UUIDToString(w.ID), "wakeup_revision": w.Revision, "wakeup_evidence": evidence, "wakeup_chain": chain, "wakeup_timer_only": timerOnly})
 		task, err = q.CreateWakeupTask(ctx, db.CreateWakeupTaskParams{ID: dbid.NewV7(), AgentID: w.AgentID, RuntimeID: agent.RuntimeID, IssueID: w.IssueID, Priority: priorityToInt(issue.Priority), TriggerCommentID: w.ParentCommentID, TriggerSummary: pgtype.Text{String: "Wakeup: " + truncateForSummary(w.Instruction, 160), Valid: true}, HandoffNote: pgtype.Text{String: noteText, Valid: true}, IsLeaderTask: pgtype.Bool{Bool: squadID.Valid, Valid: true}, SquadID: squadID, OriginatorUserID: w.CreatedBy, AccountableUserID: w.CreatedBy, OriginatorSource: pgtype.Text{String: "trigger_owner", Valid: true}, TriggerEvidenceKind: pgtype.Text{String: "issue_wakeup", Valid: true}, TriggerEvidenceRefID: w.ID, DelegatedFromTaskID: w.SourceTaskID, WakeupContext: contextJSON, RuntimeMcpOverlay: overlay.Overlay, RuntimeConnectedApps: overlay.ConnectedApps})
 	}
 	if err != nil {

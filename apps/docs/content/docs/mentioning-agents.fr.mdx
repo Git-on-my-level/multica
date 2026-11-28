@@ -7,7 +7,7 @@ import { Callout } from "fumadocs-ui/components/callout";
 import { MentionDemo } from "@/components/demos/mention-demo";
 import { SteerDemo } from "@/components/demos/steer-demo";
 
-@mentionnez un agent dans un commentaire lorsque vous voulez qu'il examine une nouvelle information, réponde à une question ou aide l'assigné actuel. Le commentaire devient le point de départ de l'exécution ; l'assigné et le statut de la tâche restent inchangés.
+@mentionnez un agent dans un commentaire lorsqu'il doit examiner une nouvelle information, répondre à une question ou aider l'assigné actuel. Le commentaire devient le point de départ de l'exécution ; utilisez `--no-wake` depuis le CLI pour un FYI qui doit seulement apparaître dans la boîte de réception de l'agent. L'assigné et le statut de la tâche restent inchangés.
 
 ## Assigner ou @mentionner
 
@@ -71,21 +71,27 @@ Après l'envoi, le commentaire affiche d'abord « En attente de lecture par … 
 
 ## Regroupement des commentaires consécutifs
 
-Lorsque le même agent a déjà une exécution en attente sur la tâche, les nouveaux commentaires sont fusionnés dans cette exécution et traités ensemble à son démarrage. Si l'agent est déjà en cours d'exécution, chaque commentaire est traité selon le choix fait dans la zone de commentaire (voir la section précédente). Vous pouvez continuer à ajouter des informations sans attendre la réponse de l'agent.
+Lorsqu'un agent explicitement @mentionné a déjà une exécution en file d'attente sur la même tâche, le commentaire rejoint cette exécution, même dans un autre fil. Si l'agent est déjà en cours d'exécution sur cette tâche, la mention rejoint son tour s'il accepte les compléments ; sinon, elle suit le parcours normal de mise en file. Vous pouvez ajouter des informations sans créer une nouvelle exécution complète pour chaque commentaire.
 
 Lorsqu'un commentaire @mentionne plusieurs agents différents, chaque agent obtient sa propre exécution ; plusieurs mentions qui désignent le même agent n'en produisent qu'une seule.
 
 ## Commentaires qui ne déclenchent pas d'agent
 
-Il y a deux possibilités :
+Il y a trois possibilités :
 
 - Commencez le commentaire par `/note` : il est publié comme une note entre membres et ne déclenche aucun agent.
+- Utilisez `--no-wake` avec `multica issue comment add` pour placer un FYI dans la boîte de réception de l'agent sans démarrer ni compléter une exécution :
+
+  ```bash
+  multica issue comment add OPS-56 --content '[@Agent](mention://agent/<agent-id>) FYI, rollout prévu la semaine prochaine.' --no-wake
+  ```
+
 - Utilisez `@all` : cela notifie tous les membres de l'espace de travail et désactive, pour ce commentaire, le déclenchement automatique de l'assigné.
 
 Si l'aperçu des déclenchements liste encore un agent, décochez-le avant l'envoi.
 
 <Callout type="info">
-`@all` n'inclut pas les agents. Les agents n'ont pas de boîte de réception ; pour en mettre un au travail, @mentionnez-le explicitement, répondez dans son fil ou assignez-lui la tâche.
+`@all` n'inclut pas les agents. Utilisez `--no-wake` pour un FYI dans leur boîte de réception, ou une @mention normale quand vous voulez qu'ils agissent.
 </Callout>
 
 ## Restrictions d'accès

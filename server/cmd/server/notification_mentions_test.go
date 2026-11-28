@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -97,6 +98,44 @@ func TestNotification_MalformedMemberMentionPreservesValidRecipients(t *testing.
 				t.Fatalf("unexpected inbox:new item: %+v", item)
 			}
 		})
+	}
+}
+
+func TestNotification_NoWakeAgentMentionCreatesAgentInboxItem(t *testing.T) {
+	fixture := workspaceFixture(t)
+	agentID := fixture.Agent(t, "FYI inbox agent", "")
+	issueID := fixture.Issue(t, "FYI agent mention")
+	cleanupInboxForIssue(t, issueID)
+	t.Cleanup(func() { cleanupInboxForIssue(t, issueID) })
+	content := "[@Agent](mention://agent/" + agentID + ") FYI, context only."
+	commentID := fixture.Comment(t, issueID, content)
+	queries := db.New(testPool)
+	bus := newNotificationBus(t, queries)
+	var inboxEvents []events.Event
+	bus.Subscribe(protocol.EventInboxNew, func(e events.Event) { inboxEvents = append(inboxEvents, e) })
+	bus.Publish(events.Event{
+		Type: protocol.EventCommentCreated, WorkspaceID: testWorkspaceID,
+		ActorType: "member", ActorID: testUserID,
+		Payload: map[string]any{
+			"comment":     handler.CommentResponse{ID: commentID, IssueID: issueID, AuthorType: "member", AuthorID: testUserID, Content: content, Type: "comment"},
+			"issue_title": "FYI agent mention", "issue_status": "todo", "no_wake": true,
+		},
+	})
+	items, err := queries.ListInboxItems(context.Background(), db.ListInboxItemsParams{
+		WorkspaceID: util.MustParseUUID(testWorkspaceID), RecipientType: "agent", RecipientID: util.MustParseUUID(agentID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].Type != "mentioned" || util.UUIDToString(items[0].IssueID) != issueID {
+		t.Fatalf("agent inbox items = %+v, want one mentioned item for the issue", items)
+	}
+	if len(inboxEvents) != 1 {
+		t.Fatalf("inbox:new events = %d, want 1", len(inboxEvents))
+	}
+	item := inboxEvents[0].Payload.(map[string]any)["item"].(map[string]any)
+	if item["recipient_type"] != "agent" || item["recipient_id"] != agentID || item["type"] != "mentioned" {
+		t.Fatalf("unexpected agent inbox event: %+v", item)
 	}
 }
 

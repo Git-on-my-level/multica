@@ -900,6 +900,55 @@ func notifyMentionedMembers(
 	return notified
 }
 
+// notifyMentionedAgents writes agent-inbox items for FYI mentions. Ordinary
+// mentions are delivered through the task queue instead; this path only runs
+// when the comment explicitly opted out of waking agents.
+func notifyMentionedAgents(
+	ctx context.Context,
+	bus *events.Bus,
+	queries *db.Queries,
+	e events.Event,
+	mentions []mention,
+	issueID, issueTitle, issueStatus, body string,
+	details []byte,
+) {
+	workspaceID, err := util.ParseUUID(e.WorkspaceID)
+	if err != nil {
+		return
+	}
+	recipients := make(map[string]bool)
+	addAgent := func(id string) {
+		parsed, parseErr := util.ParseUUID(id)
+		if parseErr != nil {
+			return
+		}
+		agent, loadErr := queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{ID: parsed, WorkspaceID: workspaceID})
+		if loadErr != nil {
+			return
+		}
+		recipients[util.UUIDToString(agent.ID)] = true
+	}
+	for _, m := range mentions {
+		switch m.Type {
+		case "agent":
+			addAgent(m.ID)
+		case "squad":
+			id, parseErr := util.ParseUUID(m.ID)
+			if parseErr != nil {
+				continue
+			}
+			squad, loadErr := queries.GetSquadInWorkspace(ctx, db.GetSquadInWorkspaceParams{ID: id, WorkspaceID: workspaceID})
+			if loadErr == nil {
+				addAgent(util.UUIDToString(squad.LeaderID))
+			}
+		}
+	}
+	for agentID := range recipients {
+		notifyDirect(ctx, queries, bus, "agent", agentID, e.WorkspaceID, e, issueID, issueStatus,
+			"mentioned", "info", issueTitle, body, details)
+	}
+}
+
 // registerNotificationListeners wires up event bus listeners that create inbox
 // notifications using the subscriber table.
 //
@@ -1212,6 +1261,9 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 			skip := map[string]bool{e.ActorID: true}
 			mentioned = notifyMentionedMembers(bus, queries, e, mentions, issueID, issueTitle, issueStatus,
 				issueTitle, commentContent, skip, commentDetails)
+			if noWake, _ := payload["no_wake"].(bool); noWake {
+				notifyMentionedAgents(ctx, bus, queries, e, mentions, issueID, issueTitle, issueStatus, commentContent, commentDetails)
+			}
 		}
 
 		notifySubscribers(ctx, queries, bus, issueID, issueStatus, e.WorkspaceID, e,

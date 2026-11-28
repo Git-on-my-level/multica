@@ -2021,6 +2021,8 @@ SET coalesced_comment_ids = (
     is_leader_task = CASE WHEN sqlc.narg('new_leader_squad_id')::uuid IS NOT NULL
         THEN TRUE ELSE is_leader_task END,
     squad_id = COALESCE(sqlc.narg('new_leader_squad_id')::uuid, squad_id),
+    comment_thread_id = CASE WHEN @issue_wide::bool
+        THEN comment_thread_root_id(@new_trigger_comment_id::uuid) ELSE comment_thread_id END,
     trigger_comment_id = @new_trigger_comment_id::uuid,
     trigger_summary = COALESCE(sqlc.narg('new_trigger_summary'), trigger_summary),
     -- Re-attribution is ATOMIC (MUL-4302): folding a newly-arrived comment moves the
@@ -2050,7 +2052,7 @@ WHERE id = (
           OR (t.is_leader_task AND t.squad_id = sqlc.narg('new_leader_squad_id')::uuid)
           OR (NOT t.is_leader_task AND t.squad_id IS NULL)
       )
-      AND t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@new_trigger_comment_id::uuid)
+      AND (@issue_wide::bool OR t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@new_trigger_comment_id::uuid))
       -- A claim returned to the queue after delivery failure must keep its
       -- original member directive until that same admitted attempt settles.
       AND NOT EXISTS (
@@ -2094,7 +2096,7 @@ WHERE id = (
           COALESCE(sqlc.narg('head_sha')::text, '') = ''
           OR t.context->>'head_sha' = sqlc.narg('head_sha')::text
       )
-    ORDER BY t.created_at DESC
+    ORDER BY (t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@new_trigger_comment_id::uuid)) DESC, t.created_at DESC
     LIMIT 1
     FOR UPDATE OF t
 )

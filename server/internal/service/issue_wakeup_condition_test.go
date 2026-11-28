@@ -197,6 +197,57 @@ func TestWakeupConditionOtherIssueBlocked(t *testing.T) {
 	}
 }
 
+func TestWakeupConditionOtherIssueChangesWaitsForNewStatusStateOrAssigneeComment(t *testing.T) {
+	f, s, issue, agent := conditionFixture(t)
+	ctx := context.Background()
+	workspace := parseTestUUID(t, f.WorkspaceID)
+	other := f.Issue(t, "Watched issue", testutil.Cols{"status": "in_progress", "assignee_type": "agent", "assignee_id": agent})
+	// Existing assignee comments are part of the baseline, not a new event.
+	f.Comment(t, other, "before registration", testutil.Cols{"author_type": "agent", "author_id": agent})
+	w := wakeCreate(t, f, s, issue, WakeupInput{AgentID: agent, Kind: "event", Mode: "continuous", Instruction: "Continue when this issue changes",
+		Condition: condition(t, map[string]any{"type": "other_issue_changes", "issue_id": other})})
+	tick := func() db.IssueWakeup {
+		t.Helper()
+		f.Exec(t, "UPDATE issue_wakeup SET next_fire_at=now()-interval '1 second' WHERE id=$1", w.ID)
+		if err := s.TickWorkspaces(ctx, workspace); err != nil {
+			t.Fatal(err)
+		}
+		got, err := f.q.LocklessWakeup(ctx, w.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	finishRun := func() {
+		t.Helper()
+		f.Exec(t, "UPDATE agent_task_queue SET status='completed',completed_at=now() WHERE context->>'wakeup_id'=$1 AND status='queued'", util.UUIDToString(w.ID))
+	}
+	if got := tick(); got.FireCount != 0 || wakeRuns(t, f, w.ID) != 0 {
+		t.Fatalf("unchanged watched issue fired: fire_count=%d", got.FireCount)
+	}
+	// Status changes are detected from the watched issue's current value.
+	wakeSetStatus(t, f, parseTestUUID(t, other), "in_review")
+	if got := tick(); got.FireCount != 1 || wakeRuns(t, f, w.ID) != 1 {
+		t.Fatalf("status change: fire_count=%d runs=%d", got.FireCount, wakeRuns(t, f, w.ID))
+	}
+	finishRun()
+	if got := tick(); got.FireCount != 1 || wakeRuns(t, f, w.ID) != 1 {
+		t.Fatalf("unchanged status re-fired: fire_count=%d", got.FireCount)
+	}
+	// The reserved current_state record is watched independently of status.
+	f.Exec(t, "UPDATE issue SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{current_state}', $2::jsonb, true) WHERE id=$1", other, `{"state":"blocked","next_action":"review"}`)
+	if got := tick(); got.FireCount != 2 || wakeRuns(t, f, w.ID) != 2 {
+		t.Fatalf("current-state change: fire_count=%d runs=%d", got.FireCount, wakeRuns(t, f, w.ID))
+	}
+	finishRun()
+	// Only a comment authored by the watched issue's current assignee counts.
+	f.Comment(t, other, "assignee update", testutil.Cols{"author_type": "agent", "author_id": agent})
+	got := tick()
+	if got.FireCount != 3 || wakeRuns(t, f, w.ID) != 3 {
+		t.Fatalf("assignee comment: fire_count=%d runs=%d", got.FireCount, wakeRuns(t, f, w.ID))
+	}
+}
+
 func TestWakeupConditionOtherIssueRejectsUnknownState(t *testing.T) {
 	f, s, issue, agent := conditionFixture(t)
 	other := f.Issue(t, "Watched", testutil.Cols{"status": "todo"})
