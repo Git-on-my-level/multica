@@ -139,10 +139,12 @@ win and there is no additional squad leader fallback.
 None of these start a fresh run, and none produce an error response — but they
 are three different things, and the response tells you which. A mention that
 never parsed is a truly silent no-op. One that parsed and was refused comes back
-in `trigger_outcomes` as `status: "blocked"` with a `reason_code`. One whose
-target has a queued task in the same comment thread can come back `coalesced`.
-A claim race can return `deferred`: the input is recorded for a follow-up run,
-not injected into an already running prompt. Different threads queue independently. Read that array after posting — it is the only place any of this shows up.
+in `trigger_outcomes` as `status: "blocked"` with a `reason_code`. An explicit
+agent or squad mention whose target has a queued task on the same issue can
+come back `coalesced`, including across comment threads. A plain reply still
+coalesces only within its thread. A claim race can return `deferred`: the input
+is recorded for a follow-up run, not injected into an already running prompt.
+Read that array after posting — it is the only place any of this shows up.
 
 - **A name where a UUID belongs.** `mention://member/Alice` is dead. The id
   group accepts only hex+dashes or `all`; the non-hex letters in a typical name
@@ -161,15 +163,15 @@ not injected into an already running prompt. Different threads queue independent
   with `target_unavailable` instead — a non-UUID names no entity anywhere, so
   it conceals nothing. Neither case is ever an error response.
 - **An already-pending task.** Even a correct `@agent`/`@squad` starts no second
-  run when the same target has a mergeable queued task in the **same thread**
-  (the root comment and all descendants), with the same reviewed head. The
-  outcome is `coalesced`; all covered instructions are delivered together.
-  Different root threads and assignment-triggered runs have separate queue
-  slots. Inputs received after execution starts belong to a successor run;
-  `deferred` means a claim race durably recorded the follow-up obligation.
+  run when the same target has a mergeable queued task on the **same issue**,
+  including across threads, with the same reviewed head. Plain replies remain
+  thread-scoped. The outcome is `coalesced`; all covered instructions are
+  delivered together. Assignment-triggered runs remain separate from explicit
+  mention coalescing. If the target is already running, a supported turn
+  receives the mention as a supplement; otherwise the input follows the normal
+  queue path.
   Agent concurrency limits still apply, and runs for the same issue and agent
-  execute serially. Stopping or retrying one thread does not cancel another
-  thread's queue. Do not re-post a successfully queued/coalesced/deferred input. Edit preview is the only exception:
+  execute serially. Do not re-post a successfully queued/coalesced/deferred input. Edit preview is the only exception:
   `editing_comment_id` ignores pending tasks from the same comment being edited,
   because save cancels those old tasks before it re-computes triggers. It is
   still comment-scoped, not an agent-wide bypass.
@@ -243,8 +245,20 @@ reusing the original run's authority.
 
 ## Steering another agent's running turn
 
-A comment to an agent that is already running reaches it only after that run
-ends. You can put the comment into the run instead:
+An explicit @agent or @squad mention merges into that agent's same-issue
+queued run, even when the comment is in another thread. If the agent is already
+running on the issue and accepts supplements, the mention is delivered into
+that turn; otherwise it follows the normal queue path. Use `--no-wake` for an
+FYI mention that should appear in the agent's inbox without starting or
+supplementing a run:
+
+```bash
+multica issue comment add <issue-id> \
+  --content '[@Agent](mention://agent/<agent-id>) FYI, rollout is next week.' --no-wake
+```
+
+For a deliberate correction or new instruction to a particular run, you can
+still select it explicitly:
 
 ```bash
 multica issue comment add <issue-id> --parent <your trigger comment> \
