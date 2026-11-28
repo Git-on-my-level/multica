@@ -371,7 +371,8 @@ var issueCommentAddCmd = &cobra.Command{
 		"`multica issue runs <issue-id> --active --output json`). A run that cannot take the message gets the " +
 		"normal trigger; the command reports per run whether it was steered or queued, coalesced, deferred or " +
 		"blocked. If a steered run ends before reading an agent's message, the message is handled in a follow-up " +
-		"run. Steering cannot carry attachments.",
+		"run. Steering cannot carry attachments. Use --no-wake for an FYI @agent/@squad mention: it appears in " +
+		"the agent's inbox without starting or supplementing a run.",
 	Args: exactArgs(1),
 	RunE: runIssueCommentAdd,
 }
@@ -796,6 +797,7 @@ func init() {
 	issueCommentAddCmd.Flags().StringArray("attachment", nil, "File path to attach (one literal path per flag; repeat --attachment for multiple files). To show an image at a specific spot, reference the same path in the content (e.g. ![shot](./a.png)); that link is rewritten to the uploaded file before posting. Non-image files, HTML included, show as file cards that open in the viewer; to render a chart inside the comment, put a ```html or ```mermaid block in the content instead")
 	issueCommentAddCmd.Flags().StringSlice("steer", nil, "Run ID (full UUID or short prefix) whose in-progress turn should receive this comment instead of a follow-up run (repeatable)")
 	issueCommentAddCmd.Flags().Bool("steer-active", false, "Add this comment to the running turn of every agent on this issue you may steer, and of any other recipient that is running")
+	issueCommentAddCmd.Flags().Bool("no-wake", false, "FYI mention: notify mentioned agents in their inbox without starting or steering a run")
 	issueCommentAddCmd.Flags().String("output", "json", "Output format: table or json")
 
 	// issue comment update
@@ -2904,6 +2906,10 @@ func runIssueCommentAdd(cmd *cobra.Command, args []string) error {
 	timeout := cli.APITimeout()
 	steerInputs, _ := cmd.Flags().GetStringSlice("steer")
 	steerActive, _ := cmd.Flags().GetBool("steer-active")
+	noWake, _ := cmd.Flags().GetBool("no-wake")
+	if noWake && (len(steerInputs) > 0 || steerActive) {
+		return fmt.Errorf("--no-wake cannot be combined with --steer or --steer-active")
+	}
 	if (len(steerInputs) > 0 || steerActive) && len(attachments) > 0 {
 		return fmt.Errorf("--steer / --steer-active cannot be combined with --attachment: a running turn takes text only; post the files in a separate comment")
 	}
@@ -2949,6 +2955,9 @@ func runIssueCommentAdd(cmd *cobra.Command, args []string) error {
 	content = applyAttachmentLinks(os.Stderr, content, "comment body", pending, uploaded)
 
 	body := map[string]any{"content": content}
+	if noWake {
+		body["no_wake"] = true
+	}
 	if len(steerTargets) > 0 {
 		steerTaskIDs := make([]string, len(steerTargets))
 		for i, target := range steerTargets {

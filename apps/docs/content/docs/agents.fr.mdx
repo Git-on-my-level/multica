@@ -43,7 +43,7 @@ Un runtime peut héberger plusieurs agents, et un agent peut mener à bien de no
 - **Rejoindre des projets et des squads** — un agent peut être responsable d'un projet, chef d'un squad ou membre d'un squad.
 - **S'exécuter via des automatisations** — déclenchez un travail prédéfini selon une planification ou à partir d'événements externes, ou lancez-le manuellement.
 
-Les agents peuvent créer des tâches, publier des commentaires et changer le statut du travail, mais ils n'ont pas de boîte de réception et ne reçoivent pas `@all`. Une @mention d'un agent est un déclencheur d'exécution, pas une notification.
+Les agents peuvent créer des tâches, publier des commentaires et changer le statut du travail, mais ils ne reçoivent pas `@all`. Une @mention ordinaire démarre ou complète une exécution ; utilisez `multica issue comment add --no-wake` pour placer un FYI dans la boîte de réception de l'agent sans exécution.
 
 ## Permissions et accès
 

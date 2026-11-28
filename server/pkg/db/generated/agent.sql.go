@@ -7578,8 +7578,10 @@ SET coalesced_comment_ids = (
     is_leader_task = CASE WHEN $2::uuid IS NOT NULL
         THEN TRUE ELSE is_leader_task END,
     squad_id = COALESCE($2::uuid, squad_id),
+    comment_thread_id = CASE WHEN $3::bool
+        THEN comment_thread_root_id($1::uuid) ELSE comment_thread_id END,
     trigger_comment_id = $1::uuid,
-    trigger_summary = COALESCE($3, trigger_summary),
+    trigger_summary = COALESCE($4, trigger_summary),
     -- Re-attribution is ATOMIC (MUL-4302): folding a newly-arrived comment moves the
     -- WHOLE attribution snapshot to that comment's human — person columns, source
     -- label, delegation lineage, rule version, and evidence — computed by the caller
@@ -7587,19 +7589,19 @@ SET coalesced_comment_ids = (
     -- run showing B accountable while still pointing at A's stale source / evidence /
     -- level. accountable comes from the resolved Result (finalizeAttribution already
     -- guaranteed originator ⟹ accountable == originator; the cross-column CHECK backs it).
-    originator_user_id = $4::uuid,
-    accountable_user_id = $5::uuid,
-    originator_source = $6,
-    delegated_from_task_id = $7::uuid,
-    rule_version_id = $8::uuid,
-    trigger_evidence_kind = $9,
-    trigger_evidence_ref_id = $10::uuid,
-    runtime_mcp_overlay = $11,
-    runtime_connected_apps = $12
+    originator_user_id = $5::uuid,
+    accountable_user_id = $6::uuid,
+    originator_source = $7,
+    delegated_from_task_id = $8::uuid,
+    rule_version_id = $9::uuid,
+    trigger_evidence_kind = $10,
+    trigger_evidence_ref_id = $11::uuid,
+    runtime_mcp_overlay = $12,
+    runtime_connected_apps = $13
 WHERE id = (
     SELECT t.id FROM agent_task_queue t
-    WHERE t.context->>'wakeup_id' IS NULL AND t.issue_id = $13
-      AND t.agent_id = $14
+    WHERE t.context->>'wakeup_id' IS NULL AND t.issue_id = $14
+      AND t.agent_id = $15
       -- An unclaimed generic turn can become a leader turn. Never overwrite
       -- a worker obligation or a different squad's leader context.
       AND (
@@ -7607,7 +7609,7 @@ WHERE id = (
           OR (t.is_leader_task AND t.squad_id = $2::uuid)
           OR (NOT t.is_leader_task AND t.squad_id IS NULL)
       )
-      AND t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id($1::uuid)
+      AND ($3::bool OR t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id($1::uuid))
       -- A claim returned to the queue after delivery failure must keep its
       -- original member directive until that same admitted attempt settles.
       AND NOT EXISTS (
@@ -7648,10 +7650,10 @@ WHERE id = (
       -- into it would give a new-HEAD comment old-HEAD review coverage. Empty/
       -- absent head_sha (no linked PR) matches any task, preserving coalescing.
       AND (
-          COALESCE($15::text, '') = ''
-          OR t.context->>'head_sha' = $15::text
+          COALESCE($16::text, '') = ''
+          OR t.context->>'head_sha' = $16::text
       )
-    ORDER BY t.created_at DESC
+    ORDER BY (t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id($1::uuid)) DESC, t.created_at DESC
     LIMIT 1
     FOR UPDATE OF t
 )
@@ -7661,6 +7663,7 @@ RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, c
 type MergeCommentIntoPendingTaskParams struct {
 	NewTriggerCommentID     pgtype.UUID `json:"new_trigger_comment_id"`
 	NewLeaderSquadID        pgtype.UUID `json:"new_leader_squad_id"`
+	IssueWide               bool        `json:"issue_wide"`
 	NewTriggerSummary       pgtype.Text `json:"new_trigger_summary"`
 	NewOriginatorUserID     pgtype.UUID `json:"new_originator_user_id"`
 	NewAccountableUserID    pgtype.UUID `json:"new_accountable_user_id"`
@@ -7722,6 +7725,7 @@ func (q *Queries) MergeCommentIntoPendingTask(ctx context.Context, arg MergeComm
 	row := q.db.QueryRow(ctx, mergeCommentIntoPendingTask,
 		arg.NewTriggerCommentID,
 		arg.NewLeaderSquadID,
+		arg.IssueWide,
 		arg.NewTriggerSummary,
 		arg.NewOriginatorUserID,
 		arg.NewAccountableUserID,

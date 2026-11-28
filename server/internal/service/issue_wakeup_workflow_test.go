@@ -41,15 +41,19 @@ func TestWakeupRunKeepsTheRegisteringRunsStep(t *testing.T) {
 		t.Fatal(err)
 	}
 	fromMember := wakeCreate(t, f, s, issue, WakeupInput{AgentID: agent, Kind: "at", AfterSeconds: 1, Instruction: "daily check"})
-	// Someone else parks the issue before either fires.
-	f.Exec(t, "UPDATE issue SET status='blocked' WHERE id=$1", issue)
+	// Someone else changes the issue before either fires. A blocked issue holds
+	// timer-only wakeups until it is unblocked, so use another status here.
+	f.Exec(t, "UPDATE issue SET status='todo' WHERE id=$1", issue)
 
-	if got := fire(fromRun).WorkflowStep; got.String != "in_progress" {
+	fromRunTask := fire(fromRun)
+	if got := fromRunTask.WorkflowStep; got.String != "in_progress" {
 		t.Fatalf("wakeup from a run works on %q, want the run's in_progress", got.String)
 	}
 	f.Exec(t, "UPDATE agent_task_queue SET status='cancelled',completed_at=now() WHERE issue_id=$1 AND status='queued'", issue)
-	if got := fire(fromMember).WorkflowStep; got.String != "blocked" {
-		t.Fatalf("wakeup from a member works on %q, want the issue's blocked", got.String)
+	// This test compares workflow binding, not the two-hour timer-only cap.
+	f.Exec(t, "UPDATE agent_task_queue SET created_at=now()-interval '2 hours 1 second' WHERE id=$1", fromRunTask.ID)
+	if got := fire(fromMember).WorkflowStep; got.String != "todo" {
+		t.Fatalf("wakeup from a member works on %q, want the issue's todo", got.String)
 	}
 }
 

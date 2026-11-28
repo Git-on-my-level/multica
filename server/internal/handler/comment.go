@@ -1485,6 +1485,9 @@ type CreateCommentRequest struct {
 	// Steer adds the comment to the current running turn of every recipient
 	// that has no turn in SteerTaskIDs, with the same fallback.
 	Steer bool `json:"steer"`
+	// NoWake keeps explicit @agent/@squad mentions in the comment and agent
+	// inbox, but does not start or supplement a run.
+	NoWake bool `json:"no_wake"`
 }
 
 type CommentTriggerPreviewRequest struct {
@@ -1534,6 +1537,7 @@ type commentAgentTrigger struct {
 type commentTriggerComputeOptions struct {
 	ThreadCommentID         pgtype.UUID
 	ExcludeTriggerCommentID pgtype.UUID
+	IssueWidePending        bool
 	// AuthoringTaskID is the server-trusted task that wrote an agent comment.
 	// It lets a worker result continue the exact guest squad-leader delegation
 	// without guessing from squad membership or the issue assignee.
@@ -1766,14 +1770,21 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 	}
 	// Determine author identity: agent (via X-Agent-ID header) or member.
 	authorType, authorID := h.resolveActor(r, userID, uuidToString(issue.WorkspaceID))
+	if req.NoWake && (req.Steer || len(req.SteerTaskIDs) > 0) {
+		writeError(w, http.StatusBadRequest, "no_wake cannot be combined with steering")
+		return
+	}
 
 	// A running turn receives text only, so a comment that carries files is
 	// always a normal trigger. A member's explicit skill selection is the
 	// same: the text-only channel cannot invoke a skill, so the comment
 	// needs a turn of its own.
-	steer := commentSteerRequest{TaskIDs: steerTaskIDs, All: req.Steer}
+	// When the field is present, the client sent an explicit per-recipient
+	// choice (including an empty list for "start after this run"). Older and
+	// CLI clients omit it, so direct mentions keep the default auto-steer.
+	steer := commentSteerRequest{TaskIDs: steerTaskIDs, All: req.Steer, DisableAutoMentionSteer: req.SteerTaskIDs != nil}
 	if len(attachmentIDs) > 0 || (authorType == "member" && strings.Contains(req.Content, "](slash://skill/")) {
-		steer = commentSteerRequest{}
+		steer = commentSteerRequest{DisableAutoMentionSteer: true}
 	}
 
 	// sourceTaskID captures the agent's currently-executing task when it posts
@@ -1976,6 +1987,7 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 		"issue_assignee_id":   uuidToPtr(issue.AssigneeID),
 		"issue_status":        issue.Status,
 		"issue_revision":      created.IssueRevision,
+		"no_wake":             req.NoWake,
 	})
 
 	// A reply in a resolved thread re-opens it. Done after CreateComment commits
@@ -1988,7 +2000,9 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 	// The comment is already saved; a blocked mention must not fail the whole
 	// request. Surface the per-target outcomes so the client can show partial
 	// success instead of a silent no-op (MUL-4525 §2).
-	resp.TriggerOutcomes = h.triggerTasksForComment(r.Context(), issue, comment, parentComment, authorType, authorID, originatorUserID, suppressAgentIDs, steer)
+	if !req.NoWake {
+		resp.TriggerOutcomes = h.triggerTasksForComment(r.Context(), issue, comment, parentComment, authorType, authorID, originatorUserID, suppressAgentIDs, steer)
+	}
 	if !steer.empty() {
 		applyCommentSupplements(&resp, h.listCommentSupplements(r.Context(), issue.WorkspaceID, []pgtype.UUID{comment.ID})[uuidToString(comment.ID)])
 	}
@@ -2039,12 +2053,21 @@ func (h *Handler) triggerTasksForComment(ctx context.Context, issue db.Issue, co
 	if isNoteComment(comment.Content) {
 		return nil
 	}
-	triggers, targets := h.computeCommentAgentTriggers(ctx, issue, comment.Content, parentComment, actorType, actorID, commentTriggerComputeOptions{
+	mentionsAgent := hasAgentOrSquadMention(util.ParseMentions(comment.Content))
+	computeOpts := commentTriggerComputeOptions{
 		ExcludeTriggerCommentID: comment.ID,
 		AuthoringTaskID:         comment.SourceTaskID,
 		OriginatorUserID:        originatorUserID,
-	})
+		IssueWidePending:        mentionsAgent,
+	}
+	triggers, targets := h.computeCommentAgentTriggers(ctx, issue, comment.Content, parentComment, actorType, actorID, computeOpts)
 	triggers = filterSuppressedCommentAgentTriggers(triggers, suppressAgentIDs)
+	if mentionsAgent && !steer.DisableAutoMentionSteer {
+		// Direct CLI and older-client mentions steer by default. New web/desktop
+		// clients send their per-recipient steer_task_ids choice, so an explicit
+		// after_run choice and text-only restrictions remain authoritative.
+		steer.All = true
+	}
 	h.noteBlockedRuntimeTargets(ctx, issue, targets)
 	triggers, steered := h.steerCommentAgentTriggers(ctx, issue, comment, actorType, actorID, originatorUserID, triggers, steer)
 	enqueued := h.enqueueCommentAgentTriggers(ctx, issue, comment.ID, triggers)
@@ -2505,6 +2528,7 @@ func (h *Handler) mergeCommentIntoPendingTask(ctx context.Context, issue db.Issu
 		NewRuntimeMcpOverlay:    overlay,
 		NewRuntimeConnectedApps: connectedApps,
 		HeadSha:                 headSha,
+		IssueWide:               trigger.Source == commentTriggerSourceMentionAgent || trigger.Source == commentTriggerSourceMentionSquadLeader,
 	})
 	if err != nil {
 		if isNotFound(err) {
@@ -2750,6 +2774,7 @@ func (h *Handler) computeCommentAgentTriggers(ctx context.Context, issue db.Issu
 	// `all` is neither "agent" nor "squad", so it is skipped inside
 	// resolveMentionedAgentCommentTriggers and never enqueues a run of its own.
 	if hasAgentOrSquadMention(mentions) {
+		opts.IssueWidePending = true
 		return h.resolveMentionedAgentCommentTriggers(ctx, issue, mentions, actorType, actorID, opts)
 	}
 	// A member who @mentions people (a member or @all) and no agent/squad is
@@ -3146,12 +3171,22 @@ func (h *Handler) routeAssignedSquadLeaderFallback(ctx context.Context, issue db
 }
 
 func (h *Handler) hasPendingTaskForIssueAndAgent(ctx context.Context, issueID, agentID pgtype.UUID, opts commentTriggerComputeOptions) (bool, error) {
-	if !opts.ThreadCommentID.Valid {
-		return false, nil
-	}
 	// Key dedup on the reviewed head so re-pushing to the PR mid-review
 	// invalidates dedup and a fresh run enqueues against the new HEAD (TEN-356).
 	headSha := h.TaskService.ResolveIssueReviewSHAParam(ctx, issueID)
+	if opts.IssueWidePending {
+		if opts.ExcludeTriggerCommentID.Valid {
+			return h.Queries.HasPendingTaskForIssueAndAgentExcludingTriggerComment(ctx, db.HasPendingTaskForIssueAndAgentExcludingTriggerCommentParams{
+				IssueID: issueID, AgentID: agentID, ExcludeTriggerCommentID: opts.ExcludeTriggerCommentID, HeadSha: headSha,
+			})
+		}
+		return h.Queries.HasPendingTaskForIssueAndAgent(ctx, db.HasPendingTaskForIssueAndAgentParams{
+			IssueID: issueID, AgentID: agentID, HeadSha: headSha,
+		})
+	}
+	if !opts.ThreadCommentID.Valid {
+		return false, nil
+	}
 	if opts.ExcludeTriggerCommentID.Valid {
 		return h.Queries.HasPendingTaskForIssueAndAgentExcludingTriggerCommentInThread(ctx, db.HasPendingTaskForIssueAndAgentExcludingTriggerCommentInThreadParams{
 			ThreadCommentID:         opts.ThreadCommentID,

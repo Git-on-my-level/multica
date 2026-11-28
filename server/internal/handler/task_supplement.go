@@ -159,8 +159,9 @@ const (
 // running turns. TaskIDs name exact turns; All asks for the current running
 // turn of every recipient that has no named turn.
 type commentSteerRequest struct {
-	TaskIDs []pgtype.UUID
-	All     bool
+	TaskIDs                 []pgtype.UUID
+	All                     bool
+	DisableAutoMentionSteer bool
 }
 
 func (s commentSteerRequest) empty() bool { return len(s.TaskIDs) == 0 && !s.All }

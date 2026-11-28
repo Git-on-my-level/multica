@@ -18,7 +18,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/cli"
 )
 
-const inboxAccessNote = "Agent tasks may read and change the runtime owner's inbox only when that owner is the task's verified upstream human originator; cloud-node credentials are refused."
+const inboxAccessNote = "Agent tasks may read and change the runtime owner's inbox only when that owner is the task's verified upstream human originator; cloud-node credentials are refused. Use --agent to read or mark the current agent's own mention inbox instead."
 
 var inboxCmd = &cobra.Command{
 	Use:   "inbox",
@@ -41,7 +41,7 @@ var inboxListCmd = &cobra.Command{
 var inboxCountCmd = &cobra.Command{
 	Use:   "count",
 	Short: "Show your unread notification count",
-	Long:  "Show the unread notification count in the current workspace and in every workspace you belong to. Snoozed issues are not counted.\n\n" + inboxAccessNote,
+	Long:  "Show the unread notification count in the current workspace and every workspace you belong to. Use --agent for the current agent's own inbox; it requires an agent task token. Snoozed issues are not counted.\n\n" + inboxAccessNote,
 	Args:  exactArgs(0),
 	RunE:  runInboxCount,
 }
@@ -50,7 +50,7 @@ var inboxReadCmd = &cobra.Command{
 	Use:   "read [<id>...]",
 	Short: "Mark notifications read",
 	Long: "Mark notifications read: the given notification ids, every notification on one issue with --issue, or the whole inbox with --all --yes.\n\n" +
-		"Reading a notification on an issue reads every unread notification on that issue, as opening it in the app does. Snoozed issues are left unread by --issue and --all.\n\n" +
+		"Use --agent with notification IDs to mark the current agent's own mention inbox items read; it requires an agent task token. Reading a notification on an issue reads every unread notification on that issue, as opening it in the app does. Snoozed issues are left unread by --issue and --all.\n\n" +
 		inboxAccessNote,
 	RunE: runInboxRead,
 }
@@ -107,11 +107,13 @@ func init() {
 	for _, cmd := range []*cobra.Command{inboxCountCmd, inboxUnreadCmd, inboxUnarchiveCmd, inboxUnsnoozeCmd} {
 		registerInboxOutputFlag(cmd)
 	}
+	inboxCountCmd.Flags().Bool("agent", false, "Count unread notifications for the current agent (requires an agent task token)")
 }
 
 func registerInboxReadFlags(cmd *cobra.Command) {
 	cmd.Flags().String("issue", "", "Mark every notification on this issue read (issue key or UUID)")
 	cmd.Flags().Bool("all", false, "Mark the whole inbox read (needs --yes)")
+	cmd.Flags().Bool("agent", false, "Mark current-agent inbox notifications read (requires an agent task token; pass IDs)")
 	cmd.Flags().BoolP("yes", "y", false, "Confirm a bulk change without a prompt")
 	registerInboxOutputFlag(cmd)
 }
@@ -137,6 +139,7 @@ func registerInboxListFlags(cmd *cobra.Command) {
 	cmd.Flags().String("since", "", "Only notifications received since a time: RFC 3339, or a duration back from now (2h, 1d, 1w)")
 	cmd.Flags().Bool("archived", false, "List archived notifications instead of active ones")
 	cmd.Flags().Bool("snoozed", false, "List snoozed issues instead of active notifications")
+	cmd.Flags().Bool("agent", false, "Use the current agent's own inbox (requires an agent task token)")
 	registerInboxOutputFlag(cmd)
 }
 
@@ -185,8 +188,12 @@ func runInboxList(cmd *cobra.Command, _ []string) error {
 	}
 	archived, _ := cmd.Flags().GetBool("archived")
 	snoozed, _ := cmd.Flags().GetBool("snoozed")
+	agentInbox, _ := cmd.Flags().GetBool("agent")
 	if archived && snoozed {
 		return fmt.Errorf("--archived and --snoozed cannot be combined")
+	}
+	if agentInbox && (archived || snoozed) {
+		return fmt.Errorf("--agent lists active agent notifications; --archived and --snoozed are for the member inbox")
 	}
 	if snoozed {
 		for _, name := range []string{"project", "type", "unread", "since"} {
@@ -206,6 +213,9 @@ func runInboxList(cmd *cobra.Command, _ []string) error {
 	client, err := newAPIClient(cmd)
 	if err != nil {
 		return err
+	}
+	if agentInbox && !strings.HasPrefix(client.Token, cli.TaskTokenPrefix) {
+		return fmt.Errorf("--agent requires an agent task token")
 	}
 	ctx, cancel := cli.APIContext(cmd.Context())
 	defer cancel()
@@ -254,6 +264,8 @@ func runInboxList(cmd *cobra.Command, _ []string) error {
 			filters.Set("received_after", since.UTC().Format(time.RFC3339Nano))
 		}
 		response, err = listArchivedInbox(cmd.Context(), client, filters)
+	} else if agentInbox {
+		err = client.GetJSON(ctx, "/api/agent/inbox", &response)
 	} else {
 		err = client.GetJSON(ctx, "/api/inbox", &response)
 	}
@@ -471,14 +483,29 @@ func runInboxCount(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	agentInbox, _ := cmd.Flags().GetBool("agent")
+	if agentInbox && !strings.HasPrefix(client.Token, cli.TaskTokenPrefix) {
+		return fmt.Errorf("--agent requires an agent task token")
+	}
 	ctx, cancel := cli.APIContext(cmd.Context())
 	defer cancel()
 
 	var count struct {
 		Count int64 `json:"count"`
 	}
-	if err := client.GetJSON(ctx, "/api/inbox/unread-count", &count); err != nil {
+	countPath := "/api/inbox/unread-count"
+	if agentInbox {
+		countPath = "/api/agent/inbox/unread-count"
+	}
+	if err := client.GetJSON(ctx, countPath, &count); err != nil {
 		return fmt.Errorf("count unread inbox: %w", err)
+	}
+	if agentInbox {
+		if output == "json" {
+			return cli.PrintJSON(os.Stdout, map[string]any{"workspace_id": client.WorkspaceID, "unread": count.Count, "agent_inbox": true})
+		}
+		fmt.Fprintf(os.Stdout, "Unread in this agent inbox: %d\n", count.Count)
+		return nil
 	}
 	var workspaces []struct {
 		WorkspaceID string `json:"workspace_id"`
@@ -635,6 +662,23 @@ func postInboxItem(action string, body any) inboxItemCall {
 	}
 }
 
+func postAgentInboxRead() inboxItemCall {
+	return func(ctx context.Context, client *cli.APIClient, id string) (inboxWriteItem, error) {
+		var resp struct {
+			IssueID *string `json:"issue_id"`
+			Count   *int64  `json:"count"`
+		}
+		if err := client.PostJSON(ctx, "/api/agent/inbox/"+url.PathEscape(id)+"/read", nil, &resp); err != nil {
+			return inboxWriteItem{}, err
+		}
+		count := int64(1)
+		if resp.Count != nil {
+			count = *resp.Count
+		}
+		return inboxWriteItem{IssueID: resp.IssueID, Count: count}, nil
+	}
+}
+
 func inboxCountText(count int64) string {
 	switch count {
 	case 0:
@@ -730,6 +774,20 @@ func runInboxRead(cmd *cobra.Command, args []string) error {
 	mode, err := inboxMode(cmd, args, "issue", "all")
 	if err != nil {
 		return err
+	}
+	agentInbox, _ := cmd.Flags().GetBool("agent")
+	if agentInbox {
+		if mode != "ids" {
+			return fmt.Errorf("--agent reads individual agent inbox notifications; pass notification IDs")
+		}
+		client, err := newAPIClient(cmd)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(client.Token, cli.TaskTokenPrefix) {
+			return fmt.Errorf("--agent requires an agent task token")
+		}
+		return runInboxItemWrites(cmd, args, inboxWriteResult{Action: "read"}, "marked read", postAgentInboxRead())
 	}
 	switch mode {
 	case "all":
