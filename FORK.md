@@ -157,7 +157,8 @@ printf 'Authorization: Bearer %s\n' "$MULTICA_TOKEN" |
    issue and withhold the serving receipt.
 
 The route uses standard member and agent task authentication and requires no
-workspace header or admin scope. Use the full revision in `COMMIT` when
-building a backend image from a source snapshot. The release workflow supplies
-it automatically. `make selfhost-build` also supplies it from a clean checkout.
-The server omits the revision when Go reports local changes in the source tree.
+workspace header or admin scope. For a source snapshot, pass the full revision
+as `BUILD_COMMIT` to `make selfhost-build` or as the `COMMIT` build argument
+when building the backend image directly. The release workflow supplies
+`COMMIT` automatically, and `make selfhost-build` defaults to the full
+revision of a clean checkout. The revision is omitted for a dirty checkout.

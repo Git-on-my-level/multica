@@ -260,6 +260,9 @@ process.stdin.on("end", () => {
   for (const service of ["backend", "frontend"]) {
     console.log(service + "=" + config.services[service].ports[0].published);
   }
+  if (config.services.backend.build) {
+    console.log("backend_commit=" + config.services.backend.build.args.COMMIT);
+  }
   console.log("postgres_password=" + config.services.postgres.environment.POSTGRES_PASSWORD);
 });
 ' >>"$STUB_PUBLISHED_RECORD"
@@ -607,5 +610,24 @@ for first_run_target in selfhost selfhost-build; do
   done
 done
 rm -f "$recipe_dir/.env.worktree"
+
+snapshot_commit=0123456789abcdef0123456789abcdef01234567
+run_recipe selfhost-build '' '' "BUILD_COMMIT=$snapshot_commit" >/dev/null
+require_env "$(cat "$record")" "backend_commit=$snapshot_commit"
+run_recipe selfhost-build '' '' '' >/dev/null
+require_env "$(cat "$record")" 'backend_commit=unknown'
+
+git -C "$recipe_dir" init -q
+printf '.env\n' >"$recipe_dir/.gitignore"
+git -C "$recipe_dir" add .
+git -C "$recipe_dir" -c user.name='Test' -c user.email='test@example.test' \
+  -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -qm 'Test source'
+checkout_commit="$(git -C "$recipe_dir" rev-parse HEAD)"
+run_recipe selfhost-build '' '' '' >/dev/null
+require_env "$(cat "$record")" "backend_commit=$checkout_commit"
+
+printf '\n# Local change\n' >>"$recipe_dir/Makefile"
+run_recipe selfhost-build '' "BUILD_COMMIT=$checkout_commit" '' >/dev/null
+require_env "$(cat "$record")" 'backend_commit=unknown'
 
 echo "self-host env derivation ok"

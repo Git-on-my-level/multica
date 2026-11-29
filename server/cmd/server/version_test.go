@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/multica-ai/multica/server/internal/testutil"
 )
 
 const testFullRevision = "e761e94c7080fd1ac9e9a1afa5423ecedf0fb87d"
@@ -79,7 +80,11 @@ func TestServerVersionHandlerOmitsUnavailableValues(t *testing.T) {
 
 func TestRouterVersionRoute(t *testing.T) {
 	// A member session without a workspace role can read serving identity.
-	memberToken, err := generateTestJWT(uuid.NewString(), "version-reader@example.test", "Version Reader")
+	const readerName = "Version Reader"
+	email := "version-reader-" + uuid.NewString() + "@example.test"
+	fixture := testutil.New(testPool, testWorkspaceID, testUserID)
+	readerID := fixture.User(t, readerName, email)
+	memberToken, err := generateTestJWT(readerID, email, readerName)
 	if err != nil {
 		t.Fatal(err)
 	}
