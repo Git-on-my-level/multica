@@ -67,6 +67,7 @@ JOIN agent_task_queue task ON task.id = original.task_id AND task.autopilot_run_
 WHERE original.id = $1
   AND original.source = 'schedule' AND original.status = 'failed'
   AND original.failure_reason = 'provider.rate-limit: Service temporarily overloaded'
+  AND NOT original.schedule_recovery_suppressed
   AND original.schedule_revision IS NOT NULL AND original.recovery_of_run_id IS NULL
   AND original.planned_at IS NOT NULL AND original.result IS NULL
   AND original.completed_at BETWEEN $2 AND $3
@@ -180,13 +181,14 @@ JOIN agent_task_queue task ON task.id = original.task_id AND task.autopilot_run_
 WHERE task.autopilot_overload_without_output
   AND original.source = 'schedule' AND original.status = 'failed'
   AND original.failure_reason = 'provider.rate-limit: Service temporarily overloaded'
+  AND NOT original.schedule_recovery_suppressed
   AND original.schedule_revision IS NOT NULL AND original.recovery_of_run_id IS NULL
   AND original.planned_at IS NOT NULL AND original.result IS NULL AND original.task_id IS NOT NULL
   AND original.completed_at BETWEEN $1 AND $2
   AND NOT EXISTS (
       SELECT 1 FROM autopilot_run recovery WHERE recovery.recovery_of_run_id = original.id
   )
-ORDER BY original.completed_at DESC, original.id
+ORDER BY original.completed_at, original.id
 LIMIT 32
 `
 
@@ -213,4 +215,20 @@ func (q *Queries) ListDueAutopilotScheduleRecoveries(ctx context.Context, arg Li
 		return nil, err
 	}
 	return items, nil
+}
+
+const suppressAutopilotScheduleRecovery = `-- name: SuppressAutopilotScheduleRecovery :exec
+UPDATE autopilot_run original SET schedule_recovery_suppressed = true
+WHERE original.id = $1
+  AND NOT original.schedule_recovery_suppressed
+  AND NOT EXISTS (
+      SELECT 1 FROM autopilot_run recovery WHERE recovery.recovery_of_run_id = $1
+  )
+`
+
+// A terminally ineligible original leaves future bounded batches. Keep its
+// status, failure, revision and occurrence available for readback.
+func (q *Queries) SuppressAutopilotScheduleRecovery(ctx context.Context, originalID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, suppressAutopilotScheduleRecovery, originalID)
+	return err
 }

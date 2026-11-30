@@ -12,13 +12,14 @@ JOIN agent_task_queue task ON task.id = original.task_id AND task.autopilot_run_
 WHERE task.autopilot_overload_without_output
   AND original.source = 'schedule' AND original.status = 'failed'
   AND original.failure_reason = 'provider.rate-limit: Service temporarily overloaded'
+  AND NOT original.schedule_recovery_suppressed
   AND original.schedule_revision IS NOT NULL AND original.recovery_of_run_id IS NULL
   AND original.planned_at IS NOT NULL AND original.result IS NULL AND original.task_id IS NOT NULL
   AND original.completed_at BETWEEN sqlc.arg('earliest') AND sqlc.arg('latest')
   AND NOT EXISTS (
       SELECT 1 FROM autopilot_run recovery WHERE recovery.recovery_of_run_id = original.id
   )
-ORDER BY original.completed_at DESC, original.id
+ORDER BY original.completed_at, original.id
 LIMIT 32;
 
 -- name: GetEligibleAutopilotScheduleRecoveryTask :one
@@ -30,6 +31,7 @@ JOIN agent_task_queue task ON task.id = original.task_id AND task.autopilot_run_
 WHERE original.id = sqlc.arg('original_id')
   AND original.source = 'schedule' AND original.status = 'failed'
   AND original.failure_reason = 'provider.rate-limit: Service temporarily overloaded'
+  AND NOT original.schedule_recovery_suppressed
   AND original.schedule_revision IS NOT NULL AND original.recovery_of_run_id IS NULL
   AND original.planned_at IS NOT NULL AND original.result IS NULL
   AND original.completed_at BETWEEN sqlc.arg('earliest') AND sqlc.arg('latest')
@@ -56,6 +58,16 @@ WHERE original.id = sqlc.arg('original_id')
   )
   AND NOT EXISTS (
       SELECT 1 FROM autopilot_run recovery WHERE recovery.recovery_of_run_id = original.id
+  );
+
+-- name: SuppressAutopilotScheduleRecovery :exec
+-- A terminally ineligible original leaves future bounded batches. Keep its
+-- status, failure, revision and occurrence available for readback.
+UPDATE autopilot_run original SET schedule_recovery_suppressed = true
+WHERE original.id = sqlc.arg('original_id')
+  AND NOT original.schedule_recovery_suppressed
+  AND NOT EXISTS (
+      SELECT 1 FROM autopilot_run recovery WHERE recovery.recovery_of_run_id = sqlc.arg('original_id')
   );
 
 -- name: AutopilotScheduleRecoveryClock :one

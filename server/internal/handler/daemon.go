@@ -4207,6 +4207,22 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, failure
 		}
 
+		if run.RecoveryOfRunID.Valid {
+			matches, err := h.AutopilotService.AutopilotRecoveryRevisionMatches(r.Context(), run, ap, agent)
+			if err != nil {
+				return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount,
+					h.rejectClaimSourceLoad(r.Context(), task, err, "autopilot recovery revision", uuidToString(run.ID))
+			}
+			if !matches {
+				return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, h.failClaimedTaskBeforeLaunch(
+					r.Context(), task,
+					"The scheduled recovery could not start because the autopilot configuration changed.",
+					taskfailure.ReasonInvalidTaskIdentity,
+					"error_autopilot_recovery_revision", http.StatusConflict, "autopilot recovery configuration changed",
+				)
+			}
+		}
+
 		resp.AutopilotID = uuidToString(run.AutopilotID)
 		resp.AutopilotSource = run.Source
 		if run.TriggerPayload != nil {

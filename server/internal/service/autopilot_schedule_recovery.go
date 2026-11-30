@@ -55,25 +55,55 @@ func autopilotScheduleRevision(ctx context.Context, q *db.Queries, ap db.Autopil
 		(len(heads) > 1 && heads[0].CreatedAt.Time.Equal(heads[1].CreatedAt.Time)) {
 		return pgtype.Text{}, nil
 	}
-	// Display clocks also move on dispatch. Use the immutable rule head and
-	// execution inputs, excluding last_run_at, last_fired_at and next_run_at.
+	// Display clocks also move on dispatch. Use the immutable rule head
+	// and the execution inputs delivered by task claim.
 	config := struct {
-		Rule, Project, Assignee, Agent, Runtime, Trigger, TriggerOwner        pgtype.UUID
-		AssigneeType, Title, Status, ExecutionMode, RuntimeMode, Instructions string
-		Prompt, Cron, Timezone, Model                                         pgtype.Text
+		Rule, Project, Assignee, Agent, Runtime, Trigger, TriggerOwner, AgentOwner       pgtype.UUID
+		AssigneeType, Title, Status, ExecutionMode, RuntimeMode, AgentName, Instructions string
+		Prompt, Cron, Timezone, Model, ThinkingLevel, ServiceTier, SystemKey             pgtype.Text
+		RuntimeConfig, CustomEnv, CustomArgs, MCPConfig, DisabledRuntimeSkills           []byte
+		ComposioToolkitAllowlist                                                         []string
 	}{
 		Rule: heads[0].ID, Project: ap.ProjectID, Assignee: ap.AssigneeID,
 		Agent: agent.ID, Runtime: agent.RuntimeID, Trigger: trigger.ID, TriggerOwner: trigger.CreatedByID,
-		AssigneeType: ap.AssigneeType, Title: ap.Title, Status: ap.Status, ExecutionMode: ap.ExecutionMode,
-		RuntimeMode: agent.RuntimeMode, Instructions: agent.Instructions,
-		Prompt: ap.Description, Cron: trigger.CronExpression, Timezone: trigger.Timezone, Model: agent.Model,
+		AgentOwner: agent.OwnerID, AssigneeType: ap.AssigneeType, Title: ap.Title,
+		Status: ap.Status, ExecutionMode: ap.ExecutionMode, RuntimeMode: agent.RuntimeMode,
+		AgentName: agent.Name, Instructions: agent.Instructions, Prompt: ap.Description,
+		Cron: trigger.CronExpression, Timezone: trigger.Timezone, Model: agent.Model,
+		ThinkingLevel: agent.ThinkingLevel, ServiceTier: agent.ServiceTier, SystemKey: agent.SystemKey,
+		RuntimeConfig: agent.RuntimeConfig, CustomEnv: agent.CustomEnv, CustomArgs: agent.CustomArgs,
+		MCPConfig: agent.McpConfig, DisabledRuntimeSkills: agent.DisabledRuntimeSkills,
+		ComposioToolkitAllowlist: agent.ComposioToolkitAllowlist,
 	}
+
 	encoded, err := json.Marshal(config)
 	if err != nil {
 		return pgtype.Text{}, err
 	}
 	hash := sha256.Sum256(encoded)
 	return pgtype.Text{String: hex.EncodeToString(hash[:]), Valid: true}, nil
+}
+
+// AutopilotRecoveryRevisionMatches checks the claim payload's configuration.
+// A queued recovery must not pick up edits that committed after admission.
+func (s *AutopilotService) AutopilotRecoveryRevisionMatches(
+	ctx context.Context, run db.AutopilotRun, ap db.Autopilot, agent db.Agent,
+) (bool, error) {
+	if !run.ScheduleRevision.Valid || !run.TriggerID.Valid || ap.Status != "active" || ap.ExecutionMode != "run_only" {
+		return false, nil
+	}
+	trigger, err := s.Queries.GetAutopilotTrigger(ctx, run.TriggerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if trigger.AutopilotID != ap.ID || !trigger.Enabled || trigger.Kind != "schedule" {
+		return false, nil
+	}
+	revision, err := autopilotScheduleRevision(ctx, s.Queries, ap, trigger, agent)
+	return revision.Valid && revision == run.ScheduleRevision, err
 }
 
 // RecoverAutopilotSchedules runs after the ordinary schedule plans for this tick.
@@ -112,12 +142,26 @@ func (s *AutopilotService) recoverAutopilotSchedule(ctx context.Context, origina
 	if err != nil {
 		return err
 	}
+	// Persist terminal suppression independently of the audit evidence so
+	// ineligible originals cannot fill the same 32 slots on every tick.
+	admissionLocked := false
+	suppress := func() error {
+		if !admissionLocked {
+			if _, err := q.LockAutopilotRunAdmission(ctx, original.AutopilotID); err != nil {
+				return err
+			}
+		}
+		if err := q.SuppressAutopilotScheduleRecovery(ctx, original.ID); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
 	ap, err := q.GetAutopilot(ctx, original.AutopilotID)
 	if err != nil {
 		return err
 	}
 	if ap.Status != "active" || ap.ExecutionMode != "run_only" {
-		return nil
+		return suppress()
 	}
 
 	// Match assignment and task enqueue order: squad, agent, then autopilot.
@@ -126,7 +170,10 @@ func (s *AutopilotService) recoverAutopilotSchedule(ctx context.Context, origina
 		squad, err := q.LockSquadForAutopilotAssignment(ctx, db.LockSquadForAutopilotAssignmentParams{
 			ID: ap.AssigneeID, WorkspaceID: ap.WorkspaceID,
 		})
-		if err != nil || squad.ArchivedAt.Valid {
+		if errors.Is(err, pgx.ErrNoRows) || squad.ArchivedAt.Valid {
+			return suppress()
+		}
+		if err != nil {
 			return err
 		}
 		assignee = squad.LeaderID
@@ -134,6 +181,9 @@ func (s *AutopilotService) recoverAutopilotSchedule(ctx context.Context, origina
 	agent, err := q.LockAgentForAutopilotAssignment(ctx, db.LockAgentForAutopilotAssignmentParams{
 		ID: assignee, WorkspaceID: ap.WorkspaceID,
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return suppress()
+	}
 	if err != nil {
 		return err
 	}
@@ -143,9 +193,10 @@ func (s *AutopilotService) recoverAutopilotSchedule(ctx context.Context, origina
 	if err != nil {
 		return err
 	}
+	admissionLocked = true
 	if current.AssigneeID != ap.AssigneeID || current.AssigneeType != ap.AssigneeType ||
 		current.Status != "active" || current.ExecutionMode != "run_only" {
-		return nil
+		return suppress()
 	}
 
 	now, err := q.AutopilotScheduleRecoveryClock(ctx)
@@ -157,11 +208,14 @@ func (s *AutopilotService) recoverAutopilotSchedule(ctx context.Context, origina
 		Earliest:   recoveryTime(now.Time.Add(-autopilotScheduleRecoveryWindow)),
 		Latest:     recoveryTime(now.Time.Add(-autopilotScheduleRecoveryDelay)),
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return suppress()
+	}
 	if err != nil {
 		return err
 	}
 	if task.AgentID != agent.ID || task.RuntimeID != agent.RuntimeID {
-		return nil
+		return suppress()
 	}
 
 	triggers, err := q.ListAutopilotTriggers(ctx, ap.ID)
@@ -178,15 +232,18 @@ func (s *AutopilotService) recoverAutopilotSchedule(ctx context.Context, origina
 		}
 		next, err := NextOccurrenceAfterUTC(candidate.CronExpression.String, candidate.Timezone.String, original.PlannedAt.Time)
 		if err != nil || (!next.IsZero() && !next.After(now.Time)) {
-			return nil
+			return suppress()
 		}
 	}
 	if !trigger.ID.Valid {
-		return nil
+		return suppress()
 	}
 	revision, err := autopilotScheduleRevision(ctx, q, current, trigger, agent)
-	if err != nil || !revision.Valid || revision != original.ScheduleRevision {
+	if err != nil {
 		return err
+	}
+	if !revision.Valid || revision != original.ScheduleRevision {
+		return suppress()
 	}
 
 	var afterCommit []func(*AutopilotService)
@@ -226,7 +283,8 @@ func (s *AutopilotService) admitAutopilotScheduleRecovery(
 	params := db.CreateAutopilotRunParams{
 		ID: dbid.NewV7(), AutopilotID: ap.ID, TriggerID: original.TriggerID,
 		Source: "schedule", Status: "running", TriggerPayload: original.TriggerPayload,
-		SquadID: original.SquadID, RecoveryOfRunID: original.ID, RecoveryPlannedAt: original.PlannedAt,
+		SquadID: original.SquadID, ScheduleRevision: original.ScheduleRevision,
+		RecoveryOfRunID: original.ID, RecoveryPlannedAt: original.PlannedAt,
 	}
 	noTask := db.AgentTaskQueue{}
 	reason, code, skip := s.shouldSkipDispatch(ctx, ap, pgtype.UUID{}, original.TriggerID)

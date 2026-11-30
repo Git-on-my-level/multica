@@ -343,7 +343,7 @@ func autopilotRunFromTerminalRow(row db.UpdateAutopilotRunTerminalWithQuotaRow) 
 		PlannedAt: row.PlannedAt, WebhookDeliveryID: row.WebhookDeliveryID,
 		QuotaReservationID: row.QuotaReservationID, ReasonCode: row.ReasonCode,
 		ScheduleRevision: row.ScheduleRevision, RecoveryOfRunID: row.RecoveryOfRunID,
-		RecoveryPlannedAt: row.RecoveryPlannedAt,
+		RecoveryPlannedAt: row.RecoveryPlannedAt, ScheduleRecoverySuppressed: row.ScheduleRecoverySuppressed,
 	}
 }
 

@@ -26,9 +26,10 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 	for _, name := range []string{
 		"concurrent ticks recover once", "different provider error", "without runtime evidence",
 		"newer active successor", "newer completed successor", "manual already active",
-		"productive transcript", "productive result", "moved rule", "moved trigger",
+		"productive transcript", "productive result", "moved rule", "moved trigger", "moved agent settings",
 		"ambiguous rule revision", "unfenced original", "newer due normal plan",
 		"expired failure", "quota rejection", "quota reservation", "ordinary success", "disabled",
+		"ineligible backlog clears the batch",
 	} {
 		t.Run(name, func(t *testing.T) {
 			fx := testutil.New(testPool, testWorkspaceID, testUserID)
@@ -138,6 +139,20 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 				}
 			case "moved trigger":
 				fx.Exec(t, "UPDATE autopilot_trigger SET cron_expression = '0 0 2 1 *' WHERE id = $1", trigger.ID)
+			case "moved agent settings":
+				agent, err := q.GetAgent(ctx, ap.AssigneeID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fx.Cleanup(t, "UPDATE agent SET thinking_level = $1 WHERE id = $2", agent.ThinkingLevel, agent.ID)
+				fx.Exec(t, "UPDATE agent SET thinking_level = 'high' WHERE id = $1", agent.ID)
+				tick()
+				if countRecoveries() != 0 {
+					t.Fatal("recovery admitted changed agent execution settings")
+				}
+				// Reverting the change cannot revive a terminally suppressed candidate.
+				fx.Exec(t, "UPDATE agent SET thinking_level = $1 WHERE id = $2", agent.ThinkingLevel, agent.ID)
+
 			case "ambiguous rule revision":
 				fx.Exec(t, `INSERT INTO autopilot_rule_version
 					(autopilot_id, workspace_id, published_by_type, published_by_id, created_at)
@@ -163,6 +178,35 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 				if fx.Count(t, "SELECT count(*) FROM autopilot_run WHERE trigger_id = $1 AND recovery_of_run_id IS NULL", newTrigger) != 1 {
 					t.Fatal("ordinary planner did not dispatch the due plan")
 				}
+			case "ineligible backlog clears the batch":
+				blockedTrigger, _, _ := seedColdStartTrigger(t, "0 0 1 1 *")
+				fx.Cleanup(t, "DELETE FROM agent_task_queue WHERE autopilot_run_id IN (SELECT id FROM autopilot_run WHERE autopilot_id = $1)", blockedTrigger.AutopilotID)
+				fx.Exec(t, `WITH ids AS (
+						SELECT gen_random_uuid() AS run_id, gen_random_uuid() AS task_id, n
+						FROM generate_series(1, 32) n
+					), runs AS (
+						INSERT INTO autopilot_run (id, task_id, autopilot_id, trigger_id, source, status, planned_at,
+							completed_at, schedule_revision, failure_reason)
+						SELECT run_id, task_id, $1, $2, 'schedule', 'failed',
+							$3::timestamptz + n * interval '1 second', now() - interval '2 minutes',
+							'stale-revision', $4
+						FROM ids RETURNING id, task_id
+					)
+					INSERT INTO agent_task_queue (id, autopilot_run_id, agent_id, runtime_id, status,
+						error, failure_reason, autopilot_overload_without_output)
+					SELECT runs.task_id, runs.id, a.id, a.runtime_id, 'failed', $4,
+						'agent_error.provider_capacity_or_rate_limit', true
+					FROM runs CROSS JOIN agent a WHERE a.id = $5`,
+					blockedTrigger.AutopilotID, blockedTrigger.ID, plan, witness, ap.AssigneeID)
+				tick()
+				if countRecoveries() != 0 {
+					t.Fatal("first tick exceeded its 32-candidate budget")
+				}
+				if got := fx.Count(t, "SELECT count(*) FROM autopilot_run WHERE autopilot_id = $1 AND schedule_recovery_suppressed",
+					blockedTrigger.AutopilotID); got != 32 {
+					t.Fatalf("terminally ineligible candidates removed from future batches = %d, want 32", got)
+				}
+
 			case "expired failure":
 				fx.Exec(t, "UPDATE autopilot_run SET completed_at = now() - interval '16 minutes' WHERE id = $1", original.ID)
 			case "quota rejection", "quota reservation":
@@ -202,7 +246,8 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 			}
 
 			want := 0
-			if name == "concurrent ticks recover once" || name == "quota rejection" || name == "quota reservation" {
+			if name == "concurrent ticks recover once" || name == "quota rejection" || name == "quota reservation" ||
+				name == "ineligible backlog clears the batch" {
 				want = 1
 			}
 			if got := countRecoveries(); got != want {
@@ -244,6 +289,24 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 				t.Fatalf("ordinary occurrence lookup found %s, want original %s: %v", canonical.ID, original.ID, err)
 			}
 
+			if name == "concurrent ticks recover once" {
+				queued, err := q.GetAutopilotRun(ctx, parseUUID(recovery.ID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				agent, err := q.GetAgent(ctx, ap.AssigneeID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if matches, err := svc.AutopilotRecoveryRevisionMatches(ctx, queued, ap, agent); err != nil || !matches {
+					t.Fatalf("unchanged claim revision matches = %v, %v", matches, err)
+				}
+				agent.ServiceTier = pgtype.Text{String: "fast", Valid: true}
+				if matches, err := svc.AutopilotRecoveryRevisionMatches(ctx, queued, ap, agent); err != nil || matches {
+					t.Fatalf("changed claim revision matches = %v, %v", matches, err)
+				}
+			}
+
 			if name == "quota rejection" {
 				if recovery.Status != "skipped" || recovery.TaskID != nil || recovery.ReasonCode == nil || *recovery.ReasonCode != "quota_exceeded" {
 					t.Fatalf("quota rejection = %+v", recovery)
@@ -273,6 +336,17 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 			if got := fx.Count(t, "SELECT count(*) FROM autopilot_run WHERE autopilot_id = $1", ap.ID); got != 2 {
 				t.Fatalf("second tick spent the recovery budget again: %d total runs", got)
 			}
+			if name == "concurrent ticks recover once" {
+				// The existing trigger FK clears trigger_id in run history on deletion.
+				if err := q.DeleteAutopilotTrigger(ctx, trigger.ID); err != nil {
+					t.Fatalf("delete a trigger with recovery history: %v", err)
+				}
+				retained, err := q.GetAutopilotRun(ctx, parseUUID(recovery.ID))
+				if err != nil || retained.RecoveryOfRunID != original.ID || !retained.RecoveryPlannedAt.Valid {
+					t.Fatalf("recovery history after deletion = %+v, %v", retained, err)
+				}
+			}
+
 		})
 	}
 }
