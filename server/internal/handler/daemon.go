@@ -3251,15 +3251,18 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 	// lands on the agent's next task with nothing to restart. Errors —
 	// including a failed read — leave the agent config untouched: a broken
 	// shared entry must never take away servers the agent runs with today.
-	if bound, err := h.Queries.ListEnabledAgentMcpServers(r.Context(), agent.ID); err != nil {
+	workspaceMCPBindings, workspaceMCPReadErr := h.Queries.ListEnabledAgentMcpServers(r.Context(), agent.ID)
+	var workspaceMCPUnresolved bool
+	if workspaceMCPReadErr != nil {
 		slog.Warn("daemon claim: load agent mcp servers failed; using agent mcp_config",
-			"task_id", uuidToString(task.ID), "agent_id", uuidToString(agent.ID), "error", err)
-	} else if len(bound) > 0 {
-		bindings := make([]WorkspaceMcpBinding, 0, len(bound))
-		for _, server := range bound {
+			"task_id", uuidToString(task.ID), "agent_id", uuidToString(agent.ID), "error", workspaceMCPReadErr)
+	} else if len(workspaceMCPBindings) > 0 {
+		bindings := make([]WorkspaceMcpBinding, 0, len(workspaceMCPBindings))
+		for _, server := range workspaceMCPBindings {
 			bindings = append(bindings, WorkspaceMcpBinding{Name: server.Name, Config: json.RawMessage(server.Config)})
 		}
 		if resolved, err := ResolveAgentMcpConfig(bindings, mcpConfig); err != nil {
+			workspaceMCPUnresolved = true
 			slog.Warn("daemon claim: resolve agent mcp servers failed; falling back to agent mcp_config",
 				"task_id", uuidToString(task.ID), "agent_id", uuidToString(agent.ID), "error", err)
 		} else {
@@ -4207,19 +4210,29 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, failure
 		}
 
-		if run.RecoveryOfRunID.Valid {
-			matches, err := h.AutopilotService.AutopilotRecoveryRevisionMatches(r.Context(), run, ap, agent)
-			if err != nil {
-				return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount,
-					h.rejectClaimSourceLoad(r.Context(), task, err, "autopilot recovery revision", uuidToString(run.ID))
+		if run.ScheduleRevision.Valid || run.RecoveryOfRunID.Valid {
+			var matches bool
+			revisionErr := workspaceMCPReadErr
+			if revisionErr == nil && !workspaceMCPUnresolved {
+				matches, revisionErr = h.AutopilotService.AutopilotScheduleRevisionMatches(r.Context(), run, ap, agent, workspaceMCPBindings)
 			}
-			if !matches {
-				return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, h.failClaimedTaskBeforeLaunch(
-					r.Context(), task,
-					"The scheduled recovery could not start because the autopilot configuration changed.",
-					taskfailure.ReasonInvalidTaskIdentity,
-					"error_autopilot_recovery_revision", http.StatusConflict, "autopilot recovery configuration changed",
-				)
+			if run.RecoveryOfRunID.Valid {
+				if revisionErr != nil {
+					return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount,
+						h.rejectClaimSourceLoad(r.Context(), task, revisionErr, "autopilot recovery revision", uuidToString(run.ID))
+				}
+				if !matches {
+					return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, h.failClaimedTaskBeforeLaunch(
+						r.Context(), task,
+						"The scheduled recovery could not verify its original autopilot and tool configuration.",
+						taskfailure.ReasonInvalidTaskIdentity,
+						"error_autopilot_recovery_revision", http.StatusConflict, "autopilot recovery configuration changed",
+					)
+				}
+			} else {
+				// Ordinary dispatch continues with its existing claim behavior
+				// even if a moved or unreadable config rules out recovery.
+				resp.AutopilotObserveOverload = revisionErr == nil && matches
 			}
 		}
 

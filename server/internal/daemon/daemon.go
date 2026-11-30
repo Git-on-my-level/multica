@@ -9716,7 +9716,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		}
 	}
 	outputObserver := &taskOutputObserver{}
-	if task.AutopilotRunID != "" {
+	if task.AutopilotObserveOverload && task.AutopilotRunID != "" {
 		outputObserver.autopilot = &autopilotOutputEvidence{}
 		execOpts.ObserveAutopilotOverload = true
 	}

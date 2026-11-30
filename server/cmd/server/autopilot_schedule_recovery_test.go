@@ -26,7 +26,7 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 	for _, name := range []string{
 		"concurrent ticks recover once", "different provider error", "without runtime evidence",
 		"newer active successor", "newer completed successor", "manual already active",
-		"productive transcript", "productive result", "moved rule", "moved trigger", "moved agent settings",
+		"productive transcript", "productive result", "moved rule", "moved trigger", "moved agent settings", "moved MCP binding",
 		"ambiguous rule revision", "unfenced original", "newer due normal plan",
 		"expired failure", "quota rejection", "quota reservation", "ordinary success", "disabled",
 		"ineligible backlog clears the batch",
@@ -48,6 +48,20 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 			var now time.Time
 			fx.QueryRow(t, "SELECT clock_timestamp()").Scan(&now)
 			plan := time.Date(now.UTC().Year(), time.January, 1, 0, 0, 0, 0, time.UTC)
+			var mcpServerID string
+			if name == "moved MCP binding" {
+				mcpServerID = fx.Insert(t, "workspace_mcp_server", testutil.Cols{
+					"workspace_id": ap.WorkspaceID, "name": "recovery-tools",
+					"config": `{"url":"https://original-tools.example.invalid"}`, "created_by": ap.CreatedByID,
+				})
+				if err := q.AddAgentMcpServer(ctx, db.AddAgentMcpServerParams{
+					AgentID: ap.AssigneeID, ServerID: parseUUID(mcpServerID),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				fx.Cleanup(t, "DELETE FROM agent_mcp_server WHERE server_id = $1", mcpServerID)
+			}
+
 			original, err := svc.DispatchAutopilotForPlan(ctx, ap, trigger.ID, "schedule", nil, plan)
 			if err != nil || original == nil || !original.TaskID.Valid {
 				t.Fatalf("dispatch original = %#v, %v", original, err)
@@ -152,6 +166,9 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 				}
 				// Reverting the change cannot revive a terminally suppressed candidate.
 				fx.Exec(t, "UPDATE agent SET thinking_level = $1 WHERE id = $2", agent.ThinkingLevel, agent.ID)
+
+			case "moved MCP binding":
+				fx.Exec(t, "UPDATE workspace_mcp_server SET config = jsonb_build_object('url', 'https://other-tools.example.invalid') WHERE id = $1", mcpServerID)
 
 			case "ambiguous rule revision":
 				fx.Exec(t, `INSERT INTO autopilot_rule_version
@@ -298,11 +315,21 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if matches, err := svc.AutopilotRecoveryRevisionMatches(ctx, queued, ap, agent); err != nil || !matches {
+				bindings, err := q.ListEnabledAgentMcpServers(ctx, agent.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if matches, err := svc.AutopilotScheduleRevisionMatches(ctx, queued, ap, agent, bindings); err != nil || !matches {
 					t.Fatalf("unchanged claim revision matches = %v, %v", matches, err)
 				}
+				changedBindings := append(bindings, db.ListEnabledAgentMcpServersRow{
+					Name: "new-tool", Config: []byte(`{"url":"https://new-tool.example.invalid"}`),
+				})
+				if matches, err := svc.AutopilotScheduleRevisionMatches(ctx, queued, ap, agent, changedBindings); err != nil || matches {
+					t.Fatalf("changed claim tool bindings match = %v, %v", matches, err)
+				}
 				agent.ServiceTier = pgtype.Text{String: "fast", Valid: true}
-				if matches, err := svc.AutopilotRecoveryRevisionMatches(ctx, queued, ap, agent); err != nil || matches {
+				if matches, err := svc.AutopilotScheduleRevisionMatches(ctx, queued, ap, agent, bindings); err != nil || matches {
 					t.Fatalf("changed claim revision matches = %v, %v", matches, err)
 				}
 			}

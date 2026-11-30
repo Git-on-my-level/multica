@@ -37,14 +37,25 @@ func (s *AutopilotService) captureAutopilotScheduleRevision(ctx context.Context,
 	if err != nil {
 		return pgtype.Text{}
 	}
-	revision, err := autopilotScheduleRevision(ctx, s.Queries, ap, trigger, agent)
+	revision, err := loadAutopilotScheduleRevision(ctx, s.Queries, ap, trigger, agent)
 	if err != nil {
 		slog.Warn("read autopilot schedule revision", "autopilot_id", ap.ID, "error", err)
 	}
 	return revision
 }
 
-func autopilotScheduleRevision(ctx context.Context, q *db.Queries, ap db.Autopilot, trigger db.AutopilotTrigger, agent db.Agent) (pgtype.Text, error) {
+func loadAutopilotScheduleRevision(ctx context.Context, q *db.Queries, ap db.Autopilot, trigger db.AutopilotTrigger, agent db.Agent) (pgtype.Text, error) {
+	bindings, err := q.ListEnabledAgentMcpServers(ctx, agent.ID)
+	if err != nil {
+		return pgtype.Text{}, err
+	}
+	return autopilotScheduleRevision(ctx, q, ap, trigger, agent, bindings)
+}
+
+func autopilotScheduleRevision(
+	ctx context.Context, q *db.Queries, ap db.Autopilot, trigger db.AutopilotTrigger, agent db.Agent,
+	bindings []db.ListEnabledAgentMcpServersRow,
+) (pgtype.Text, error) {
 	heads, err := q.GetAutopilotScheduleRuleHeads(ctx, db.GetAutopilotScheduleRuleHeadsParams{
 		AutopilotID: ap.ID, WorkspaceID: ap.WorkspaceID,
 	})
@@ -63,6 +74,7 @@ func autopilotScheduleRevision(ctx context.Context, q *db.Queries, ap db.Autopil
 		Prompt, Cron, Timezone, Model, ThinkingLevel, ServiceTier, SystemKey             pgtype.Text
 		RuntimeConfig, CustomEnv, CustomArgs, MCPConfig, DisabledRuntimeSkills           []byte
 		ComposioToolkitAllowlist                                                         []string
+		WorkspaceMCPBindings                                                             []db.ListEnabledAgentMcpServersRow
 	}{
 		Rule: heads[0].ID, Project: ap.ProjectID, Assignee: ap.AssigneeID,
 		Agent: agent.ID, Runtime: agent.RuntimeID, Trigger: trigger.ID, TriggerOwner: trigger.CreatedByID,
@@ -73,7 +85,7 @@ func autopilotScheduleRevision(ctx context.Context, q *db.Queries, ap db.Autopil
 		ThinkingLevel: agent.ThinkingLevel, ServiceTier: agent.ServiceTier, SystemKey: agent.SystemKey,
 		RuntimeConfig: agent.RuntimeConfig, CustomEnv: agent.CustomEnv, CustomArgs: agent.CustomArgs,
 		MCPConfig: agent.McpConfig, DisabledRuntimeSkills: agent.DisabledRuntimeSkills,
-		ComposioToolkitAllowlist: agent.ComposioToolkitAllowlist,
+		ComposioToolkitAllowlist: agent.ComposioToolkitAllowlist, WorkspaceMCPBindings: bindings,
 	}
 
 	encoded, err := json.Marshal(config)
@@ -84,10 +96,11 @@ func autopilotScheduleRevision(ctx context.Context, q *db.Queries, ap db.Autopil
 	return pgtype.Text{String: hex.EncodeToString(hash[:]), Valid: true}, nil
 }
 
-// AutopilotRecoveryRevisionMatches checks the claim payload's configuration.
-// A queued recovery must not pick up edits that committed after admission.
-func (s *AutopilotService) AutopilotRecoveryRevisionMatches(
-	ctx context.Context, run db.AutopilotRun, ap db.Autopilot, agent db.Agent,
+// AutopilotScheduleRevisionMatches checks the claim payload's configuration.
+// An original may attest to a recovery witness only when it received the
+// snapshotted configuration. A queued recovery also rechecks that snapshot.
+func (s *AutopilotService) AutopilotScheduleRevisionMatches(
+	ctx context.Context, run db.AutopilotRun, ap db.Autopilot, agent db.Agent, bindings []db.ListEnabledAgentMcpServersRow,
 ) (bool, error) {
 	if !run.ScheduleRevision.Valid || !run.TriggerID.Valid || ap.Status != "active" || ap.ExecutionMode != "run_only" {
 		return false, nil
@@ -102,7 +115,7 @@ func (s *AutopilotService) AutopilotRecoveryRevisionMatches(
 	if trigger.AutopilotID != ap.ID || !trigger.Enabled || trigger.Kind != "schedule" {
 		return false, nil
 	}
-	revision, err := autopilotScheduleRevision(ctx, s.Queries, ap, trigger, agent)
+	revision, err := autopilotScheduleRevision(ctx, s.Queries, ap, trigger, agent, bindings)
 	return revision.Valid && revision == run.ScheduleRevision, err
 }
 
@@ -238,7 +251,7 @@ func (s *AutopilotService) recoverAutopilotSchedule(ctx context.Context, origina
 	if !trigger.ID.Valid {
 		return suppress()
 	}
-	revision, err := autopilotScheduleRevision(ctx, q, current, trigger, agent)
+	revision, err := loadAutopilotScheduleRevision(ctx, q, current, trigger, agent)
 	if err != nil {
 		return err
 	}
