@@ -3251,15 +3251,18 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 	// lands on the agent's next task with nothing to restart. Errors —
 	// including a failed read — leave the agent config untouched: a broken
 	// shared entry must never take away servers the agent runs with today.
-	if bound, err := h.Queries.ListEnabledAgentMcpServers(r.Context(), agent.ID); err != nil {
+	workspaceMCPBindings, workspaceMCPReadErr := h.Queries.ListEnabledAgentMcpServers(r.Context(), agent.ID)
+	var workspaceMCPUnresolved bool
+	if workspaceMCPReadErr != nil {
 		slog.Warn("daemon claim: load agent mcp servers failed; using agent mcp_config",
-			"task_id", uuidToString(task.ID), "agent_id", uuidToString(agent.ID), "error", err)
-	} else if len(bound) > 0 {
-		bindings := make([]WorkspaceMcpBinding, 0, len(bound))
-		for _, server := range bound {
+			"task_id", uuidToString(task.ID), "agent_id", uuidToString(agent.ID), "error", workspaceMCPReadErr)
+	} else if len(workspaceMCPBindings) > 0 {
+		bindings := make([]WorkspaceMcpBinding, 0, len(workspaceMCPBindings))
+		for _, server := range workspaceMCPBindings {
 			bindings = append(bindings, WorkspaceMcpBinding{Name: server.Name, Config: json.RawMessage(server.Config)})
 		}
 		if resolved, err := ResolveAgentMcpConfig(bindings, mcpConfig); err != nil {
+			workspaceMCPUnresolved = true
 			slog.Warn("daemon claim: resolve agent mcp servers failed; falling back to agent mcp_config",
 				"task_id", uuidToString(task.ID), "agent_id", uuidToString(agent.ID), "error", err)
 		} else {
@@ -4205,6 +4208,32 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 		resp.WorkspaceID = uuidToString(ap.WorkspaceID)
 		if failure := h.rejectClaimOnWorkspaceMismatch(r.Context(), task, resp.WorkspaceID, runtimeID, runtimeWorkspaceID, false); failure != nil {
 			return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, failure
+		}
+
+		if run.ScheduleRevision.Valid || run.RecoveryOfRunID.Valid {
+			var matches bool
+			revisionErr := workspaceMCPReadErr
+			if revisionErr == nil && !workspaceMCPUnresolved {
+				matches, revisionErr = h.AutopilotService.AutopilotScheduleRevisionMatches(r.Context(), run, ap, agent, workspaceMCPBindings)
+			}
+			if run.RecoveryOfRunID.Valid {
+				if revisionErr != nil {
+					return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount,
+						h.rejectClaimSourceLoad(r.Context(), task, revisionErr, "autopilot recovery revision", uuidToString(run.ID))
+				}
+				if !matches {
+					return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, h.failClaimedTaskBeforeLaunch(
+						r.Context(), task,
+						"The scheduled recovery could not verify its original autopilot and tool configuration.",
+						taskfailure.ReasonInvalidTaskIdentity,
+						"error_autopilot_recovery_revision", http.StatusConflict, "autopilot recovery configuration changed",
+					)
+				}
+			} else {
+				// Ordinary dispatch continues with its existing claim behavior
+				// even if a moved or unreadable config rules out recovery.
+				resp.AutopilotObserveOverload = revisionErr == nil && matches
+			}
 		}
 
 		resp.AutopilotID = uuidToString(run.AutopilotID)
@@ -6009,12 +6038,13 @@ func (h *Handler) GetTaskStatus(w http.ResponseWriter, r *http.Request) {
 
 // FailTask marks a running task as failed.
 type TaskFailRequest struct {
-	LauncherClaim  *protocol.LauncherClaim `json:"launcher_claim,omitempty"`
-	Error          string                  `json:"error"`
-	SessionID      string                  `json:"session_id,omitempty"`
-	WorkDir        string                  `json:"work_dir,omitempty"`
-	DurableWorkDir string                  `json:"durable_work_dir,omitempty"`
-	FailureReason  string                  `json:"failure_reason,omitempty"`
+	AutopilotOverloadWithoutOutput bool                    `json:"autopilot_overload_without_output,omitempty"`
+	LauncherClaim                  *protocol.LauncherClaim `json:"launcher_claim,omitempty"`
+	Error                          string                  `json:"error"`
+	SessionID                      string                  `json:"session_id,omitempty"`
+	WorkDir                        string                  `json:"work_dir,omitempty"`
+	DurableWorkDir                 string                  `json:"durable_work_dir,omitempty"`
+	FailureReason                  string                  `json:"failure_reason,omitempty"`
 	// BranchName: a failed run can still have produced a branch — worktree mode
 	// commits whatever the agent left before tearing the worktree down. Report
 	// it so a partially-successful run is still findable.
@@ -6077,7 +6107,7 @@ func (h *Handler) failTask(w http.ResponseWriter, r *http.Request, taskID, works
 		}
 		task, transitioned, err = h.TaskService.FailUnstartedLauncherClaim(r.Context(), parseUUID(taskID), *req.LauncherClaim)
 	} else {
-		task, transitioned, err = h.TaskService.FailTaskWithTransition(r.Context(), parseUUID(taskID), req.Error, req.SessionID, req.WorkDir, req.BranchName, req.FailureReason, req.SessionRolloutMissing, req.RetiredSessionID, req.DurableWorkDir)
+		task, transitioned, err = h.TaskService.FailTaskWithTransition(r.Context(), parseUUID(taskID), req.Error, req.SessionID, req.WorkDir, req.BranchName, req.FailureReason, req.SessionRolloutMissing, req.RetiredSessionID, req.DurableWorkDir, req.AutopilotOverloadWithoutOutput)
 	}
 	if err != nil {
 		// A FailTask error is an infrastructure failure (the terminal

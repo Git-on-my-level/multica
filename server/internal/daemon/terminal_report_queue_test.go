@@ -40,6 +40,26 @@ func TestTerminalReportPreservesLauncherClaim(t *testing.T) {
 	}
 }
 
+func TestTerminalReportPreservesAutopilotOverloadEvidence(t *testing.T) {
+	report := terminalTaskReport{kind: terminalTaskReportFail, taskID: "autopilot-task", overloadWithoutOutput: true}
+	record, err := persistedTerminalReport(report, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record = persistedTerminalTaskReport{}
+	if err := json.Unmarshal(body, &record); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := record.terminalReport()
+	if err != nil || restored != report {
+		t.Fatalf("restored report = %+v, %v", restored, err)
+	}
+}
+
 func TestTerminalReportStoreRoundTripAndPermissions(t *testing.T) {
 	store := newTerminalReportStore(Config{
 		WorkspacesRoot: t.TempDir(),

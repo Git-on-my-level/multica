@@ -180,20 +180,21 @@ type AgentTaskQueue struct {
 	// The row id referenced by trigger_evidence_kind (a comment id, autopilot_run id, rule_version id, source task id, ...). No FK; resolvable per-kind in the app layer (MUL-4302 §2).
 	TriggerEvidenceRefID pgtype.UUID `json:"trigger_evidence_ref_id"`
 	// The one human accountable for this run, for audit / visibility / cost only — NEVER consulted for authorization (that is originator_user_id). Invariant: when originator_user_id IS NOT NULL, this equals it; the two diverge only when originator_user_id IS NULL (autopilot rule_owner / degraded owner_fallback name an accountable human while authorization carries none). No FK, no cascade (MUL-4302 §1/§7). NULL means no accountable human was resolved: a pre-migration row, OR a NEW row whose audit source is not-yet-resolved / unattributed (e.g. run_only autopilot until rule_owner lands) — NOT pre-migration only.
-	AccountableUserID         pgtype.UUID `json:"accountable_user_id"`
-	SessionRolloutMissing     bool        `json:"session_rollout_missing"`
-	RetiredSessionID          pgtype.Text `json:"retired_session_id"`
-	QuickActionsDisabled      bool        `json:"quick_actions_disabled"`
-	RegenerateQuickActionsFor pgtype.UUID `json:"regenerate_quick_actions_for"`
-	BranchName                pgtype.Text `json:"branch_name"`
-	DurableWorkDir            pgtype.Text `json:"durable_work_dir"`
-	ChannelContextRevision    pgtype.Int8 `json:"channel_context_revision"`
-	CommentThreadID           pgtype.UUID `json:"comment_thread_id"`
-	CancelledByType           pgtype.Text `json:"cancelled_by_type"`
-	CancelledByID             pgtype.UUID `json:"cancelled_by_id"`
-	CancelledByName           pgtype.Text `json:"cancelled_by_name"`
-	IssueSnapshot             []byte      `json:"issue_snapshot"`
-	WorkflowStep              pgtype.Text `json:"workflow_step"`
+	AccountableUserID              pgtype.UUID `json:"accountable_user_id"`
+	SessionRolloutMissing          bool        `json:"session_rollout_missing"`
+	RetiredSessionID               pgtype.Text `json:"retired_session_id"`
+	QuickActionsDisabled           bool        `json:"quick_actions_disabled"`
+	RegenerateQuickActionsFor      pgtype.UUID `json:"regenerate_quick_actions_for"`
+	BranchName                     pgtype.Text `json:"branch_name"`
+	DurableWorkDir                 pgtype.Text `json:"durable_work_dir"`
+	ChannelContextRevision         pgtype.Int8 `json:"channel_context_revision"`
+	CommentThreadID                pgtype.UUID `json:"comment_thread_id"`
+	CancelledByType                pgtype.Text `json:"cancelled_by_type"`
+	CancelledByID                  pgtype.UUID `json:"cancelled_by_id"`
+	CancelledByName                pgtype.Text `json:"cancelled_by_name"`
+	IssueSnapshot                  []byte      `json:"issue_snapshot"`
+	WorkflowStep                   pgtype.Text `json:"workflow_step"`
+	AutopilotOverloadWithoutOutput bool        `json:"autopilot_overload_without_output"`
 }
 
 type AgentToLabel struct {
@@ -354,24 +355,28 @@ type AutopilotRuleVersion struct {
 }
 
 type AutopilotRun struct {
-	ID                 pgtype.UUID        `json:"id"`
-	AutopilotID        pgtype.UUID        `json:"autopilot_id"`
-	TriggerID          pgtype.UUID        `json:"trigger_id"`
-	Source             string             `json:"source"`
-	Status             string             `json:"status"`
-	IssueID            pgtype.UUID        `json:"issue_id"`
-	TaskID             pgtype.UUID        `json:"task_id"`
-	TriggeredAt        pgtype.Timestamptz `json:"triggered_at"`
-	CompletedAt        pgtype.Timestamptz `json:"completed_at"`
-	FailureReason      pgtype.Text        `json:"failure_reason"`
-	TriggerPayload     []byte             `json:"trigger_payload"`
-	Result             []byte             `json:"result"`
-	CreatedAt          pgtype.Timestamptz `json:"created_at"`
-	SquadID            pgtype.UUID        `json:"squad_id"`
-	PlannedAt          pgtype.Timestamptz `json:"planned_at"`
-	WebhookDeliveryID  pgtype.UUID        `json:"webhook_delivery_id"`
-	QuotaReservationID pgtype.UUID        `json:"quota_reservation_id"`
-	ReasonCode         pgtype.Text        `json:"reason_code"`
+	ID                         pgtype.UUID        `json:"id"`
+	AutopilotID                pgtype.UUID        `json:"autopilot_id"`
+	TriggerID                  pgtype.UUID        `json:"trigger_id"`
+	Source                     string             `json:"source"`
+	Status                     string             `json:"status"`
+	IssueID                    pgtype.UUID        `json:"issue_id"`
+	TaskID                     pgtype.UUID        `json:"task_id"`
+	TriggeredAt                pgtype.Timestamptz `json:"triggered_at"`
+	CompletedAt                pgtype.Timestamptz `json:"completed_at"`
+	FailureReason              pgtype.Text        `json:"failure_reason"`
+	TriggerPayload             []byte             `json:"trigger_payload"`
+	Result                     []byte             `json:"result"`
+	CreatedAt                  pgtype.Timestamptz `json:"created_at"`
+	SquadID                    pgtype.UUID        `json:"squad_id"`
+	PlannedAt                  pgtype.Timestamptz `json:"planned_at"`
+	WebhookDeliveryID          pgtype.UUID        `json:"webhook_delivery_id"`
+	QuotaReservationID         pgtype.UUID        `json:"quota_reservation_id"`
+	ReasonCode                 pgtype.Text        `json:"reason_code"`
+	ScheduleRevision           pgtype.Text        `json:"schedule_revision"`
+	ScheduleRecoverySuppressed bool               `json:"schedule_recovery_suppressed"`
+	RecoveryOfRunID            pgtype.UUID        `json:"recovery_of_run_id"`
+	RecoveryPlannedAt          pgtype.Timestamptz `json:"recovery_planned_at"`
 }
 
 type AutopilotSubscriber struct {

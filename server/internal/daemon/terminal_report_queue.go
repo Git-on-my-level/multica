@@ -45,6 +45,7 @@ const (
 // untouched and reported on every replay pass; downgrading must never delete a
 // payload merely because the older binary cannot decode it.
 type persistedTerminalTaskReport struct {
+	OverloadWithoutOutput bool                    `json:"autopilot_overload_without_output,omitempty"`
 	LauncherClaim         *protocol.LauncherClaim `json:"launcher_claim,omitempty"`
 	Version               int                     `json:"version"`
 	CreatedAt             time.Time               `json:"created_at"`
@@ -149,6 +150,7 @@ func persistedTerminalReport(report terminalTaskReport, createdAt time.Time) (pe
 		DurableWorkDir:        report.durableWorkDir,
 		FailureReason:         report.failureReason,
 		SessionRolloutMissing: report.sessionRolloutMissing,
+		OverloadWithoutOutput: report.overloadWithoutOutput,
 		RetiredSessionID:      report.retiredSessionID,
 	}, nil
 }
@@ -181,6 +183,7 @@ func (record persistedTerminalTaskReport) terminalReport() (terminalTaskReport, 
 		durableWorkDir:        record.DurableWorkDir,
 		failureReason:         record.FailureReason,
 		sessionRolloutMissing: record.SessionRolloutMissing,
+		overloadWithoutOutput: record.OverloadWithoutOutput,
 		retiredSessionID:      record.RetiredSessionID,
 	}, nil
 }

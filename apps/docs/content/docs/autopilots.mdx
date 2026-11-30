@@ -169,7 +169,7 @@ A fully processed webhook delivery can be replayed from its detail view. A repla
 
 ## Failures, pausing, and deletion
 
-A failed run in run-only mode is not retried automatically; the next schedule still fires as planned. Create-issue mode produces regular issue runs, and infrastructure failures follow the rules in [Runs](/tasks#failures-and-automatic-retries).
+The next scheduled occurrence fires as planned after a run-only failure. If scheduled recovery is enabled and the OpenCode runtime confirms that the provider rejected the run as temporarily overloaded before producing any output, Multica can recover that occurrence once after at least one minute. Run history retains the original failure. In CLI JSON, the recovery includes the original `planned_at` and `recovery_of_run_id`. Create-issue mode produces regular issue runs, and infrastructure failures follow the rules in [Runs](/tasks#failures-and-automatic-retries).
 
 Multica periodically checks whether recent runs keep failing: when the past 7 days have at least 50 completed or failed runs with a failure rate of 90%, the system pauses the autopilot and notifies its creator; fix the cause, then resume it manually.
 

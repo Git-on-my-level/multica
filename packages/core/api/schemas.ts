@@ -3159,6 +3159,8 @@ export const AutopilotRunSchema = z.object({
   status: z.string().default("failed"),
   issue_id: z.string().nullable().default(null),
   task_id: z.string().nullable().default(null),
+  planned_at: z.string().optional().catch(undefined),
+  recovery_of_run_id: z.string().optional().catch(undefined),
   triggered_at: z.string().default(""),
   completed_at: z.string().nullable().default(null),
   failure_reason: z.string().nullable().default(null),

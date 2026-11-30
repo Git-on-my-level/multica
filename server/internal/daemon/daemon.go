@@ -266,16 +266,17 @@ const (
 // reportTerminalTask gives the durable outbox one insertion point without
 // revisiting every task exit when it is added.
 type terminalTaskReport struct {
-	launcherClaim  *protocol.LauncherClaim
-	kind           terminalTaskReportKind
-	taskID         string
-	output         string
-	branchName     string
-	errorMessage   string
-	sessionID      string
-	workDir        string
-	durableWorkDir string
-	failureReason  string
+	launcherClaim         *protocol.LauncherClaim
+	kind                  terminalTaskReportKind
+	taskID                string
+	output                string
+	branchName            string
+	errorMessage          string
+	sessionID             string
+	workDir               string
+	durableWorkDir        string
+	failureReason         string
+	overloadWithoutOutput bool
 	// sessionRolloutMissing is true when the daemon withheld this task's Codex
 	// session because its rollout was not in the store (MUL-5305). The server
 	// clears the resume pointer and flags the continuity gap for the next claim.
@@ -6896,6 +6897,7 @@ func (d *Daemon) reportTaskResult(ctx context.Context, taskID string, result Tas
 			// they want to see how far it got.
 			branchName:            result.BranchName,
 			failureReason:         failureReason,
+			overloadWithoutOutput: result.AutopilotOverloadWithoutOutput,
 			sessionRolloutMissing: result.SessionRolloutMissing,
 			retiredSessionID:      result.RetiredSessionID,
 		}); err != nil {
@@ -7004,7 +7006,7 @@ func (d *Daemon) sendTerminalTaskReport(ctx context.Context, report terminalTask
 				"error": protocol.LauncherUnavailableDetail, "failure_reason": "runtime_offline", "launcher_claim": report.launcherClaim,
 			}, nil, schedule)
 		}
-		return d.client.failTaskWithRetrySchedule(ctx, report.taskID, report.errorMessage, report.sessionID, report.workDir, report.branchName, report.failureReason, report.sessionRolloutMissing, report.retiredSessionID, report.durableWorkDir, schedule)
+		return d.client.failTaskWithRetrySchedule(ctx, report.taskID, report.errorMessage, report.sessionID, report.workDir, report.branchName, report.failureReason, report.sessionRolloutMissing, report.retiredSessionID, report.durableWorkDir, report.overloadWithoutOutput, schedule)
 	default:
 		return fmt.Errorf("unsupported terminal task report kind %d", report.kind)
 	}
@@ -9714,6 +9716,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		}
 	}
 	outputObserver := &taskOutputObserver{}
+	if task.AutopilotObserveOverload && task.AutopilotRunID != "" {
+		outputObserver.autopilot = &autopilotOutputEvidence{}
+		execOpts.ObserveAutopilotOverload = true
+	}
 	ctx = withTaskOutputObserver(ctx, outputObserver)
 	// STOE-30: mirror the agent's cumulative token counters into task_usage
 	// while the run is live, so a long run's cost moves on the board instead of
@@ -10152,6 +10158,8 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			EnvRoot:       env.RootDir,
 			Usage:         usageEntries,
 			FailureReason: failureReason,
+			AutopilotOverloadWithoutOutput: result.AutopilotOverloadWithoutOutput &&
+				outputObserver.autopilot.confirmsOverload(errMsg, result.Output),
 		}, nil
 	}
 }
@@ -10524,6 +10532,15 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 	agentCtx, agentCancel := context.WithCancel(ctx)
 	defer agentCancel()
 
+	outputObserver := taskOutputObserverFromContext(ctx)
+	var autopilotEvidence *autopilotOutputEvidence
+	if outputObserver != nil {
+		autopilotEvidence = outputObserver.autopilot
+	}
+	if autopilotEvidence != nil {
+		autopilotEvidence.executions.Add(1)
+	}
+
 	session, err := backend.Execute(agentCtx, prompt, opts)
 	if err != nil {
 		// One provider-agnostic boundary for launches: every backend's
@@ -10539,7 +10556,6 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 	d.runningTasks.Add(1)
 	defer d.runningTasks.Add(-1)
 	phaseRecorder.Mark(taskPhaseRuntimeStarted)
-	outputObserver := taskOutputObserverFromContext(ctx)
 	outputObserver.begin()
 	taskLog.Debug("backend started, draining messages")
 
@@ -10756,7 +10772,13 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 			select {
 			case msg, ok := <-session.Messages:
 				if !ok {
+					if autopilotEvidence != nil && drainCtx.Err() == nil {
+						autopilotEvidence.drained.Store(true)
+					}
 					goto drainDone
+				}
+				if autopilotEvidence != nil {
+					autopilotEvidence.observe(msg.Type, msg.Content)
 				}
 				if isTaskOutputReceived(msg) {
 					phaseRecorder.Mark(taskPhaseFirstOutputReceived)

@@ -35,12 +35,17 @@ type TxStarter interface {
 }
 
 type AutopilotService struct {
-	Queries      *db.Queries
-	TxStarter    TxStarter
-	Bus          *events.Bus
-	TaskSvc      *TaskService
-	Entitlements entitlement.Provider
-	QuotaMetrics AutopilotQuotaMetrics
+	Queries                 *db.Queries
+	TxStarter               TxStarter
+	Bus                     *events.Bus
+	TaskSvc                 *TaskService
+	Entitlements            entitlement.Provider
+	QuotaMetrics            AutopilotQuotaMetrics
+	ScheduleRecoveryEnabled bool
+
+	// Recovery admissions nest quota reservation in the run/task transaction.
+	// Quota side effects must use the original service after its commit.
+	afterRecoveryCommit func(func(*AutopilotService))
 }
 
 // DefaultAutopilotTriggerTimezone is the timezone used to render Autopilot
@@ -601,6 +606,11 @@ func (s *AutopilotService) dispatchAutopilot(
 		initialStatus = "running"
 	}
 
+	var scheduleRevision pgtype.Text
+	if s.ScheduleRecoveryEnabled && source == "schedule" && plannedAt.Valid && initialStatus == "running" {
+		scheduleRevision = s.captureAutopilotScheduleRevision(ctx, autopilot, triggerID, plannedAt.Time)
+	}
+
 	run, reused, err := s.createAutopilotRunWithQuota(ctx, autopilot.WorkspaceID, source, idempotencyKey, db.CreateAutopilotRunParams{
 		ID:                dbid.NewV7(),
 		AutopilotID:       autopilot.ID,
@@ -610,6 +620,7 @@ func (s *AutopilotService) dispatchAutopilot(
 		TriggerPayload:    payload,
 		SquadID:           autopilotSquadAttribution(autopilot),
 		PlannedAt:         plannedAt,
+		ScheduleRevision:  scheduleRevision,
 		WebhookDeliveryID: webhookDeliveryID,
 	})
 	if err != nil {
@@ -691,20 +702,24 @@ func (s *AutopilotService) dispatchAutopilotRun(
 	// Update last_run_at on the autopilot.
 	s.Queries.UpdateAutopilotLastRunAt(ctx, autopilot.ID)
 
+	s.publishAutopilotRunStarted(autopilot, *run)
+	return run, "", nil
+}
+
+func (s *AutopilotService) publishAutopilotRunStarted(ap db.Autopilot, run db.AutopilotRun) {
 	// Publish run start event.
 	s.Bus.Publish(events.Event{
 		Type:        protocol.EventAutopilotRunStart,
-		WorkspaceID: util.UUIDToString(autopilot.WorkspaceID),
+		WorkspaceID: util.UUIDToString(ap.WorkspaceID),
 		ActorType:   "system",
 		Payload: map[string]any{
 			"run_id":       util.UUIDToString(run.ID),
-			"autopilot_id": util.UUIDToString(autopilot.ID),
-			"source":       source,
+			"autopilot_id": util.UUIDToString(ap.ID),
+			"source":       run.Source,
 			"status":       run.Status,
 		},
 	})
 
-	return run, "", nil
 }
 
 // guardAutopilotProjectAccess skips a run whose autopilot is bound to a
@@ -1051,28 +1066,54 @@ func (e *errDispatchSkipped) Error() string { return e.reason }
 // admission and dispatch, or the runtime went offline in the gap, we still
 // fail closed instead of enqueueing a doomed task.
 func (s *AutopilotService) dispatchRunOnly(ctx context.Context, ap db.Autopilot, run *db.AutopilotRun, actorUserID pgtype.UUID) error {
+	task, attr, err := s.createAutopilotRunOnlyTask(ctx, ap, *run, actorUserID)
+	if err != nil {
+		return err
+	}
+
+	// Only a manual "run now" carries HumanAction; schedule/webhook fires do not.
+	s.TaskSvc.RecordHumanDelegation(ctx, attr)
+
+	// Update run with task reference.
+	updatedRun, err := s.Queries.UpdateAutopilotRunRunning(ctx, db.UpdateAutopilotRunRunningParams{
+		ID:     run.ID,
+		TaskID: task.ID,
+	})
+	if err != nil {
+		slog.Warn("failed to update run with task_id", "run_id", util.UUIDToString(run.ID), "error", err)
+	} else {
+		*run = updatedRun
+	}
+
+	s.notifyAutopilotTaskEnqueued(ctx, ap, *run, task)
+	return nil
+}
+
+func (s *AutopilotService) createAutopilotRunOnlyTask(
+	ctx context.Context, ap db.Autopilot, run db.AutopilotRun, actorUserID pgtype.UUID,
+) (db.AgentTaskQueue, attribution.Result, error) {
 	agent, _, err := s.resolveAutopilotLeader(ctx, ap)
 	if err != nil {
 		// Same admission-vs-failure classification as shouldSkipDispatch:
 		// if the row disappeared or the squad was archived between
 		// admission and dispatch, that is a skip, not a failure.
 		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errSquadArchived) {
-			return &errDispatchSkipped{reason: formatAdmissionReason(ap, "assignee no longer resolvable"), code: dispatch.ReasonTargetUnavailable}
+			return db.AgentTaskQueue{}, attribution.Result{}, &errDispatchSkipped{reason: formatAdmissionReason(ap, "assignee no longer resolvable"), code: dispatch.ReasonTargetUnavailable}
 		}
-		return fmt.Errorf("resolve leader: %w", err)
+		return db.AgentTaskQueue{}, attribution.Result{}, fmt.Errorf("resolve leader: %w", err)
 	}
 	verdict, err := AgentReadiness(ctx, s.runtimeLookup(), agent)
 	if err != nil {
-		return fmt.Errorf("check agent readiness: %w", err)
+		return db.AgentTaskQueue{}, attribution.Result{}, fmt.Errorf("check agent readiness: %w", err)
 	}
 	if !verdict.Ready() {
-		return &errDispatchSkipped{reason: formatAdmissionReason(ap, verdict.Detail), code: verdict.Reason}
+		return db.AgentTaskQueue{}, attribution.Result{}, &errDispatchSkipped{reason: formatAdmissionReason(ap, verdict.Detail), code: verdict.Reason}
 	}
 
 	// Fail-closed invocation gate for squad autopilots (admission principal =
 	// manual clicker, else the trigger's created_by — see autopilotAdmitInvoke).
 	if ap.AssigneeType == "squad" && !s.autopilotAdmitInvoke(ctx, ap, agent, actorUserID, run.TriggerID) {
-		return &errDispatchSkipped{reason: formatAdmissionReason(ap, "not allowed to invoke private squad leader"), code: dispatch.ReasonInvocationNotAllowed}
+		return db.AgentTaskQueue{}, attribution.Result{}, &errDispatchSkipped{reason: formatAdmissionReason(ap, "not allowed to invoke private squad leader"), code: dispatch.ReasonInvocationNotAllowed}
 	}
 
 	// Attribution splits on the trigger only to pick WHICH human and which source
@@ -1100,7 +1141,7 @@ func (s *AutopilotService) dispatchRunOnly(ctx context.Context, ap db.Autopilot,
 	// workspace is fail-closed (MUL-4302 §3.5).
 	autopilotAttr, err = s.TaskSvc.applyAttributionFallback(ctx, autopilotAttr, agent)
 	if err != nil {
-		return &errDispatchSkipped{reason: formatAdmissionReason(ap, "workspace fail-closed: no accountable human for autopilot run"), code: dispatch.ReasonAttributionBlocked}
+		return db.AgentTaskQueue{}, attribution.Result{}, &errDispatchSkipped{reason: formatAdmissionReason(ap, "workspace fail-closed: no accountable human for autopilot run"), code: dispatch.ReasonAttributionBlocked}
 	}
 	apSource, _, apEvidenceKind, apEvidenceRef := attributionCreateParams(autopilotAttr)
 	task, err := s.Queries.CreateAutopilotTask(ctx, db.CreateAutopilotTaskParams{
@@ -1124,22 +1165,12 @@ func (s *AutopilotService) dispatchRunOnly(ctx context.Context, ap db.Autopilot,
 		TriggerEvidenceRefID: apEvidenceRef,
 	})
 	if err != nil {
-		return fmt.Errorf("create autopilot task: %w", err)
+		return db.AgentTaskQueue{}, attribution.Result{}, fmt.Errorf("create autopilot task: %w", err)
 	}
-	// Only a manual "run now" carries HumanAction; schedule/webhook fires do not.
-	s.TaskSvc.RecordHumanDelegation(ctx, autopilotAttr)
+	return task, autopilotAttr, nil
+}
 
-	// Update run with task reference.
-	updatedRun, err := s.Queries.UpdateAutopilotRunRunning(ctx, db.UpdateAutopilotRunRunningParams{
-		ID:     run.ID,
-		TaskID: task.ID,
-	})
-	if err != nil {
-		slog.Warn("failed to update run with task_id", "run_id", util.UUIDToString(run.ID), "error", err)
-	} else {
-		*run = updatedRun
-	}
-
+func (s *AutopilotService) notifyAutopilotTaskEnqueued(ctx context.Context, ap db.Autopilot, run db.AutopilotRun, task db.AgentTaskQueue) {
 	// Drop the empty-claim cache and wake the daemon. dispatchRunOnly
 	// inserts the task row directly via Queries.CreateAutopilotTask
 	// (bypassing TaskService.Enqueue*), so without this the runtime
@@ -1152,7 +1183,6 @@ func (s *AutopilotService) dispatchRunOnly(ctx context.Context, ap db.Autopilot,
 		"task_id", util.UUIDToString(task.ID),
 		"run_id", util.UUIDToString(run.ID),
 	)
-	return nil
 }
 
 // SyncRunFromIssue updates the autopilot run when its linked issue reaches a

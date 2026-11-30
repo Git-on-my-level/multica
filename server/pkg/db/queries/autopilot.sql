@@ -317,6 +317,10 @@ RETURNING *;
 -- Autopilot Run Management
 -- =====================
 
+-- name: LockAutopilotRunAdmission :one
+-- Serialize an admission decision against another run insert and rule edits.
+SELECT id FROM autopilot WHERE id = $1 FOR NO KEY UPDATE;
+
 -- name: CreateAutopilotRun :one
 -- squad_id is an attribution hook: set to the assignee squad when the
 -- parent autopilot has assignee_type='squad', NULL otherwise. The executing
@@ -331,13 +335,18 @@ RETURNING *;
 -- a second run for the same (trigger_id, planned_at) pair (MUL-3551).
 INSERT INTO autopilot_run (
     autopilot_id, trigger_id, source, status, trigger_payload, squad_id, planned_at,
-    webhook_delivery_id, quota_reservation_id, reason_code, id
-) VALUES (
-    $1, sqlc.narg('trigger_id'), $2, $3, sqlc.narg('trigger_payload'),
-    sqlc.narg('squad_id'), sqlc.narg('planned_at'),
+    webhook_delivery_id, quota_reservation_id, reason_code, id,
+    schedule_revision, recovery_of_run_id, recovery_planned_at
+)
+SELECT locked.id, sqlc.narg('trigger_id'), sqlc.arg('source'), sqlc.arg('status'),
+    sqlc.narg('trigger_payload'), sqlc.narg('squad_id'), sqlc.narg('planned_at'),
     sqlc.narg('webhook_delivery_id'), sqlc.narg('quota_reservation_id'),
-    sqlc.narg('reason_code'), COALESCE(sqlc.narg('id')::uuid, gen_random_uuid())
-) RETURNING *;
+    sqlc.narg('reason_code'), COALESCE(sqlc.narg('id')::uuid, gen_random_uuid()),
+    sqlc.narg('schedule_revision'), sqlc.narg('recovery_of_run_id'), sqlc.narg('recovery_planned_at')
+FROM (
+    SELECT ap.id FROM autopilot ap WHERE ap.id = sqlc.arg('autopilot_id') FOR NO KEY UPDATE
+) AS locked
+RETURNING autopilot_run.*;
 
 -- name: GetAutopilotRunByTriggerAndPlanned :one
 -- Idempotent lookup used by DispatchAutopilotForPlan to detect a

@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
 // opencodeTerminateGraceNanos optionally overrides, in nanoseconds, how long a
@@ -421,6 +423,8 @@ func (b *opencodeBackend) Execute(ctx context.Context, prompt string, opts ExecO
 			DurationMs: duration.Milliseconds(),
 			SessionID:  scanResult.sessionID,
 			Usage:      usage,
+			AutopilotOverloadWithoutOutput: opts.ObserveAutopilotOverload && scanResult.overloadWithoutOutput &&
+				writeErr == nil && scanResult.status == "failed" && scanResult.errMsg == taskfailure.AutopilotOverloadDiagnostic,
 		}
 	}()
 
@@ -438,12 +442,13 @@ func openCodeRecordProcessStart(opts ExecOptions) func() {
 
 // eventResult holds the accumulated state from processing the event stream.
 type eventResult struct {
-	status           string
-	errMsg           string
-	output           string
-	sessionID        string
-	usage            TokenUsage // accumulated token usage across all steps
-	noTerminalSignal bool       // guard fired: the stream ended without evidence the run actually finished
+	overloadWithoutOutput bool
+	status                string
+	errMsg                string
+	output                string
+	sessionID             string
+	usage                 TokenUsage // accumulated token usage across all steps
+	noTerminalSignal      bool       // guard fired: the stream ended without evidence the run actually finished
 	// sawTerminalSignal is positive evidence that the run actually finished: a
 	// step_finish closed the last step with no continuation pending and with
 	// something to show for it. It is NOT the negation of noTerminalSignal — a
@@ -510,6 +515,8 @@ func (b *opencodeBackend) processEventsWithAttempts(r io.Reader, ch chan<- Messa
 	// terminal signal. See the EOF check below for why.
 	exitIsTerminal := opencodeUsesV2Contract(b.cfg)
 
+	otherOutput := false
+
 	scanner := newAgentStreamScanner(r)
 
 	for scanner.Scan() {
@@ -520,6 +527,7 @@ func (b *opencodeBackend) processEventsWithAttempts(r io.Reader, ch chan<- Messa
 
 		var event opencodeEvent
 		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			otherOutput = true
 			continue
 		}
 
@@ -540,6 +548,24 @@ func (b *opencodeBackend) processEventsWithAttempts(r io.Reader, ch chan<- Messa
 			// Publish it for the cancellation handler, which needs a session id
 			// to interrupt a 2.x run server-side. No-op when b has no tracker.
 			b.session.set(event.SessionID)
+		}
+
+		switch event.Type {
+		case "step_start":
+		case "step_finish":
+			// The CLI only emits tool_use after the tool finishes. A step
+			// that requested a tool is already ambiguous at this boundary.
+			tokens := event.Part.Tokens
+			if event.Part.Reason == "tool-calls" || (tokens != nil && (tokens.Output > 0 || tokens.Reasoning > 0)) {
+				otherOutput = true
+			}
+		case "error":
+			if event.Error == nil || event.Error.Message() != taskfailure.AutopilotOverloadDiagnostic {
+				otherOutput = true
+			}
+		default:
+			// Includes tool calls that may have been dropped by trySend.
+			otherOutput = true
 		}
 
 		switch event.Type {
@@ -602,6 +628,7 @@ func (b *opencodeBackend) processEventsWithAttempts(r io.Reader, ch chan<- Messa
 
 	// Check for scanner errors (e.g. broken pipe, read errors).
 	if scanErr := scanner.Err(); scanErr != nil {
+		otherOutput = true
 		b.cfg.Logger.Warn("opencode stdout scanner error", "error", scanErr)
 		if finalStatus == "completed" {
 			finalStatus = "failed"
@@ -650,12 +677,13 @@ func (b *opencodeBackend) processEventsWithAttempts(r io.Reader, ch chan<- Messa
 	}
 
 	return eventResult{
-		status:           finalStatus,
-		errMsg:           finalError,
-		output:           output.String(),
-		sessionID:        sessionID,
-		usage:            usage,
-		noTerminalSignal: noTerminalSignal,
+		overloadWithoutOutput: finalError == taskfailure.AutopilotOverloadDiagnostic && !otherOutput,
+		status:                finalStatus,
+		errMsg:                finalError,
+		output:                output.String(),
+		sessionID:             sessionID,
+		usage:                 usage,
+		noTerminalSignal:      noTerminalSignal,
 		// On 2.x a step_finish proves only that an intermediate step closed —
 		// the final one routinely never reports — so the stream never carries
 		// positive proof of completion there, and a failed prompt write must
