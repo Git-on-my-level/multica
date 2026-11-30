@@ -1873,3 +1873,26 @@ func TestOpenCodeCountsAdmissionAttempts(t *testing.T) {
 		t.Fatalf("attempts=%d, throttled=%d, want 4 and 2", attempts, throttle)
 	}
 }
+
+func TestOpencodeAutopilotOverloadOutputEvidence(t *testing.T) {
+	const overload = `{"type":"error","error":{"type":"provider.rate-limit","message":"Service temporarily overloaded"}}`
+	for _, tc := range []struct {
+		name, before string
+		want         bool
+	}{
+		{name: "only the overload", before: `{"type":"step_start"}`, want: true},
+		{name: "step requested a tool", before: `{"type":"step_finish","part":{"reason":"tool-calls"}}`},
+		{name: "dropped tool call", before: `{"type":"tool_use","part":{"tool":"write"}}`},
+		{name: "dropped text", before: `{"type":"text","part":{"text":"partial result"}}`},
+		{name: "malformed event", before: `{"type":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &opencodeBackend{cfg: Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}
+			// An unbuffered channel without a receiver drops every live event.
+			result := backend.processEvents(strings.NewReader(tc.before+"\n"+overload), make(chan Message))
+			if result.overloadWithoutOutput != tc.want {
+				t.Fatalf("evidence = %v, want %v; terminal error = %q", result.overloadWithoutOutput, tc.want, result.errMsg)
+			}
+		})
+	}
+}

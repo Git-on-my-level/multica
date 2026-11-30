@@ -42,6 +42,10 @@ package taskfailure
 
 import "strings"
 
+// AutopilotOverloadDiagnostic is the exact provider rejection that can qualify
+// a scheduled run for recovery after the runtime confirms it produced no output.
+const AutopilotOverloadDiagnostic = "provider.rate-limit: Service temporarily overloaded"
+
 // Reason is a string-backed enum of the canonical failure_reason values
 // stored in agent_task_queue.failure_reason. Use the Reason* constants
 // rather than string literals so the compiler catches typos and a future

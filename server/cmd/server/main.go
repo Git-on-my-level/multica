@@ -740,6 +740,7 @@ func main() {
 	// that cache's version, so an idle runtime could keep returning an empty
 	// claim until the cache TTL expires.
 	taskSvc, autopilotSvc := backgroundServices(h)
+	autopilotSvc.ScheduleRecoveryEnabled, _ = strconv.ParseBool(os.Getenv("MULTICA_AUTOPILOT_SCHEDULE_RECOVERY_ENABLED"))
 	registerAutopilotListeners(bus, autopilotSvc)
 
 	// Construct a LivenessStore that mirrors the one wired into the HTTP
@@ -876,7 +877,11 @@ func main() {
 	if err := schedulerMgr.Register(scheduler.ChatWakeupJob(&service.ChatWakeupService{Tasks: taskSvc})); err != nil {
 		slog.Error("scheduler: register chat wakeups", "error", err)
 	}
-	if err := schedulerMgr.Register(scheduler.AutopilotScheduleDispatchJob(pool, queries, autopilotSvc)); err != nil {
+	autopilotSchedule := scheduler.AutopilotScheduleDispatchJob(pool, queries, autopilotSvc)
+	if autopilotSvc.ScheduleRecoveryEnabled {
+		autopilotSchedule.AfterPlans = autopilotSvc.RecoverAutopilotSchedules
+	}
+	if err := schedulerMgr.Register(autopilotSchedule); err != nil {
 		slog.Warn("scheduler: failed to register autopilot_schedule_dispatch job", "error", err)
 	}
 	// Manifest-declared Plugin schedules share the same durable lease and retry

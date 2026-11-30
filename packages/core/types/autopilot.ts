@@ -137,6 +137,8 @@ export interface AutopilotRun {
   status: AutopilotRunStatus;
   issue_id: string | null;
   task_id: string | null;
+  planned_at?: string;
+  recovery_of_run_id?: string;
   triggered_at: string;
   completed_at: string | null;
   failure_reason: string | null;

@@ -3,9 +3,12 @@ package daemon
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/multica-ai/multica/server/pkg/agent"
 	"github.com/multica-ai/multica/server/pkg/awakeclock"
+	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
 // silentResumeRetireThreshold is how long a RESUMED run must have gone without
@@ -25,6 +28,25 @@ import (
 // on every trigger.
 const silentResumeRetireThreshold = 5 * time.Minute
 
+// autopilotOutputEvidence tracks the stream before transcript upload, which is
+// best-effort. An incomplete drain or a second backend execution is ambiguous.
+type autopilotOutputEvidence struct {
+	executions  atomic.Int32
+	drained     atomic.Bool
+	otherOutput atomic.Bool
+}
+
+func (e *autopilotOutputEvidence) observe(msgType agent.MessageType, content string) {
+	if msgType != agent.MessageStatus && (msgType != agent.MessageError || content != taskfailure.AutopilotOverloadDiagnostic) {
+		e.otherOutput.Store(true)
+	}
+}
+
+func (e *autopilotOutputEvidence) confirmsOverload(errText, output string) bool {
+	return e != nil && errText == taskfailure.AutopilotOverloadDiagnostic && output == "" &&
+		e.executions.Load() == 1 && e.drained.Load() && !e.otherOutput.Load()
+}
+
 // taskOutputObserver records, for the most recent backend execution of a task,
 // when it started and whether it produced any agent output. Unlike
 // taskPhaseRecorder (diagnostic-only by contract) it exists to drive the
@@ -36,6 +58,7 @@ const silentResumeRetireThreshold = 5 * time.Minute
 // clock keeps counting through sleep, which would permanently retire a healthy
 // conversation. Same reasoning as the idle watchdog (MUL-7851 / #9201).
 type taskOutputObserver struct {
+	autopilot *autopilotOutputEvidence
 	// clock returns awake-time readings; nil means awakeclock.Now. Tests
 	// inject a fake to simulate host suspend.
 	clock func() time.Duration

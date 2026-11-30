@@ -186,6 +186,11 @@ func (m *Manager) runJob(ctx context.Context, job *JobSpec, now time.Time) error
 			m.processPlan(ctx, job, scope, planTime, now)
 		}
 	}
+	if job.AfterPlans != nil {
+		afterCtx, cancel := context.WithTimeout(ctx, job.RunTimeout)
+		defer cancel()
+		return job.AfterPlans(afterCtx, now)
+	}
 	return nil
 }
 

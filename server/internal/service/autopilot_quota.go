@@ -129,6 +129,11 @@ func (s *AutopilotService) createAutopilotRunWithQuota(
 	}
 	defer tx.Rollback(ctx)
 	qtx := s.Queries.WithTx(tx)
+	// Recovery holds this lock before reserving quota and needs an unlocked
+	// view of competing run admissions after it acquires the same lock.
+	if _, err := qtx.LockAutopilotRunAdmission(ctx, params.AutopilotID); err != nil {
+		return db.AutopilotRun{}, false, fmt.Errorf("lock autopilot admission: %w", err)
+	}
 	periodArgs := db.EnsureAutopilotQuotaPeriodParams{
 		WorkspaceID: workspaceID,
 		PeriodStart: pgtype.Timestamptz{Time: policy.periodStart, Valid: true},
@@ -162,7 +167,9 @@ func (s *AutopilotService) createAutopilotRunWithQuota(
 			if err := tx.Commit(ctx); err != nil {
 				return db.AutopilotRun{}, false, fmt.Errorf("commit idempotent quota admission: %w", err)
 			}
-			s.recordAutopilotQuotaDecision(policy.action, source, "reused")
+			s.afterAutopilotQuotaCommit(func(s *AutopilotService) {
+				s.recordAutopilotQuotaDecision(policy.action, source, "reused")
+			})
 			return run, true, nil
 		}
 	}
@@ -185,9 +192,11 @@ func (s *AutopilotService) createAutopilotRunWithQuota(
 		// Overage recording and Inbox delivery are presentation-only. They run
 		// after the admission transaction commits so a failed write can never turn
 		// the quota response into a 500 or roll back blocked counts.
-		s.recordAutopilotQuotaExceeded(ctx, policy, workspaceID, period)
-		s.deliverAutopilotQuotaRejectionNotice(ctx, policy, workspaceID, source, params)
-		s.recordAutopilotQuotaDecision(policy.action, source, "blocked")
+		s.afterAutopilotQuotaCommit(func(s *AutopilotService) {
+			s.recordAutopilotQuotaExceeded(ctx, policy, workspaceID, period)
+			s.deliverAutopilotQuotaRejectionNotice(ctx, policy, workspaceID, source, params)
+			s.recordAutopilotQuotaDecision(policy.action, source, "blocked")
+		})
 		return db.AutopilotRun{}, false, &AutopilotQuotaExceededError{
 			Used: period.UsedCount, Reserved: period.ReservedCount,
 			Limit: policy.limit, ResetAt: policy.resetAt,
@@ -216,17 +225,27 @@ func (s *AutopilotService) createAutopilotRunWithQuota(
 	if err := tx.Commit(ctx); err != nil {
 		return db.AutopilotRun{}, false, fmt.Errorf("commit quota admission: %w", err)
 	}
-	result := "admitted"
-	if wouldBlock {
-		result = "would_block"
-		s.recordAutopilotQuotaExceeded(ctx, policy, workspaceID, period)
-	} else {
-		EntitlementOverages{Queries: s.Queries}.SyncLimit(
-			ctx, workspaceID, entitlement.GateAutopilotRuns, policy.periodStart, policy.periodEnd, policy.limit,
-		)
-	}
-	s.recordAutopilotQuotaDecision(policy.action, source, result)
+	s.afterAutopilotQuotaCommit(func(s *AutopilotService) {
+		result := "admitted"
+		if wouldBlock {
+			result = "would_block"
+			s.recordAutopilotQuotaExceeded(ctx, policy, workspaceID, period)
+		} else {
+			EntitlementOverages{Queries: s.Queries}.SyncLimit(
+				ctx, workspaceID, entitlement.GateAutopilotRuns, policy.periodStart, policy.periodEnd, policy.limit,
+			)
+		}
+		s.recordAutopilotQuotaDecision(policy.action, source, result)
+	})
 	return run, false, nil
+}
+
+func (s *AutopilotService) afterAutopilotQuotaCommit(effect func(*AutopilotService)) {
+	if s.afterRecoveryCommit != nil {
+		s.afterRecoveryCommit(effect)
+		return
+	}
+	effect(s)
 }
 
 // recordAutopilotQuotaExceeded stores an over-limit attempt. period holds the
@@ -323,6 +342,8 @@ func autopilotRunFromTerminalRow(row db.UpdateAutopilotRunTerminalWithQuotaRow) 
 		Result: row.Result, CreatedAt: row.CreatedAt, SquadID: row.SquadID,
 		PlannedAt: row.PlannedAt, WebhookDeliveryID: row.WebhookDeliveryID,
 		QuotaReservationID: row.QuotaReservationID, ReasonCode: row.ReasonCode,
+		ScheduleRevision: row.ScheduleRevision, RecoveryOfRunID: row.RecoveryOfRunID,
+		RecoveryPlannedAt: row.RecoveryPlannedAt,
 	}
 }
 

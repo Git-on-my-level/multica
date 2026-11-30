@@ -1756,6 +1756,27 @@ describe("AutopilotRunSchema", () => {
     expect(parsed.reason_code).toBeUndefined();
   });
 
+  it("preserves recovery identity and ignores malformed optional recovery fields", () => {
+    const planned_at = "2026-07-14T00:00:00Z";
+    const recovery = parseWithFallback(
+      { ...baseRun, source: "schedule", planned_at, recovery_of_run_id: "original" },
+      AutopilotRunSchema,
+      FALLBACK_AUTOPILOT_RUN,
+      ENDPOINT,
+    );
+    expect(recovery.planned_at).toBe(planned_at);
+    expect(recovery.recovery_of_run_id).toBe("original");
+    const malformed = parseWithFallback(
+      { ...baseRun, planned_at: true, recovery_of_run_id: 42 },
+      AutopilotRunSchema,
+      FALLBACK_AUTOPILOT_RUN,
+      ENDPOINT,
+    );
+    expect(malformed.id).toBe(baseRun.id);
+    expect(malformed.planned_at).toBeUndefined();
+    expect(malformed.recovery_of_run_id).toBeUndefined();
+  });
+
   it("degrades a malformed response to a non-success fallback (never a false success)", () => {
     const parsed = parseWithFallback("not-an-object", AutopilotRunSchema, FALLBACK_AUTOPILOT_RUN, ENDPOINT);
     expect(parsed).toBe(FALLBACK_AUTOPILOT_RUN);

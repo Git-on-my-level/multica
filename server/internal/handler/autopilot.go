@@ -182,10 +182,12 @@ type AutopilotRunResponse struct {
 	// non-success run (skipped/failed), persisted at the decision source. The UI
 	// localizes it instead of echoing the raw English reason (which may name a
 	// private assignee agent). Additive: nil for legacy/success-path runs.
-	ReasonCode     *string `json:"reason_code,omitempty"`
-	TriggerPayload any     `json:"trigger_payload"`
-	Result         any     `json:"result"`
-	CreatedAt      string  `json:"created_at"`
+	ReasonCode      *string `json:"reason_code,omitempty"`
+	TriggerPayload  any     `json:"trigger_payload"`
+	Result          any     `json:"result"`
+	CreatedAt       string  `json:"created_at"`
+	PlannedAt       *string `json:"planned_at,omitempty"`
+	RecoveryOfRunID *string `json:"recovery_of_run_id,omitempty"`
 }
 
 // ── Converters ──────────────────────────────────────────────────────────────
@@ -333,21 +335,28 @@ func runToResponse(r db.AutopilotRun) AutopilotRunResponse {
 	if r.Result != nil {
 		json.Unmarshal(r.Result, &result)
 	}
+	plannedAt := r.PlannedAt
+	if r.RecoveryOfRunID.Valid {
+		plannedAt = r.RecoveryPlannedAt
+	}
+
 	return AutopilotRunResponse{
-		ID:             uuidToString(r.ID),
-		AutopilotID:    uuidToString(r.AutopilotID),
-		TriggerID:      uuidToPtr(r.TriggerID),
-		Source:         r.Source,
-		Status:         r.Status,
-		IssueID:        uuidToPtr(r.IssueID),
-		TaskID:         uuidToPtr(r.TaskID),
-		TriggeredAt:    timestampToString(r.TriggeredAt),
-		CompletedAt:    timestampToPtr(r.CompletedAt),
-		FailureReason:  textToPtr(r.FailureReason),
-		ReasonCode:     textToPtr(r.ReasonCode),
-		TriggerPayload: payload,
-		Result:         result,
-		CreatedAt:      timestampToString(r.CreatedAt),
+		ID:              uuidToString(r.ID),
+		AutopilotID:     uuidToString(r.AutopilotID),
+		TriggerID:       uuidToPtr(r.TriggerID),
+		Source:          r.Source,
+		Status:          r.Status,
+		IssueID:         uuidToPtr(r.IssueID),
+		TaskID:          uuidToPtr(r.TaskID),
+		PlannedAt:       timestampToPtr(plannedAt),
+		RecoveryOfRunID: uuidToPtr(r.RecoveryOfRunID),
+		TriggeredAt:     timestampToString(r.TriggeredAt),
+		CompletedAt:     timestampToPtr(r.CompletedAt),
+		FailureReason:   textToPtr(r.FailureReason),
+		ReasonCode:      textToPtr(r.ReasonCode),
+		TriggerPayload:  payload,
+		Result:          result,
+		CreatedAt:       timestampToString(r.CreatedAt),
 	}
 }
 
@@ -1708,6 +1717,11 @@ func (h *Handler) CreateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 	defer tx.Rollback(r.Context())
 	qtx := h.Queries.WithTx(tx)
 
+	if _, err := qtx.LockAutopilotRunAdmission(r.Context(), ap.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create trigger")
+		return
+	}
+
 	trigger, err := qtx.CreateAutopilotTrigger(r.Context(), db.CreateAutopilotTriggerParams{
 		AutopilotID:    ap.ID,
 		Kind:           req.Kind,
@@ -1782,6 +1796,11 @@ func (h *Handler) createWebhookTriggerWithMintedToken(
 			return db.AutopilotTrigger{}, err
 		}
 		qtx := h.Queries.WithTx(tx)
+		if _, err := qtx.LockAutopilotRunAdmission(ctx, ap.ID); err != nil {
+			tx.Rollback(ctx)
+			return db.AutopilotTrigger{}, err
+		}
+
 		trigger, err := qtx.CreateAutopilotTrigger(ctx, db.CreateAutopilotTriggerParams{
 			AutopilotID:  ap.ID,
 			Kind:         "webhook",
@@ -2048,6 +2067,11 @@ func (h *Handler) UpdateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 	defer tx.Rollback(r.Context())
 	qtx := h.Queries.WithTx(tx)
 
+	if _, err := qtx.LockAutopilotRunAdmission(r.Context(), ap.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update trigger")
+		return
+	}
+
 	trigger, err := qtx.UpdateAutopilotTrigger(r.Context(), params)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update trigger")
@@ -2147,6 +2171,11 @@ func (h *Handler) DeleteAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 	}
 	defer tx.Rollback(r.Context())
 	qtx := h.Queries.WithTx(tx)
+
+	if _, err := qtx.LockAutopilotRunAdmission(r.Context(), ap.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete trigger")
+		return
+	}
 
 	if err := qtx.DeleteAutopilotTrigger(r.Context(), triggerUUID); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to delete trigger")

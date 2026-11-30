@@ -6009,12 +6009,13 @@ func (h *Handler) GetTaskStatus(w http.ResponseWriter, r *http.Request) {
 
 // FailTask marks a running task as failed.
 type TaskFailRequest struct {
-	LauncherClaim  *protocol.LauncherClaim `json:"launcher_claim,omitempty"`
-	Error          string                  `json:"error"`
-	SessionID      string                  `json:"session_id,omitempty"`
-	WorkDir        string                  `json:"work_dir,omitempty"`
-	DurableWorkDir string                  `json:"durable_work_dir,omitempty"`
-	FailureReason  string                  `json:"failure_reason,omitempty"`
+	AutopilotOverloadWithoutOutput bool                    `json:"autopilot_overload_without_output,omitempty"`
+	LauncherClaim                  *protocol.LauncherClaim `json:"launcher_claim,omitempty"`
+	Error                          string                  `json:"error"`
+	SessionID                      string                  `json:"session_id,omitempty"`
+	WorkDir                        string                  `json:"work_dir,omitempty"`
+	DurableWorkDir                 string                  `json:"durable_work_dir,omitempty"`
+	FailureReason                  string                  `json:"failure_reason,omitempty"`
 	// BranchName: a failed run can still have produced a branch — worktree mode
 	// commits whatever the agent left before tearing the worktree down. Report
 	// it so a partially-successful run is still findable.
@@ -6077,7 +6078,7 @@ func (h *Handler) failTask(w http.ResponseWriter, r *http.Request, taskID, works
 		}
 		task, transitioned, err = h.TaskService.FailUnstartedLauncherClaim(r.Context(), parseUUID(taskID), *req.LauncherClaim)
 	} else {
-		task, transitioned, err = h.TaskService.FailTaskWithTransition(r.Context(), parseUUID(taskID), req.Error, req.SessionID, req.WorkDir, req.BranchName, req.FailureReason, req.SessionRolloutMissing, req.RetiredSessionID, req.DurableWorkDir)
+		task, transitioned, err = h.TaskService.FailTaskWithTransition(r.Context(), parseUUID(taskID), req.Error, req.SessionID, req.WorkDir, req.BranchName, req.FailureReason, req.SessionRolloutMissing, req.RetiredSessionID, req.DurableWorkDir, req.AutopilotOverloadWithoutOutput)
 	}
 	if err != nil {
 		// A FailTask error is an infrastructure failure (the terminal

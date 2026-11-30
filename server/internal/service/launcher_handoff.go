@@ -34,7 +34,7 @@ func (s *TaskService) FailUnstartedLauncherClaim(ctx context.Context, id pgtype.
 	if rt.Provider != "opencode" {
 		return &task, false, nil
 	}
-	return s.failTaskWithTransition(ctx, id, protocol.LauncherUnavailableDetail, "", "", "", "runtime_offline", false, "", "", &claim, pgtype.Timestamptz{Time: stamp, Valid: true})
+	return s.failTaskWithTransition(ctx, id, protocol.LauncherUnavailableDetail, "", "", "", "runtime_offline", false, "", "", false, &claim, pgtype.Timestamptz{Time: stamp, Valid: true})
 }
 
 func launcherRecoveryEligible(task db.AgentTaskQueue, ordinaryRetry bool) bool {

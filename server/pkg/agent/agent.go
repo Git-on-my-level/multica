@@ -24,6 +24,10 @@ type Backend interface {
 
 // ExecOptions configures a single execution.
 type ExecOptions struct {
+	// ObserveAutopilotOverload asks supporting backends to attest that the
+	// exact overload ended the turn before any agent output or tool work.
+	ObserveAutopilotOverload bool
+
 	// OpenCodeAttempt reports the run transport's step starts and structured
 	// HTTP 429 retry/error events. True identifies a throttled attempt.
 	OpenCodeAttempt func(throttled bool)
@@ -325,6 +329,10 @@ type Result struct {
 	DurationMs int64
 	SessionID  string
 	Usage      map[string]TokenUsage // keyed by model name
+	// AutopilotOverloadWithoutOutput is positive evidence from a backend's
+	// source stream, before the best-effort Messages channel. Leave false
+	// if the backend cannot confirm it observed the whole turn.
+	AutopilotOverloadWithoutOutput bool
 	// ResumeRejected is positive evidence that this run's requested resume
 	// was permanently refused — the transcript is gone, the session belongs to
 	// another provider account, OR the session still exists but its history

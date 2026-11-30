@@ -140,6 +140,8 @@ var pgBigmOperatorClass = extensionOperatorClass{
 // they are still pending: a fresh self-hosted install, which is exactly where an
 // interrupted build would otherwise leave a permanently unusable index.
 var concurrentIndexCleanups = map[string]string{
+	"9031_autopilot_schedule_recovery_once":                     "uq_autopilot_run_recovery_of",
+	"9032_autopilot_schedule_recovery_due":                      "idx_autopilot_run_recovery_due",
 	"9027_member_rescope_receipt_idx":                           "member_rescope_receipt_idx",
 	"9028_member_rescope_directive_idx":                         "member_rescope_directive_idx",
 	"9020_issue_child_attention_child_index":                    "issue_child_attention_child_idx",

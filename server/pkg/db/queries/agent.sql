@@ -1383,6 +1383,8 @@ SET status = 'failed',
     branch_name = COALESCE(sqlc.narg('branch_name'), branch_name),
     session_rollout_missing = sqlc.arg('session_rollout_missing'),
     retired_session_id = COALESCE(sqlc.narg('retired_session_id'), retired_session_id),
+    autopilot_overload_without_output = sqlc.arg('autopilot_overload_without_output')::boolean
+        AND autopilot_run_id IS NOT NULL,
     prepare_lease_expires_at = NULL
 WHERE agent_task_queue.id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory')
   AND (sqlc.narg(launcher_claim_at)::timestamptz IS NULL OR (
