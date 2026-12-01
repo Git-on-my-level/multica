@@ -1485,7 +1485,11 @@ RETURNING *;
 -- "stuck". If the daemon dies, RecoverOrphanedTasksForRuntime reclaims
 -- those rows at restart.
 UPDATE agent_task_queue
-SET status = 'failed', completed_at = now(), error = 'task timed out',
+SET status = 'failed', completed_at = now(),
+    error = CASE
+        WHEN status = 'dispatched' THEN 'task preparation timed out before task start'
+        ELSE 'task timed out'
+    END,
     failure_reason = 'timeout',
     prepare_lease_expires_at = NULL
 WHERE (
