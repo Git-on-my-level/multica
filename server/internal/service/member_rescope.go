@@ -17,7 +17,7 @@ import (
 
 const memberRescopeRequired = "member_rescope_required"
 
-const memberRescopeMessage = "Member re-scope required. A workspace member must post a new comment beginning with RESCOPE: and describe a genuinely different task. " + taskfailure.CodexSafetyRefusalDiagnostic
+const memberRescopeMessage = "Member re-scope required. A workspace member must post a new comment beginning with RESCOPE: and describe a genuinely different task. The provider refusal remains preserved on the original task."
 
 // HasMemberRescopeDirective accepts a directive at the start of a newly
 // authored comment, with a scope on the same line. Quoted or fenced copies
@@ -31,7 +31,7 @@ func HasMemberRescopeDirective(body string) bool {
 func qualifiesForMemberRescope(task db.AgentTaskQueue) bool {
 	return task.IssueID.Valid && task.AgentID.Valid && !task.ChatSessionID.Valid &&
 		task.FailureReason.String == taskfailure.ReasonCodexSafetyRefusal.String() &&
-		strings.TrimSpace(task.Error.String) == taskfailure.CodexSafetyRefusalDiagnostic
+		taskfailure.IsCodexSafetyRefusal("codex", task.Error.String)
 }
 
 func isDirectMemberComment(task db.AgentTaskQueue) bool {

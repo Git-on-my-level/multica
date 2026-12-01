@@ -133,8 +133,8 @@ func TestMemberRescopeClaimDecisions(t *testing.T) {
 				t.Fatalf("status %q, consumed %d, readFailed=%t, err=%v", got.Status, f.admitted, readFailed, err)
 			}
 			if got.Status == "cancelled" &&
-				(got.FailureReason.String != memberRescopeRequired || !strings.Contains(got.Error.String, taskfailure.CodexSafetyRefusalDiagnostic)) {
-				t.Fatal("cancellation omitted the member action or original diagnostic")
+				(got.FailureReason.String != memberRescopeRequired || !strings.Contains(got.Error.String, "RESCOPE:")) {
+				t.Fatal("cancellation omitted the member action")
 			}
 		})
 	}
@@ -233,40 +233,46 @@ func TestMemberRescopeUnreadableReceiptFailsOpen(t *testing.T) {
 }
 
 func TestMemberRescopeFirstFailureRecording(t *testing.T) {
-	f := &rescopeSavepointFixture{}
-	q := db.New(f)
-	task := newRescopeFixture().task
-	task.Status = "failed"
-	task.Attempt, task.MaxAttempts = 1, 2
-	task.Error = pgtype.Text{String: "API Error: Connection closed mid-response", Valid: true}
-	task.FailureReason = pgtype.Text{String: taskfailure.Classify(task.Error.String).String(), Valid: true}
-	if !retryEligible(task.FailureReason.String, task) {
-		t.Fatal("ordinary transient error lost its retry")
-	}
-	if err := recordMemberRescopeRefusal(t.Context(), q, task); err != nil || f.writes != 0 {
-		t.Fatal("transient error armed a receipt")
-	}
-	task.Error.String = taskfailure.CodexSafetyRefusalDiagnostic
-	if err := recordMemberRescopeRefusal(t.Context(), q, task); err != nil || f.writes != 0 {
-		t.Fatal("untyped diagnostic armed a receipt")
-	}
-	task.FailureReason.String = taskfailure.ReasonCodexSafetyRefusal.String()
-	if err := recordMemberRescopeRefusal(t.Context(), q, task); err != nil || f.writes != 1 {
-		t.Fatalf("first typed refusal did not arm a receipt: %v", err)
-	}
-	f.writeErr = errors.New("synthetic receipt write error")
-	if err := recordMemberRescopeRefusal(t.Context(), q, task); !errors.Is(err, f.writeErr) {
-		t.Fatalf("receipt write failure did not propagate to the failure transaction: %v", err)
-	}
-	if task.Error.String != taskfailure.CodexSafetyRefusalDiagnostic || retryEligible(task.FailureReason.String, task) {
-		t.Fatal("first refusal diagnostic or terminality changed")
+	for _, diagnostic := range []string{taskfailure.CodexSafetyRefusalDiagnostic, taskfailure.CodexSafetyRefusalFlaggedDiagnostic} {
+		t.Run(diagnostic[:20], func(t *testing.T) {
+			f := &rescopeSavepointFixture{}
+			q := db.New(f)
+			task := newRescopeFixture().task
+			task.Status = "failed"
+			task.Attempt, task.MaxAttempts = 1, 2
+			task.Error = pgtype.Text{String: "API Error: Connection closed mid-response", Valid: true}
+			task.FailureReason = pgtype.Text{String: taskfailure.Classify(task.Error.String).String(), Valid: true}
+			if !retryEligible(task.FailureReason.String, task) {
+				t.Fatal("ordinary transient error lost its retry")
+			}
+			if err := recordMemberRescopeRefusal(t.Context(), q, task); err != nil || f.writes != 0 {
+				t.Fatal("transient error armed a receipt")
+			}
+			task.Error.String = diagnostic
+			if err := recordMemberRescopeRefusal(t.Context(), q, task); err != nil || f.writes != 0 {
+				t.Fatal("untyped diagnostic armed a receipt")
+			}
+			task.FailureReason.String = taskfailure.ReasonCodexSafetyRefusal.String()
+			if err := recordMemberRescopeRefusal(t.Context(), q, task); err != nil || f.writes != 1 {
+				t.Fatalf("first typed refusal did not arm a receipt: %v", err)
+			}
+			f.writeErr = errors.New("synthetic receipt write error")
+			if err := recordMemberRescopeRefusal(t.Context(), q, task); !errors.Is(err, f.writeErr) {
+				t.Fatalf("receipt write failure did not propagate to the failure transaction: %v", err)
+			}
+			if task.Error.String != diagnostic || retryEligible(task.FailureReason.String, task) {
+				t.Fatal("first refusal diagnostic or terminality changed")
+			}
+		})
 	}
 }
 
 func TestMemberRescopeRefusedSessionIsNotResumable(t *testing.T) {
 	reason := taskfailure.ReasonCodexSafetyRefusal.String()
-	if !ResumeUnsafeFailure(reason, taskfailure.CodexSafetyRefusalDiagnostic) {
-		t.Fatal("refused session was eligible for a subsequent claim")
+	for _, diagnostic := range []string{taskfailure.CodexSafetyRefusalDiagnostic, taskfailure.CodexSafetyRefusalFlaggedDiagnostic} {
+		if !ResumeUnsafeFailure(reason, diagnostic) {
+			t.Fatal("refused session was eligible for a subsequent claim")
+		}
 	}
 }
 

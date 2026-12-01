@@ -27,6 +27,7 @@ import (
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/protocol"
+	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
 // TxStarter abstracts transaction creation (satisfied by pgxpool.Pool).
@@ -1322,8 +1323,34 @@ func (s *AutopilotService) SyncRunFromTask(ctx context.Context, task db.AgentTas
 			return
 		}
 		s.captureAutopilotRunFailed(autopilot, updatedRun, updatedRun.Source, reason)
+		s.pauseForCodexSafetyRefusal(ctx, autopilot, task)
 		s.publishRunDone(wsID, updatedRun, "failed")
 	}
+}
+
+// pauseForCodexSafetyRefusal quarantines recurring dispatch after a terminal
+// provider refusal. A member can revise the work order and explicitly resume
+// the existing autopilot; the refused task and its terminal error stay intact.
+func (s *AutopilotService) pauseForCodexSafetyRefusal(ctx context.Context, autopilot db.Autopilot, task db.AgentTaskQueue) {
+	if task.FailureReason.String != taskfailure.ReasonCodexSafetyRefusal.String() ||
+		!taskfailure.IsCodexSafetyRefusal("codex", task.Error.String) {
+		return
+	}
+	paused, err := s.Queries.SystemPauseAutopilot(ctx, autopilot.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
+	if err != nil {
+		slog.Warn("failed to pause autopilot after Codex safety refusal",
+			"autopilot_id", util.UUIDToString(autopilot.ID), "error", err)
+		return
+	}
+	if err := RecordAutopilotRuleVersion(ctx, s.Queries, paused, "system", pgtype.UUID{}); err != nil {
+		slog.Warn("failed to record safety-refusal autopilot pause",
+			"autopilot_id", util.UUIDToString(autopilot.ID), "error", err)
+	}
+	slog.Info("paused autopilot after Codex safety refusal",
+		"autopilot_id", util.UUIDToString(autopilot.ID), "task_id", util.UUIDToString(task.ID))
 }
 
 // SyncRunFromLinkedIssueTask settles a create_issue autopilot run from the
@@ -1417,6 +1444,7 @@ func (s *AutopilotService) settleRunFromDispatchTask(ctx context.Context, run db
 		return
 	}
 	s.captureAutopilotRunFailed(autopilot, updatedRun, updatedRun.Source, reason)
+	s.pauseForCodexSafetyRefusal(ctx, autopilot, task)
 	s.publishRunDone(util.UUIDToString(autopilot.WorkspaceID), updatedRun, "failed")
 }
 
