@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -57,6 +58,7 @@ func newIssueMetadataDeleteTestCmd() *cobra.Command {
 	c := &cobra.Command{Use: "delete"}
 	c.Flags().String("output", "json", "")
 	c.Flags().String("key", "", "")
+	c.Flags().String("expect-value", "", "")
 	return c
 }
 
@@ -278,5 +280,165 @@ func TestRunIssueMetadataDeleteReturnsErrorOn404(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "delete metadata") {
 		t.Fatalf("error = %v, want it wrapped with 'delete metadata' prefix", err)
+	}
+}
+
+func TestRunIssueMetadataDeleteWithExpectedValueReturnsServerSnapshot(t *testing.T) {
+	var expectedValue json.RawMessage
+	_, paths := metadataTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Fatalf("metadata request method = %s, want DELETE", r.Method)
+		}
+		var body struct {
+			ExpectedValue json.RawMessage `json:"expected_value"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode delete request body: %v", err)
+		}
+		expectedValue = body.ExpectedValue
+		_, _ = w.Write([]byte(`{"metadata":{"state":9007199254740993},"current_state":{"state":"ready","owner":"agent"},"issue_revision":9}`))
+	})
+
+	cmd := newIssueMetadataDeleteTestCmd()
+	_ = cmd.Flags().Set("key", "state")
+	_ = cmd.Flags().Set("expect-value", "3")
+	_ = cmd.Flags().Set("output", "json")
+
+	out, err := captureStdout(t, func() error {
+		return runIssueMetadataDelete(cmd, []string{testIssueUUID})
+	})
+	if err != nil {
+		t.Fatalf("runIssueMetadataDelete: %v", err)
+	}
+	if string(expectedValue) != "3" {
+		t.Fatalf("expected_value request JSON = %s, want raw number 3", expectedValue)
+	}
+	var got struct {
+		Metadata      map[string]json.RawMessage `json:"metadata"`
+		CurrentState  json.RawMessage            `json:"current_state"`
+		IssueRevision int64                      `json:"issue_revision"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("decode stdout JSON: %v\n%s", err, out)
+	}
+	if string(got.Metadata["state"]) != "9007199254740993" || got.IssueRevision != 9 || len(got.CurrentState) == 0 {
+		t.Fatalf("stdout = %#v, want metadata, current_state, and issue_revision", got)
+	}
+	if len(*paths) != 1 || (*paths)[0] != "DELETE /api/issues/"+testIssueUUID+"/metadata/state/conditional-delete" {
+		t.Fatalf("requests = %v, want one conditional DELETE", *paths)
+	}
+}
+
+func TestRunIssueMetadataDeleteConflictHasDistinctExitCode(t *testing.T) {
+	_, _ = metadataTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":          "metadata conflict",
+			"current_value":  "corrected",
+			"metadata":       map[string]any{"state": "corrected"},
+			"issue_revision": 10,
+		})
+	})
+
+	cmd := newIssueMetadataDeleteTestCmd()
+	_ = cmd.Flags().Set("key", "state")
+	_ = cmd.Flags().Set("expect-value", `"archived"`)
+
+	_, err := captureStdout(t, func() error {
+		return runIssueMetadataDelete(cmd, []string{testIssueUUID})
+	})
+	if err == nil {
+		t.Fatal("runIssueMetadataDelete returned nil for a metadata conflict")
+	}
+	if got := cli.ExitCodeFor(err); got != cli.ExitConflict || got == cli.ExitValidation {
+		t.Fatalf("exit code = %d, want distinct conflict code %d", got, cli.ExitConflict)
+	}
+	if got := cli.FormatError(err, false); got != `metadata conflict: key "state" currently stores "corrected"` {
+		t.Fatalf("formatted error = %q, want fixed conflict message including stored value", got)
+	}
+}
+
+func TestRunIssueMetadataDeleteConflictIncludesLargeStoredValue(t *testing.T) {
+	largeValue := strings.Repeat("<", 30000)
+	_, _ = metadataTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		payload, err := json.Marshal(map[string]any{
+			"error":          "metadata conflict",
+			"current_value":  largeValue,
+			"metadata":       map[string]any{"state": largeValue},
+			"issue_revision": 10,
+		})
+		if err != nil {
+			t.Fatalf("marshal conflict snapshot: %v", err)
+		}
+		if len(payload) <= 256<<10 {
+			t.Fatalf("conflict snapshot is %d bytes, want more than the former 256 KiB limit", len(payload))
+		}
+		_, _ = w.Write(payload)
+	})
+
+	cmd := newIssueMetadataDeleteTestCmd()
+	_ = cmd.Flags().Set("key", "state")
+	_ = cmd.Flags().Set("expect-value", `"archived"`)
+
+	_, err := captureStdout(t, func() error {
+		return runIssueMetadataDelete(cmd, []string{testIssueUUID})
+	})
+	if err == nil {
+		t.Fatal("runIssueMetadataDelete returned nil for a metadata conflict")
+	}
+	wantValue, _ := json.Marshal(largeValue)
+	want := `metadata conflict: key "state" currently stores ` + string(wantValue)
+	if got := cli.FormatError(err, false); got != want {
+		t.Fatalf("formatted error length=%d, want complete stored value length=%d", len(got), len(want))
+	}
+	if got := cli.ExitCodeFor(err); got != cli.ExitConflict {
+		t.Fatalf("exit code = %d, want metadata conflict code %d", got, cli.ExitConflict)
+	}
+}
+
+func TestRunIssueMetadataDeleteConflictReadsValueBeforeHugeSnapshotTail(t *testing.T) {
+	largeNumber := "1" + strings.Repeat("0", 131000)
+	var payload strings.Builder
+	payload.WriteString(`{"current_value":`)
+	payload.WriteString(largeNumber)
+	payload.WriteString(`,"metadata":{`)
+	for i := 0; i < 64; i++ {
+		if i > 0 {
+			payload.WriteByte(',')
+		}
+		payload.WriteString(`"key`)
+		payload.WriteString(strconv.Itoa(i))
+		payload.WriteString(`":`)
+		payload.WriteString(largeNumber)
+	}
+	payload.WriteString(`},"issue_revision":10}`)
+	if payload.Len() <= 8<<20 {
+		t.Fatalf("conflict snapshot is %d bytes, want more than 8 MiB", payload.Len())
+	}
+
+	_, _ = metadataTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(payload.String()))
+	})
+	cmd := newIssueMetadataDeleteTestCmd()
+	_ = cmd.Flags().Set("key", "state")
+	_ = cmd.Flags().Set("expect-value", "3")
+
+	_, err := captureStdout(t, func() error {
+		return runIssueMetadataDelete(cmd, []string{testIssueUUID})
+	})
+	if err == nil {
+		t.Fatal("runIssueMetadataDelete returned nil for a metadata conflict")
+	}
+	got := cli.FormatError(err, false)
+	if !strings.HasSuffix(got, largeNumber) {
+		t.Fatalf("formatted conflict did not preserve current_value (length=%d)", len(got))
+	}
+	if code := cli.ExitCodeFor(err); code != cli.ExitConflict {
+		t.Fatalf("exit code = %d, want metadata conflict code %d", code, cli.ExitConflict)
 	}
 }

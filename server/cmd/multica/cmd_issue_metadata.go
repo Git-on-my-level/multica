@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -94,8 +95,13 @@ a string when the bare value would otherwise sniff as a number or bool.`,
 var issueMetadataDeleteCmd = &cobra.Command{
 	Use:   "delete <issue-id>",
 	Short: "Delete a single metadata key",
-	Args:  exactArgs(1),
-	RunE:  runIssueMetadataDelete,
+	Long: `Delete a single metadata key. By default, the key is removed regardless of
+its current value. Pass --expect-value with a JSON string, number, or boolean to
+delete only when the stored value still matches. A mismatch reports a metadata
+conflict and exits with code 6. Conditional deletes fail closed on servers that
+do not support the compare-and-delete route.`,
+	Args: exactArgs(1),
+	RunE: runIssueMetadataDelete,
 }
 
 func init() {
@@ -113,6 +119,7 @@ func init() {
 	issueMetadataSetCmd.Flags().String("type", "", "Force value type: string, number, or bool (default: auto-infer via JSON parsing)")
 	issueMetadataDeleteCmd.Flags().String("output", "table", "Output format: table or json")
 	issueMetadataDeleteCmd.Flags().String("key", "", "Metadata key (required)")
+	issueMetadataDeleteCmd.Flags().String("expect-value", "", "Delete only if the stored value matches this JSON primitive")
 
 	issueCmd.AddCommand(issueMetadataCmd)
 }
@@ -260,6 +267,42 @@ func validateIssueMetadataPathKey(key string) error {
 	return nil
 }
 
+func parseExpectedMetadataValue(raw string) (json.RawMessage, error) {
+	if !json.Valid([]byte(raw)) {
+		return nil, fmt.Errorf("--expect-value must be valid JSON")
+	}
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, fmt.Errorf("--expect-value must be valid JSON: %w", err)
+	}
+	switch value.(type) {
+	case string, bool, json.Number:
+		return json.RawMessage(raw), nil
+	default:
+		return nil, fmt.Errorf("--expect-value must be a JSON string, number, or boolean")
+	}
+}
+
+func issueMetadataConflictError(key string, err error) error {
+	var httpErr *cli.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusConflict {
+		return err
+	}
+	var response struct {
+		CurrentValue json.RawMessage `json:"current_value"`
+	}
+	currentValue := "<unavailable>"
+	if len(httpErr.ConflictCurrentValue) > 0 {
+		currentValue = string(httpErr.ConflictCurrentValue)
+	} else if json.Unmarshal([]byte(httpErr.Body), &response) == nil && len(response.CurrentValue) > 0 {
+		currentValue = string(response.CurrentValue)
+	}
+	message := fmt.Sprintf("metadata conflict: key %q currently stores %s", key, currentValue)
+	return &cli.UserMessageError{Msg: message, Err: err, ExitCode: cli.ExitConflict}
+}
+
 func runIssueMetadataSet(cmd *cobra.Command, args []string) error {
 	key, _ := cmd.Flags().GetString("key")
 	if err := validateIssueMetadataPathKey(key); err != nil {
@@ -308,6 +351,16 @@ func runIssueMetadataDelete(cmd *cobra.Command, args []string) error {
 	if err := validateIssueMetadataPathKey(key); err != nil {
 		return err
 	}
+	expectValueSet := cmd.Flags().Changed("expect-value")
+	var expectedValue json.RawMessage
+	if expectValueSet {
+		rawExpectedValue, _ := cmd.Flags().GetString("expect-value")
+		var err error
+		expectedValue, err = parseExpectedMetadataValue(rawExpectedValue)
+		if err != nil {
+			return err
+		}
+	}
 
 	client, err := newAPIClient(cmd)
 	if err != nil {
@@ -322,6 +375,28 @@ func runIssueMetadataDelete(cmd *cobra.Command, args []string) error {
 	}
 
 	path := "/api/issues/" + issueRef.ID + "/metadata/" + url.PathEscape(key)
+	if expectValueSet {
+		// Use an opt-in route so an older API, which would ignore the DELETE body
+		// on the legacy path, cannot accidentally perform an unconditional delete.
+		path += "/conditional-delete"
+		body := struct {
+			ExpectedValue json.RawMessage `json:"expected_value"`
+		}{ExpectedValue: expectedValue}
+		var result map[string]json.RawMessage
+		if err := client.DeleteJSONWithBodyResponse(ctx, path, body, &result); err != nil {
+			var httpErr *cli.HTTPError
+			if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusConflict {
+				return issueMetadataConflictError(key, err)
+			}
+			return fmt.Errorf("delete metadata: %w", err)
+		}
+		output, _ := cmd.Flags().GetString("output")
+		if output == "json" {
+			return cli.PrintJSON(os.Stdout, result)
+		}
+		printMetadataTable(decodeMetadataForDisplay(result["metadata"]))
+		return nil
+	}
 	if err := client.DeleteJSON(ctx, path); err != nil {
 		return fmt.Errorf("delete metadata: %w", err)
 	}
@@ -342,6 +417,19 @@ func runIssueMetadataDelete(cmd *cobra.Command, args []string) error {
 	}
 	printMetadataTable(metadata)
 	return nil
+}
+
+func decodeMetadataForDisplay(raw json.RawMessage) map[string]any {
+	metadata := map[string]any{}
+	if len(raw) == 0 {
+		return metadata
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&metadata); err != nil || metadata == nil {
+		return map[string]any{}
+	}
+	return metadata
 }
 
 func printMetadataTable(metadata map[string]any) {
@@ -368,6 +456,8 @@ func formatMetadataValue(v any) string {
 			return "true"
 		}
 		return "false"
+	case json.Number:
+		return x.String()
 	case float64:
 		// JSON numbers come back as float64; render integers without a
 		// trailing ".0" for ergonomics.
@@ -387,7 +477,7 @@ func metadataValueType(v any) string {
 		return "string"
 	case bool:
 		return "bool"
-	case float64:
+	case float64, json.Number:
 		return "number"
 	default:
 		return "unknown"

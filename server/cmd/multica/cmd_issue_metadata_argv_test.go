@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -77,12 +78,14 @@ func TestIssueMetadataMutationKeyArgv(t *testing.T) {
 					stored := map[string]any{"pipeline_status": "original", "untouched": true}
 					var mu sync.Mutex
 					var requests []string
+					var deleteBodies [][]byte
 					var rejectionStatus int
 					router := chi.NewRouter()
 					// Invalid keys are rejected before the production handlers access a DB.
 					h := &handler.Handler{}
 					router.Put(metadataPath+"/{key}", h.SetIssueMetadataKey)
 					router.Delete(metadataPath+"/{key}", h.DeleteIssueMetadataKey)
+					router.Delete(metadataPath+"/{key}/conditional-delete", h.DeleteIssueMetadataKeyConditional)
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						mu.Lock()
 						defer mu.Unlock()
@@ -113,6 +116,12 @@ func TestIssueMetadataMutationKeyArgv(t *testing.T) {
 							stored[strings.TrimPrefix(r.URL.Path, metadataPath+"/")] = body.Value
 							_ = json.NewEncoder(w).Encode(map[string]any{"metadata": stored})
 						case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, metadataPath+"/"):
+							body, err := io.ReadAll(r.Body)
+							if err != nil {
+								http.Error(w, err.Error(), http.StatusBadRequest)
+								return
+							}
+							deleteBodies = append(deleteBodies, body)
 							delete(stored, strings.TrimPrefix(r.URL.Path, metadataPath+"/"))
 							_ = json.NewEncoder(w).Encode(map[string]any{"metadata": stored})
 						default:
@@ -170,6 +179,9 @@ func TestIssueMetadataMutationKeyArgv(t *testing.T) {
 					}
 					if operation == "delete" {
 						wantRequests = append(wantRequests, "GET "+metadataPath)
+						if len(deleteBodies) != 1 || len(deleteBodies[0]) != 0 {
+							t.Errorf("default DELETE request bodies = %q, want no body", deleteBodies)
+						}
 					}
 					if !reflect.DeepEqual(requests, wantRequests) {
 						t.Errorf("requests=%v, want %v", requests, wantRequests)
@@ -177,5 +189,107 @@ func TestIssueMetadataMutationKeyArgv(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestIssueMetadataConditionalDeleteArgv(t *testing.T) {
+	const issueID = "11111111-1111-4111-8111-111111111111"
+	const metadataPath = "/api/issues/" + issueID + "/metadata"
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deleteBody []byte
+	var bodyMu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/issues/"+issueID:
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": issueID})
+		case r.Method == http.MethodDelete && r.URL.Path == metadataPath+"/attempts/conditional-delete":
+			body, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				http.Error(w, readErr.Error(), http.StatusBadRequest)
+				return
+			}
+			bodyMu.Lock()
+			deleteBody = body
+			bodyMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata":       map[string]any{"attempts": 3},
+				"current_state":  map[string]any{"state": "ready"},
+				"issue_revision": 8,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	argv := []string{"issue", "metadata", "delete", issueID, "--key=attempts", "--expect-value=3", "--output=json"}
+	child := exec.CommandContext(ctx, executable, append([]string{"-test.run=^TestIssueMetadataArgvProcess$", "--"}, argv...)...)
+	child.Env = append(os.Environ(), "MULTICA_TEST_METADATA_ARGV=1", "MULTICA_TEST_METADATA_SERVER="+server.URL)
+	output, runErr := child.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatal(ctx.Err())
+	}
+	if runErr != nil {
+		t.Fatalf("argv %q: %v\n%s", argv, runErr, output)
+	}
+	bodyMu.Lock()
+	gotBody := strings.TrimSpace(string(deleteBody))
+	bodyMu.Unlock()
+	if gotBody != `{"expected_value":3}` {
+		t.Fatalf("DELETE body = %q, want raw numeric JSON", gotBody)
+	}
+	jsonOutput := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(string(output)), "PASS"))
+	var response map[string]any
+	if err := json.Unmarshal([]byte(jsonOutput), &response); err != nil {
+		t.Fatalf("decode CLI JSON response: %v\n%s", err, output)
+	}
+	if response["issue_revision"] != float64(8) || response["current_state"] == nil {
+		t.Fatalf("CLI JSON response = %#v, want metadata, current_state, and issue_revision", response)
+	}
+}
+
+func TestIssueMetadataConditionalDeleteFailsClosedAgainstOlderServer(t *testing.T) {
+	const issueID = "11111111-1111-4111-8111-111111111111"
+	const metadataPath = "/api/issues/" + issueID + "/metadata"
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := map[string]any{"state": "corrected"}
+	var legacyDeleteCalled bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/issues/"+issueID:
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": issueID})
+		case r.Method == http.MethodDelete && r.URL.Path == metadataPath+"/state":
+			// Simulate the old API: it ignores the request body and deletes by key.
+			legacyDeleteCalled = true
+			delete(stored, "state")
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	argv := []string{"issue", "metadata", "delete", issueID, "--key=state", "--expect-value=\"archived\""}
+	child := exec.CommandContext(ctx, executable, append([]string{"-test.run=^TestIssueMetadataArgvProcess$", "--"}, argv...)...)
+	child.Env = append(os.Environ(), "MULTICA_TEST_METADATA_ARGV=1", "MULTICA_TEST_METADATA_SERVER="+server.URL)
+	output, runErr := child.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatal(ctx.Err())
+	}
+	if runErr == nil {
+		t.Fatalf("argv %q unexpectedly succeeded against old server: %s", argv, output)
+	}
+	if legacyDeleteCalled || stored["state"] != "corrected" {
+		t.Fatalf("conditional delete reached old unconditional route: called=%t metadata=%#v", legacyDeleteCalled, stored)
 	}
 }

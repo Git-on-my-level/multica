@@ -210,7 +210,14 @@ func issueCurrentStateFromMetadata(raw []byte) (*IssueCurrentState, error) {
 // the additive top-level current_state field instead. Legacy primitive values
 // under the old metadata key stay in metadata until callers migrate them.
 func issueMetadataForResponse(raw []byte) (map[string]any, *IssueCurrentState) {
-	metadata := parseIssueMetadata(raw)
+	metadata := map[string]any{}
+	if len(raw) > 0 {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if err := decoder.Decode(&metadata); err != nil || metadata == nil {
+			metadata = map[string]any{}
+		}
+	}
 	if _, structured := metadata[issueCurrentStateMetadataKey].(map[string]any); !structured {
 		return metadata, nil
 	}
