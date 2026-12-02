@@ -498,9 +498,9 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 		}
 		return met, "issue:" + status, map[string]any{"issue_id": c.IssueID, "status": status}, nil
 	case "anx_outcome":
-		var status, responseID string
-		err := tx.QueryRow(ctx, `SELECT status, response_event_id FROM anx_issue_outcome
-			WHERE issue_id=$1 AND ask_id=$2`, w.IssueID, c.AskID).Scan(&status, &responseID)
+		var status, responseID, outcome string
+		err := tx.QueryRow(ctx, `SELECT status, response_event_id, outcome FROM anx_issue_outcome
+			WHERE workspace_id=$1 AND ask_id=$2`, w.WorkspaceID, c.AskID).Scan(&status, &responseID, &outcome)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, "", nil, nil
 		}
@@ -508,7 +508,7 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 			return false, "", nil, err
 		}
 		return true, "anx:" + responseID, map[string]any{
-			"ask_id": c.AskID, "status": status, "response_event_id": responseID,
+			"ask_id": c.AskID, "status": status, "response_event_id": responseID, "outcome": outcome,
 		}, nil
 	case "other_issue_changes":
 		var status string

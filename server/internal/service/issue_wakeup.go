@@ -488,6 +488,18 @@ func (s *IssueWakeupService) saveForLockedIssue(ctx context.Context, tx pgx.Tx, 
 		if e != nil {
 			return out, e
 		}
+		var predicate WakeupCondition
+		if err := json.Unmarshal(normalized, &predicate); err != nil {
+			return out, err
+		}
+		if predicate.Type == "anx_outcome" {
+			if !requireUnmet {
+				return out, badCondition("ANX outcomes require a typed status wait")
+			}
+			if err := lockANXAskSerial(ctx, tx, issue.WorkspaceID, predicate.AskID); err != nil {
+				return out, err
+			}
+		}
 		condition, in.EventTypes = normalized, hints
 		// The scheduler evaluates the condition on its first tick.
 		next = pgtype.Timestamptz{Time: now, Valid: true}

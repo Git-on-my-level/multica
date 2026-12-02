@@ -77,6 +77,7 @@ func (h *Handler) HandleANXWaitWebhook(w http.ResponseWriter, r *http.Request) {
 		AskID        string   `json:"ask_id"`
 		ResponseID   string   `json:"response_event_id"`
 		Status       string   `json:"status"`
+		Outcome      string   `json:"outcome"`
 		BlockedIssue []string `json:"blocked_issues"`
 	}
 	if err = json.Unmarshal(body, &event); err != nil || !service.ValidANXAskID(event.AskID) || len(event.BlockedIssue) > 20 {
@@ -96,15 +97,21 @@ func (h *Handler) HandleANXWaitWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ANX terminal outcome requires response and delivery IDs")
 		return
 	}
-	if len(event.BlockedIssue) == 0 {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
 	for _, ref := range event.BlockedIssue {
 		if !anxBlockedIssueKey.MatchString(ref) {
 			writeError(w, http.StatusBadRequest, "invalid ANX blocked-work reference")
 			return
 		}
+	}
+	// Store only the protocol's resolution codes. Expiry or withdrawal
+	// never carries approval, even if a sender attached an outcome value.
+	switch event.Outcome {
+	case "answered", "resolved", "skipped", "approved", "rejected":
+	default:
+		event.Outcome = ""
+	}
+	if event.Status != "answered" {
+		event.Outcome = ""
 	}
 	ctx := r.Context()
 	tx, err := h.TxStarter.Begin(ctx)
@@ -113,7 +120,7 @@ func (h *Handler) HandleANXWaitWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(ctx)
-	if err := service.RecordANXIssueOutcome(ctx, tx, binding.workspace, event.AskID, event.ResponseID, event.Status, event.BlockedIssue); err != nil {
+	if err := service.RecordANXIssueOutcome(ctx, tx, binding.workspace, event.AskID, event.ResponseID, event.Status, event.Outcome); err != nil {
 		writeError(w, http.StatusServiceUnavailable, "ANX outcome temporarily unavailable")
 		return
 	}

@@ -186,8 +186,9 @@ gets one wakeup when the condition holds.
 For ANX, configure `MULTICA_ANX_WAIT_WORKSPACE_ID` and provision
 `MULTICA_ANX_WAIT_WEBHOOK_SECRET` from the authorized ANX subscription. Use the
 approved HTTPS endpoint `/api/webhooks/anx` and a sender revision that signs
-`blocked_issues` along with the outcome. File the ask with `--blocks SCA-100` and
-set `--wait-condition anx:event:<ask-id>` on the issue. Multica scopes delivery
-to the signed issue references and retains the terminal event ID and status.
+the outcome. `blocked_issues` is optional. File the ask with `--blocks SCA-100` and
+set `--wait-condition anx:event:<ask-id>` on the issue. Multica routes delivery
+through the saved workspace, ask, and issue binding and retains the terminal
+event ID and status.
 The wakeup carries an explicit `expired` status when the decision deadline
 passes.

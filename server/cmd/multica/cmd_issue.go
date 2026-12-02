@@ -734,6 +734,7 @@ func init() {
 
 	// issue status
 	issueStatusCmd.Flags().Bool("no-start", false, "Change status without starting an agent run")
+	issueStatusCmd.Flags().Int64("expected-revision", 0, "Require this issue revision before changing status")
 	issueStatusCmd.Flags().String("wait-condition", "", "Register one pr:, issue:, property:, anx: or time: condition with the status change")
 	issueStatusCmd.Flags().String("duplicate-of", "", "Mark the issue as a duplicate of this original issue (key like MUL-123, or full UUID); the status must be cancelled")
 	issueStatusCmd.Flags().String("output", "table", "Output format: table or json")
@@ -2328,6 +2329,13 @@ func runIssueStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	body := map[string]any{"status": status}
+	if cmd.Flags().Changed("expected-revision") {
+		revision, _ := cmd.Flags().GetInt64("expected-revision")
+		if revision < 1 {
+			return fmt.Errorf("--expected-revision must be a positive integer")
+		}
+		body["expected_revision"] = revision
+	}
 	updatePath := "/api/issues/" + issueRef.ID
 	if cmd.Flags().Changed("wait-condition") {
 		reference, _ := cmd.Flags().GetString("wait-condition")
