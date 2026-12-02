@@ -362,21 +362,32 @@ func (s *IssueWakeupService) Save(ctx context.Context, issueID, member, source, 
 }
 
 func (s *IssueWakeupService) save(ctx context.Context, issueID, member, source, existingID pgtype.UUID, in WakeupInput, enable *WakeupEnableInput) (db.IssueWakeup, error) {
-	var out db.IssueWakeup
 	tx, err := s.Tasks.TxStarter.Begin(ctx)
 	if err != nil {
-		return out, err
+		return db.IssueWakeup{}, err
 	}
 	defer tx.Rollback(ctx)
 	q := s.Tasks.Queries.WithTx(tx)
 	var workspace pgtype.UUID
 	if err = tx.QueryRow(ctx, "SELECT w.id FROM workspace w JOIN issue i ON i.workspace_id=w.id WHERE i.id=$1 FOR KEY SHARE OF w", issueID).Scan(&workspace); err != nil {
-		return out, err
+		return db.IssueWakeup{}, err
 	}
 	issue, err := q.LockWakeupIssue(ctx, issueID)
 	if err != nil {
-		return out, err
+		return db.IssueWakeup{}, err
 	}
+	return s.saveForLockedIssue(ctx, tx, q, issue, member, source, existingID, in, enable, false, func(activities []wakeupActivity) error {
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		s.publishWakeupActivities(activities...)
+		return nil
+	})
+}
+
+func (s *IssueWakeupService) saveForLockedIssue(ctx context.Context, tx pgx.Tx, q *db.Queries, issue db.Issue, member, source, existingID pgtype.UUID, in WakeupInput, enable *WakeupEnableInput, requireUnmet bool, finish func([]wakeupActivity) error) (db.IssueWakeup, error) {
+	var out db.IssueWakeup
+	issueID := issue.ID
 	active, err := wakeupIssueActive(ctx, q, issue)
 	if err != nil {
 		return out, err
@@ -397,7 +408,7 @@ func (s *IssueWakeupService) save(ctx context.Context, issueID, member, source, 
 		if old.IssueID != issueID || old.WorkspaceID != issue.WorkspaceID {
 			return out, pgx.ErrNoRows
 		}
-		if old.SystemRule.Valid {
+		if old.SystemRule.Valid || isIssueStatusWait(issue, old.ID) {
 			return out, ErrWakeupForbidden
 		}
 		if enable.Revision < 1 {
@@ -457,6 +468,15 @@ func (s *IssueWakeupService) save(ctx context.Context, issueID, member, source, 
 	if err != nil {
 		return out, err
 	}
+	if requireUnmet && in.At != nil {
+		var future bool
+		if err := tx.QueryRow(ctx, "SELECT $1::timestamptz > clock_timestamp()", *in.At).Scan(&future); err != nil {
+			return out, err
+		}
+		if !future {
+			return out, badCondition("the specified time has already passed")
+		}
+	}
 	expiresAt, expirySeconds, err := s.Expiry(&in, now)
 	if err != nil {
 		return out, err
@@ -492,6 +512,20 @@ func (s *IssueWakeupService) save(ctx context.Context, issueID, member, source, 
 			return out, badCondition("the other issue does not exist or is not visible to both the requester and the agent owner")
 		} else if err != nil {
 			return out, err
+		}
+		if requireUnmet {
+			met, _, _, err := s.evaluateCondition(ctx, tx, q, db.IssueWakeup{
+				Condition: condition, IssueID: issue.ID, WorkspaceID: issue.WorkspaceID,
+			})
+			if err != nil && !errors.Is(err, errPRSnapshotPending) {
+				if conditionDiagnostic(err) {
+					return out, badCondition(err.Error())
+				}
+				return out, err
+			}
+			if met {
+				return out, badCondition("the condition already holds")
+			}
 		}
 	}
 	filterAgent, err := wakeupUUID(in.FilterAgentID)
@@ -549,7 +583,7 @@ func (s *IssueWakeupService) save(ctx context.Context, issueID, member, source, 
 		if old.IssueID != issueID || old.WorkspaceID != issue.WorkspaceID {
 			return out, pgx.ErrNoRows
 		}
-		if old.SystemRule.Valid {
+		if old.SystemRule.Valid || isIssueStatusWait(issue, old.ID) {
 			return out, ErrWakeupForbidden
 		}
 		membership, e := q.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{UserID: member, WorkspaceID: issue.WorkspaceID})
@@ -563,7 +597,7 @@ func (s *IssueWakeupService) save(ctx context.Context, issueID, member, source, 
 			if enable.Rearm || enable.At != nil {
 				return out, ErrWakeupConflict
 			}
-			return old, tx.Commit(ctx)
+			return old, finish(nil)
 		}
 		if err = q.DiscardWakeupReceipts(ctx, old.ID); err != nil {
 			return out, err
@@ -644,11 +678,7 @@ func (s *IssueWakeupService) save(ctx context.Context, issueID, member, source, 
 			}
 		}
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return out, err
-	}
-	s.publishWakeupActivities(activities...)
-	return out, nil
+	return out, finish(activities)
 }
 
 func (s *IssueWakeupService) authorize(ctx context.Context, q *db.Queries, ws, member pgtype.UUID, a db.Agent) error {
@@ -1534,7 +1564,7 @@ func (s *IssueWakeupService) Disable(ctx context.Context, issueID, id, member pg
 	if out.IssueID != issue.ID || out.WorkspaceID != issue.WorkspaceID {
 		return db.IssueWakeup{}, pgx.ErrNoRows
 	}
-	if out.SystemRule.Valid || (out.CreatedBy != member && membership.Role != "owner" && membership.Role != "admin") {
+	if out.SystemRule.Valid || isIssueStatusWait(issue, out.ID) || (out.CreatedBy != member && membership.Role != "owner" && membership.Role != "admin") {
 		return db.IssueWakeup{}, ErrWakeupForbidden
 	}
 	_, err = tx.Exec(ctx, "UPDATE issue_wakeup SET enabled=false,disabled_at=COALESCE(disabled_at,now()),updated_at=now() WHERE id=$1", id)

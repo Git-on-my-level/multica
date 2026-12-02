@@ -3787,6 +3787,10 @@ func (h *Handler) CreateIssue(w http.ResponseWriter, r *http.Request) {
 	if writeIssueCreatePropertyError(w, err) {
 		return
 	}
+	if typedWaitRequired(err) {
+		writeError(w, http.StatusBadRequest, typedWaitRequiredMessage)
+		return
+	}
 	if writeIssueNumberCollision(w, err) {
 		return
 	}
@@ -3824,6 +3828,7 @@ func (h *Handler) CreateIssue(w http.ResponseWriter, r *http.Request) {
 
 type UpdateIssueRequest struct {
 	ExpectedRevision *int64  `json:"expected_revision,omitempty"`
+	WaitCondition    *string `json:"wait_condition,omitempty"`
 	Title            *string `json:"title"`
 	// TitleBase is the title adopted by the editor before producing Title. It
 	// protects title edits without coupling them to unrelated issue mutations.
@@ -3959,7 +3964,7 @@ func refreshUntouchedNullableIssueParams(params *db.UpdateIssueParams, current d
 
 var errIssueFieldConflict = errors.New("issue text field conflict")
 
-func (h *Handler) updateIssueAtomically(ctx context.Context, workspaceID pgtype.UUID, params db.UpdateIssueParams, rawFields map[string]json.RawMessage, titleBase, descriptionBase *string, attachmentIDs []pgtype.UUID, statusKey string, workflowAssignee bool) (db.Issue, db.Issue, bool, error) {
+func (h *Handler) updateIssueAtomically(ctx context.Context, workspaceID pgtype.UUID, params db.UpdateIssueParams, rawFields map[string]json.RawMessage, titleBase, descriptionBase *string, attachmentIDs []pgtype.UUID, statusKey string, workflowAssignee bool, wait *statusWaitRegistration) (db.Issue, db.Issue, bool, error) {
 	if h.TxStarter == nil {
 		return db.Issue{}, db.Issue{}, false, errors.New("atomic issue update requires transaction starter")
 	}
@@ -3970,6 +3975,11 @@ func (h *Handler) updateIssueAtomically(ctx context.Context, workspaceID pgtype.
 	defer tx.Rollback(ctx)
 
 	qtx := h.Queries.WithTx(tx)
+	if wait != nil {
+		if _, err := qtx.LockWorkspaceForChatSessionCreate(ctx, workspaceID); err != nil {
+			return db.Issue{}, db.Issue{}, false, err
+		}
+	}
 	// This path opens its own transaction, so it carries the archive-race guard
 	// itself rather than going through runWithIssueStatusGuard. The catalog lock
 	// must precede both attachment and issue row locks everywhere. (MUL-6243)
@@ -4035,6 +4045,13 @@ func (h *Handler) updateIssueAtomically(ctx context.Context, workspaceID pgtype.
 	if err != nil {
 		return db.Issue{}, current, false, fmt.Errorf("update locked issue: %w", err)
 	}
+	var publishWait func()
+	if wait != nil {
+		issue, publishWait, err = h.registerStatusWait(ctx, tx, qtx, issue, params.SourceTaskID, wait)
+		if err != nil {
+			return db.Issue{}, current, false, err
+		}
+	}
 
 	attachmentsChanged := false
 	if len(attachmentIDs) > 0 {
@@ -4061,11 +4078,18 @@ func (h *Handler) updateIssueAtomically(ctx context.Context, workspaceID pgtype.
 	if err := tx.Commit(ctx); err != nil {
 		return db.Issue{}, current, false, fmt.Errorf("commit atomic issue update: %w", err)
 	}
+	if publishWait != nil {
+		publishWait()
+	}
 	h.broadcastCancelledWakeups(ctx, workspaceID, cancelledWakeups)
 	return issue, current, attachmentsChanged, nil
 }
 
 func (h *Handler) UpdateIssue(w http.ResponseWriter, r *http.Request) {
+	h.updateIssue(w, r, false)
+}
+
+func (h *Handler) updateIssue(w http.ResponseWriter, r *http.Request, requireWait bool) {
 	r = h.withWakeupActor(r)
 	id := chi.URLParam(r, "id")
 	prevIssue, ok := h.loadIssueForUser(w, r, id)
@@ -4085,6 +4109,10 @@ func (h *Handler) UpdateIssue(w http.ResponseWriter, r *http.Request) {
 	var req UpdateIssueRequest
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if requireWait && req.WaitCondition == nil {
+		writeError(w, http.StatusBadRequest, "wait_condition is required")
 		return
 	}
 
@@ -4154,6 +4182,18 @@ func (h *Handler) UpdateIssue(w http.ResponseWriter, r *http.Request) {
 		}
 		statusKeyForGuard = statusKey
 		params.Status = pgtype.Text{String: statusKey, Valid: true}
+	}
+	var wait *statusWaitRegistration
+	if req.WaitCondition != nil {
+		if !statusAcceptsTypedWait(statusKeyForGuard) || duplicateOfID.Valid {
+			writeError(w, http.StatusBadRequest, "wait_condition requires status blocked or waiting")
+			return
+		}
+		wait = h.prepareStatusWait(w, r, workspaceID, statusKeyForGuard, *req.WaitCondition)
+		if wait == nil {
+			return
+		}
+		req.SuppressRun = true
 	}
 	if req.Priority != nil {
 		if !validateIssueEnum(w, "priority", *req.Priority, validIssuePriorities) {
@@ -4313,7 +4353,7 @@ func (h *Handler) UpdateIssue(w http.ResponseWriter, r *http.Request) {
 	// An agent's run may only move the issue from the step it works on.
 	callerType, _ := h.resolveActor(r, userID, workspaceID)
 	callerRun := h.agentRunOnIssue(r, callerType, prevIssue)
-	handoff, err := h.applyIssueWorkflow(r.Context(), prevIssue, &params, req.Status != nil, touchedType || touchedID, req.EnterWorkflowStep, callerRun)
+	handoff, err := h.applyIssueWorkflow(r.Context(), prevIssue, &params, req.Status != nil, touchedType || touchedID || wait != nil, req.EnterWorkflowStep, callerRun)
 	if err != nil {
 		if writeIssueWorkflowError(w, err) {
 			return
@@ -4352,10 +4392,10 @@ func (h *Handler) UpdateIssue(w http.ResponseWriter, r *http.Request) {
 	writeCtx := withWakeupHandedTo(r.Context(), h.handedToAgent(r.Context(), prevIssue, params, handoff != nil))
 	var issue db.Issue
 	attachmentsChanged := false
-	if req.Description != nil || req.TitleBase != nil || req.DescriptionBase != nil || len(attachmentIDs) > 0 {
+	if req.Description != nil || req.TitleBase != nil || req.DescriptionBase != nil || len(attachmentIDs) > 0 || wait != nil {
 		var lockedPrev db.Issue
 		issue, lockedPrev, attachmentsChanged, err = h.updateIssueAtomically(
-			writeCtx, prevIssue.WorkspaceID, params, rawFields, req.TitleBase, req.DescriptionBase, attachmentIDs, statusKeyForGuard, handoff != nil,
+			writeCtx, prevIssue.WorkspaceID, params, rawFields, req.TitleBase, req.DescriptionBase, attachmentIDs, statusKeyForGuard, handoff != nil, wait,
 		)
 		if lockedPrev.ID.Valid {
 			prevIssue = lockedPrev
@@ -4364,6 +4404,14 @@ func (h *Handler) UpdateIssue(w http.ResponseWriter, r *http.Request) {
 		issue, err = h.updateIssueWithStatusGuard(writeCtx, prevIssue.WorkspaceID, statusKeyForGuard, params)
 	}
 	if err != nil {
+		if errors.Is(err, service.ErrWakeupInput) || errors.Is(err, service.ErrWakeupForbidden) {
+			wakeupError(w, err)
+			return
+		}
+		if typedWaitRequired(err) {
+			writeError(w, http.StatusBadRequest, typedWaitRequiredMessage)
+			return
+		}
 		if writeIssueStatusRaceError(w, err) {
 			return
 		}
@@ -5236,7 +5284,7 @@ func (h *Handler) BatchUpdateIssues(w http.ResponseWriter, r *http.Request) {
 			// legacy single-update clients that omit description_base.
 			var lockedPrev db.Issue
 			issue, lockedPrev, _, err = h.updateIssueAtomically(
-				writeCtx, prevIssue.WorkspaceID, params, rawUpdates, nil, nil, nil, issueStatusGuard, handoff != nil,
+				writeCtx, prevIssue.WorkspaceID, params, rawUpdates, nil, nil, nil, issueStatusGuard, handoff != nil, nil,
 			)
 			if err == nil {
 				prevIssue = lockedPrev
@@ -5260,6 +5308,10 @@ func (h *Handler) BatchUpdateIssues(w http.ResponseWriter, r *http.Request) {
 			// same way. Abort with 409 instead of reporting a partial update.
 			if writeIssueStatusRaceError(w, err) {
 				return
+			}
+			if typedWaitRequired(err) {
+				skip(issueID, identifier, "wait_condition_required", typedWaitRequiredMessage)
+				continue
 			}
 			var skipErr *batchSkipError
 			if errors.As(err, &skipErr) {

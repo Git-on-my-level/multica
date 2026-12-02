@@ -203,6 +203,14 @@ type AgentToLabel struct {
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
+type AnxIssueOutcome struct {
+	IssueID         pgtype.UUID        `json:"issue_id"`
+	AskID           string             `json:"ask_id"`
+	ResponseEventID string             `json:"response_event_id"`
+	Status          string             `json:"status"`
+	ReceivedAt      pgtype.Timestamptz `json:"received_at"`
+}
+
 type AppActionRequest struct {
 	ID                pgtype.UUID        `json:"id"`
 	WorkspaceID       pgtype.UUID        `json:"workspace_id"`

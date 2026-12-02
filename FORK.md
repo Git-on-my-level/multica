@@ -162,3 +162,32 @@ as `BUILD_COMMIT` to `make selfhost-build` or as the `COMMIT` build argument
 when building the backend image directly. The release workflow supplies
 `COMMIT` automatically, and `make selfhost-build` defaults to the full
 revision of a clean checkout. The revision is omitted for a dirty checkout.
+
+## Typed issue waits
+
+After installing the server and CLI, create the custom **Waiting** status with
+key `waiting` and category `started` in the target workspace. Add it to the
+workflows that will use it, with no step handoff. The active status enables the
+entry policy for both `blocked` and `waiting`. Use the typed status command to
+register a condition on issues already in either status.
+
+```bash
+multica issue status SCA-100 waiting --wait-condition 'pr:owner/repo#123:merged'
+multica issue status SCA-100 waiting --wait-condition 'issue:SCA-101:done'
+multica issue status SCA-100 waiting --wait-condition 'time:2027-01-01T12:00:00Z'
+```
+
+The PR must already be linked to the issue. `checks` waits for the current head
+to finish its checks. `property:<UUID>=<value>` waits on the issue's custom
+property, accepting a JSON value or literal text. Changing or closing the
+issue out of its wait disarms the rule. For an agent-assigned issue, the owner
+gets one wakeup when the condition holds.
+
+For ANX, configure `MULTICA_ANX_WAIT_WORKSPACE_ID` and provision
+`MULTICA_ANX_WAIT_WEBHOOK_SECRET` from the authorized ANX subscription. Use the
+approved HTTPS endpoint `/api/webhooks/anx` and a sender revision that signs
+`blocked_issues` along with the outcome. File the ask with `--blocks SCA-100` and
+set `--wait-condition anx:event:<ask-id>` on the issue. Multica scopes delivery
+to the signed issue references and retains the terminal event ID and status.
+The wakeup carries an explicit `expired` status when the decision deadline
+passes.

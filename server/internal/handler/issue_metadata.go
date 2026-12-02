@@ -162,6 +162,10 @@ func (h *Handler) SetIssueMetadataKey(w http.ResponseWriter, r *http.Request) {
 	r = h.withWakeupActor(r)
 	issueID := chi.URLParam(r, "id")
 	key := chi.URLParam(r, "key")
+	if key == "typed_wait_condition" || key == "typed_wait_wakeup_id" {
+		writeError(w, http.StatusBadRequest, "typed wait metadata is written by the status transition")
+		return
+	}
 	if err := validateIssueMetadataKey(key); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -265,6 +269,10 @@ func (h *Handler) DeleteIssueMetadataKey(w http.ResponseWriter, r *http.Request)
 	r = h.withWakeupActor(r)
 	issueID := chi.URLParam(r, "id")
 	key := chi.URLParam(r, "key")
+	if key == "typed_wait_condition" || key == "typed_wait_wakeup_id" {
+		writeError(w, http.StatusBadRequest, "typed wait metadata is cleared by the status transition")
+		return
+	}
 	if err := validateIssueMetadataKey(key); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

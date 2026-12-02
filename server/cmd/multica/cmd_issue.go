@@ -734,6 +734,7 @@ func init() {
 
 	// issue status
 	issueStatusCmd.Flags().Bool("no-start", false, "Change status without starting an agent run")
+	issueStatusCmd.Flags().String("wait-condition", "", "Register one pr:, issue:, property:, anx: or time: condition with the status change")
 	issueStatusCmd.Flags().String("duplicate-of", "", "Mark the issue as a duplicate of this original issue (key like MUL-123, or full UUID); the status must be cancelled")
 	issueStatusCmd.Flags().String("output", "table", "Output format: table or json")
 
@@ -2327,6 +2328,16 @@ func runIssueStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	body := map[string]any{"status": status}
+	updatePath := "/api/issues/" + issueRef.ID
+	if cmd.Flags().Changed("wait-condition") {
+		reference, _ := cmd.Flags().GetString("wait-condition")
+		if strings.TrimSpace(reference) == "" || duplicateOf != "" {
+			return fmt.Errorf("--wait-condition requires a typed condition and cannot be combined with --duplicate-of")
+		}
+		body["wait_condition"] = reference
+		updatePath += "/wait"
+		noStart = true
+	}
 	if duplicateOf != "" {
 		original, err := resolveIssueRef(ctx, client, duplicateOf)
 		if err != nil {
@@ -2338,7 +2349,7 @@ func runIssueStatus(cmd *cobra.Command, args []string) error {
 		body["suppress_run"] = true
 	}
 	var result map[string]any
-	if err := client.PutJSON(ctx, "/api/issues/"+issueRef.ID, body, &result); err != nil {
+	if err := client.PutJSON(ctx, updatePath, body, &result); err != nil {
 		return fmt.Errorf("update status: %w", err)
 	}
 
