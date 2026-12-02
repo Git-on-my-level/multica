@@ -376,20 +376,25 @@ func runIssueMetadataDelete(cmd *cobra.Command, args []string) error {
 
 	path := "/api/issues/" + issueRef.ID + "/metadata/" + url.PathEscape(key)
 	if expectValueSet {
-		// Use an opt-in route so an older API, which would ignore the DELETE body
-		// on the legacy path, cannot accidentally perform an unconditional delete.
+		// Use an opt-in POST route so an older API's key-only DELETE cannot
+		// accidentally handle this request.
 		path += "/conditional-delete"
 		body := struct {
 			ExpectedValue json.RawMessage `json:"expected_value"`
 		}{ExpectedValue: expectedValue}
 		var result map[string]json.RawMessage
-		if err := client.DeleteJSONWithBodyResponse(ctx, path, body, &result); err != nil {
+		if err := client.PostJSONWithBodyResponse(ctx, path, body, &result); err != nil {
 			var httpErr *cli.HTTPError
 			if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusConflict {
 				return issueMetadataConflictError(key, err)
 			}
 			return fmt.Errorf("delete metadata: %w", err)
 		}
+		var acknowledged bool
+		if err := json.Unmarshal(result["conditional_delete"], &acknowledged); err != nil || !acknowledged {
+			return errors.New("delete metadata: server did not acknowledge conditional delete")
+		}
+		delete(result, "conditional_delete")
 		output, _ := cmd.Flags().GetString("output")
 		if output == "json" {
 			return cli.PrintJSON(os.Stdout, result)

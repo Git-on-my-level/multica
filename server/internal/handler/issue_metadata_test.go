@@ -115,7 +115,7 @@ func TestIssueMetadataConditionalDeleteHandler(t *testing.T) {
 	before := readMetadataRowState(t, issueID)
 
 	missingExpectedWriter := httptest.NewRecorder()
-	missingExpectedRequest := newRequest("DELETE", "/api/issues/"+issueID+"/metadata/state/conditional-delete", nil)
+	missingExpectedRequest := newRequest("POST", "/api/issues/"+issueID+"/metadata/state/conditional-delete", nil)
 	missingExpectedRequest = withURLParams(missingExpectedRequest, "id", issueID, "key", "state")
 	testHandler.DeleteIssueMetadataKeyConditional(missingExpectedWriter, missingExpectedRequest)
 	if missingExpectedWriter.Code != http.StatusBadRequest {
@@ -126,7 +126,7 @@ func TestIssueMetadataConditionalDeleteHandler(t *testing.T) {
 	}
 
 	conflictWriter := httptest.NewRecorder()
-	conflictRequest := newRequest("DELETE", "/api/issues/"+issueID+"/metadata/state/conditional-delete", json.RawMessage(`{"expected_value":"archived"}`))
+	conflictRequest := newRequest("POST", "/api/issues/"+issueID+"/metadata/state/conditional-delete", json.RawMessage(`{"expected_value":"archived"}`))
 	conflictRequest = withURLParams(conflictRequest, "id", issueID, "key", "state")
 	testHandler.DeleteIssueMetadataKeyConditional(conflictWriter, conflictRequest)
 	if conflictWriter.Code != http.StatusConflict {
@@ -149,7 +149,7 @@ func TestIssueMetadataConditionalDeleteHandler(t *testing.T) {
 		t.Fatalf("mismatching delete mutated the row:\n before=%+v\n after=%+v", before, after)
 	}
 
-	largeNumberRequest := newRequest("DELETE", "/api/issues/"+issueID+"/metadata/state/conditional-delete", json.RawMessage(`{"expected_value":1e400}`))
+	largeNumberRequest := newRequest("POST", "/api/issues/"+issueID+"/metadata/state/conditional-delete", json.RawMessage(`{"expected_value":1e400}`))
 	largeNumberRequest = withURLParams(largeNumberRequest, "id", issueID, "key", "state")
 	largeNumberWriter := httptest.NewRecorder()
 	testHandler.DeleteIssueMetadataKeyConditional(largeNumberWriter, largeNumberRequest)
@@ -161,18 +161,37 @@ func TestIssueMetadataConditionalDeleteHandler(t *testing.T) {
 	}
 
 	deleteWriter := httptest.NewRecorder()
-	deleteRequest := newRequest("DELETE", "/api/issues/"+issueID+"/metadata/state/conditional-delete", json.RawMessage(`{"expected_value":"current"}`))
+	deleteRequest := newRequest("POST", "/api/issues/"+issueID+"/metadata/state/conditional-delete", json.RawMessage(`{"expected_value":"current"}`))
 	deleteRequest = withURLParams(deleteRequest, "id", issueID, "key", "state")
 	testHandler.DeleteIssueMetadataKeyConditional(deleteWriter, deleteRequest)
 	if deleteWriter.Code != http.StatusOK {
 		t.Fatalf("matching delete status = %d, want 200: %s", deleteWriter.Code, deleteWriter.Body.String())
 	}
-	var deleted metadataMutationResponse
+	var deleted struct {
+		Metadata          map[string]any `json:"metadata"`
+		IssueRevision     int64          `json:"issue_revision"`
+		ConditionalDelete *bool          `json:"conditional_delete"`
+	}
 	if err := json.NewDecoder(deleteWriter.Body).Decode(&deleted); err != nil {
 		t.Fatalf("decode delete response: %v", err)
 	}
+	if deleted.ConditionalDelete == nil || !*deleted.ConditionalDelete {
+		t.Fatalf("matching delete acknowledgement = %v, want true", deleted.ConditionalDelete)
+	}
 	if _, exists := deleted.Metadata["state"]; exists || deleted.IssueRevision != before.revision+1 {
 		t.Fatalf("matching delete response = %+v, want key removed at revision %d", deleted, before.revision+1)
+	}
+
+	noOpWriter := httptest.NewRecorder()
+	noOpRequest := newRequest("POST", "/api/issues/"+issueID+"/metadata/state/conditional-delete", json.RawMessage(`{"expected_value":"current"}`))
+	noOpRequest = withURLParams(noOpRequest, "id", issueID, "key", "state")
+	testHandler.DeleteIssueMetadataKeyConditional(noOpWriter, noOpRequest)
+	var noOp struct {
+		ConditionalDelete *bool `json:"conditional_delete"`
+	}
+	if noOpWriter.Code != http.StatusOK || json.NewDecoder(noOpWriter.Body).Decode(&noOp) != nil ||
+		noOp.ConditionalDelete == nil || !*noOp.ConditionalDelete {
+		t.Fatalf("conditional delete no-op response = %d, want acknowledged 200", noOpWriter.Code)
 	}
 }
 
@@ -182,7 +201,7 @@ func TestIssueMetadataConditionalDeletePreservesLargeNumberInResponse(t *testing
 	seed = withURLParams(seed, "id", issueID, "key", "count")
 	testHandler.SetIssueMetadataKey(httptest.NewRecorder(), seed)
 
-	request := newRequest("DELETE", "/api/issues/"+issueID+"/metadata/count/conditional-delete", json.RawMessage(`{"expected_value":3}`))
+	request := newRequest("POST", "/api/issues/"+issueID+"/metadata/count/conditional-delete", json.RawMessage(`{"expected_value":3}`))
 	request = withURLParams(request, "id", issueID, "key", "count")
 	writer := httptest.NewRecorder()
 	testHandler.DeleteIssueMetadataKeyConditional(writer, request)
@@ -205,12 +224,38 @@ func TestIssueMetadataConditionalDeletePreservesLargeNumberInResponse(t *testing
 func TestIssueMetadataConditionalDeleteRejectsTrailingJSON(t *testing.T) {
 	w := httptest.NewRecorder()
 	const issueID = "11111111-1111-4111-8111-111111111111"
-	req := httptest.NewRequest("DELETE", "/api/issues/"+issueID+"/metadata/state",
+	req := httptest.NewRequest("POST", "/api/issues/"+issueID+"/metadata/state/conditional-delete",
 		strings.NewReader(`{"expected_value":"archived"} {}`))
 	req = withURLParams(req, "id", issueID, "key", "state")
-	testHandler.DeleteIssueMetadataKey(w, req)
+	testHandler.DeleteIssueMetadataKeyConditional(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("trailing JSON status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestIssueMetadataLegacyDeleteIgnoresMalformedBody(t *testing.T) {
+	issueID := createMetadataTestIssue(t, "Legacy metadata delete ignores body")
+	if _, err := testPool.Exec(context.Background(), `UPDATE issue SET metadata = '{"state":"archived"}'::jsonb WHERE id = $1::uuid`, issueID); err != nil {
+		t.Fatalf("seed metadata: %v", err)
+	}
+	const body = `{"expected_value":"archived"} {}`
+	req := httptest.NewRequest("DELETE", "/api/issues/"+issueID+"/metadata/state", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-User-ID", testUserID)
+	req.Header.Set("X-Workspace-ID", testWorkspaceID)
+	req.ContentLength = int64(len(body))
+	req = withURLParams(req, "id", issueID, "key", "state")
+	w := httptest.NewRecorder()
+	testHandler.DeleteIssueMetadataKey(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("legacy delete with ignored body status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	var metadata map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(readMetadataRowState(t, issueID).metadata), &metadata); err != nil {
+		t.Fatalf("decode metadata after legacy delete: %v", err)
+	}
+	if _, exists := metadata["state"]; exists {
+		t.Fatalf("legacy delete did not remove existing key: %s", readMetadataRowState(t, issueID).metadata)
 	}
 }
 

@@ -493,6 +493,46 @@ func (c *APIClient) DeleteJSONWithBodyResponse(ctx context.Context, path string,
 	return nil
 }
 
+// PostJSONWithBodyResponse performs an opt-in POST mutation without following
+// redirects and accepts only an acknowledged HTTP 200 JSON response.
+func (c *APIClient) PostJSONWithBodyResponse(ctx context.Context, path string, body any, out any) error {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.setHeaders(req)
+
+	httpClient := *c.HTTPClient
+	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := httpClient.Do(req)
+	err = wrapTransport(req, err)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusConflict {
+		return newMetadataConflictHTTPError(http.MethodPost, path, resp)
+	}
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 400 {
+			return newHTTPError(http.MethodPost, path, resp)
+		}
+		return fmt.Errorf("%s %s returned unexpected HTTP status %d; want 200", http.MethodPost, path, resp.StatusCode)
+	}
+	if out != nil {
+		return wrapBodyRead(req, json.NewDecoder(resp.Body).Decode(out))
+	}
+	return nil
+}
+
 // PostJSON performs a POST request with a JSON body.
 func (c *APIClient) PostJSON(ctx context.Context, path string, body any, out any) error {
 	data, err := json.Marshal(body)

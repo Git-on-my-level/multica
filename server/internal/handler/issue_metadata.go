@@ -330,16 +330,18 @@ func (h *Handler) deleteIssueMetadataKey(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	var req DeleteIssueMetadataKeyRequest
-	var requestBody json.RawMessage
-	var bodyDecoder *json.Decoder
-	if r.Body != nil {
-		bodyDecoder = json.NewDecoder(r.Body)
-		if err := bodyDecoder.Decode(&requestBody); err != nil && !errors.Is(err, io.EOF) {
+	var expectedValue json.RawMessage
+	if requireExpectedValue {
+		if r.Body == nil {
+			writeError(w, http.StatusBadRequest, "expected_value is required")
+			return
+		}
+		var requestBody json.RawMessage
+		bodyDecoder := json.NewDecoder(r.Body)
+		if err := bodyDecoder.Decode(&requestBody); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
-	}
-	if len(requestBody) > 0 {
 		var trailing json.RawMessage
 		if err := bodyDecoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 			writeError(w, http.StatusBadRequest, "invalid request body")
@@ -349,8 +351,8 @@ func (h *Handler) deleteIssueMetadataKey(w http.ResponseWriter, r *http.Request,
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
+		expectedValue = req.ExpectedValue
 	}
-	expectedValue := req.ExpectedValue
 	if requireExpectedValue && len(expectedValue) == 0 {
 		writeError(w, http.StatusBadRequest, "expected_value is required")
 		return
@@ -413,10 +415,14 @@ func (h *Handler) deleteIssueMetadataKey(w http.ResponseWriter, r *http.Request,
 	}
 	if !updated.Deleted {
 		h.recordIssueMetadataMutation(r, "delete", "noop", issueID, key, queryDuration)
-		writeJSON(w, http.StatusOK, map[string]any{
+		response := map[string]any{
 			"metadata": metadata, "current_state": currentState,
 			"issue_revision": updated.Revision,
-		})
+		}
+		if requireExpectedValue {
+			response["conditional_delete"] = true
+		}
+		writeJSON(w, http.StatusOK, response)
 		return
 	}
 	h.recordIssueMetadataMutation(r, "delete", "changed", issueID, key, queryDuration)
@@ -429,7 +435,11 @@ func (h *Handler) deleteIssueMetadataKey(w http.ResponseWriter, r *http.Request,
 		"current_state":  currentState,
 		"issue_revision": updated.Revision,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"metadata": metadata, "current_state": currentState, "issue_revision": updated.Revision})
+	response := map[string]any{"metadata": metadata, "current_state": currentState, "issue_revision": updated.Revision}
+	if requireExpectedValue {
+		response["conditional_delete"] = true
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func isLegacyIssueMetadataPrimitive(value any) bool {

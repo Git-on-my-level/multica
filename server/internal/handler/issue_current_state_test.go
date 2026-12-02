@@ -94,7 +94,7 @@ func TestIssueCurrentStateFullSnapshotAndIssueGet(t *testing.T) {
 	}
 
 	conditionalDelete := httptest.NewRecorder()
-	conditionalDeleteReq := newRequest("DELETE", "/api/issues/"+issueID+"/metadata/current_state/conditional-delete", json.RawMessage(`{"expected_value":"old-client-value"}`))
+	conditionalDeleteReq := newRequest("POST", "/api/issues/"+issueID+"/metadata/current_state/conditional-delete", json.RawMessage(`{"expected_value":"old-client-value"}`))
 	conditionalDeleteReq = withURLParams(conditionalDeleteReq, "id", issueID, "key", issueCurrentStateMetadataKey)
 	testHandler.DeleteIssueMetadataKeyConditional(conditionalDelete, conditionalDeleteReq)
 	if conditionalDelete.Code != http.StatusConflict {

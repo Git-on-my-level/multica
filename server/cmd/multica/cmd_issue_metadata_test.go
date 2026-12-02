@@ -286,8 +286,8 @@ func TestRunIssueMetadataDeleteReturnsErrorOn404(t *testing.T) {
 func TestRunIssueMetadataDeleteWithExpectedValueReturnsServerSnapshot(t *testing.T) {
 	var expectedValue json.RawMessage
 	_, paths := metadataTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodDelete {
-			t.Fatalf("metadata request method = %s, want DELETE", r.Method)
+		if r.Method != http.MethodPost {
+			t.Fatalf("metadata request method = %s, want POST", r.Method)
 		}
 		var body struct {
 			ExpectedValue json.RawMessage `json:"expected_value"`
@@ -296,7 +296,7 @@ func TestRunIssueMetadataDeleteWithExpectedValueReturnsServerSnapshot(t *testing
 			t.Fatalf("decode delete request body: %v", err)
 		}
 		expectedValue = body.ExpectedValue
-		_, _ = w.Write([]byte(`{"metadata":{"state":9007199254740993},"current_state":{"state":"ready","owner":"agent"},"issue_revision":9}`))
+		_, _ = w.Write([]byte(`{"conditional_delete":true,"metadata":{"state":9007199254740993},"current_state":{"state":"ready","owner":"agent"},"issue_revision":9}`))
 	})
 
 	cmd := newIssueMetadataDeleteTestCmd()
@@ -324,8 +324,8 @@ func TestRunIssueMetadataDeleteWithExpectedValueReturnsServerSnapshot(t *testing
 	if string(got.Metadata["state"]) != "9007199254740993" || got.IssueRevision != 9 || len(got.CurrentState) == 0 {
 		t.Fatalf("stdout = %#v, want metadata, current_state, and issue_revision", got)
 	}
-	if len(*paths) != 1 || (*paths)[0] != "DELETE /api/issues/"+testIssueUUID+"/metadata/state/conditional-delete" {
-		t.Fatalf("requests = %v, want one conditional DELETE", *paths)
+	if len(*paths) != 1 || (*paths)[0] != "POST /api/issues/"+testIssueUUID+"/metadata/state/conditional-delete" {
+		t.Fatalf("requests = %v, want one conditional POST", *paths)
 	}
 }
 
