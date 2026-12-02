@@ -10134,7 +10134,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			// fact.
 			failureReason = taskfailure.Classify(errMsg).String()
 		}
-		if provider == "codex" && strings.TrimSpace(errMsg) == taskfailure.CodexSafetyRefusalDiagnostic {
+		if taskfailure.IsCodexSafetyRefusal(provider, errMsg) {
 			failureReason = taskfailure.ReasonCodexSafetyRefusal.String()
 			retiredSessionID = result.SessionID
 			if retiredSessionID == "" {

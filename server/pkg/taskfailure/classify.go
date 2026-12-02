@@ -730,6 +730,9 @@ var legacyUsageLimit403Reasons = map[string]bool{
 // reporting.
 func NormalizeDaemonReason(reason, rawError string) Reason {
 	rawError = WithoutCodebuddyProtocolSummary(rawError)
+	if isAgentSideReason(reason) && IsCodexSafetyRefusal("codex", rawError) {
+		return ReasonCodexSafetyRefusal
+	}
 	if legacyConcurrentRequestLimitReasons[reason] &&
 		strings.Contains(strings.ToLower(rawError), concurrentRequestLimitWitness) {
 		return ReasonAgentProviderCapacityOrRateLimit
