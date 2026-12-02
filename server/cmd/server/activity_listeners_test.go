@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -560,8 +561,7 @@ func newDuplicateTestIssues(t *testing.T, queries *db.Queries) (bus *events.Bus,
 	return bus, duplicateID, originalID
 }
 
-// Marking is a status write to cancelled; the mark row replaces the status
-// row rather than sitting beside it.
+// Marking records both the duplicate relationship and the cancellation.
 func TestActivityIssueUpdated_DuplicateMarked(t *testing.T) {
 	queries := db.New(testPool)
 	bus, duplicateID, originalID := newDuplicateTestIssues(t, queries)
@@ -582,8 +582,8 @@ func TestActivityIssueUpdated_DuplicateMarked(t *testing.T) {
 	if added["duplicate_id"] != duplicateID || added["duplicate_identifier"] != "MUL-7624" {
 		t.Fatalf("duplicate_added details = %v", added)
 	}
-	if got := activityActions(t, queries, duplicateID); len(got) != 1 {
-		t.Fatalf("expected only the duplicate_marked row on the duplicate, got %v", got)
+	if got := activityDetails(t, queries, duplicateID, "status_changed"); got["from"] != "todo" || got["to"] != "cancelled" {
+		t.Fatalf("status_changed details = %v, want todo -> cancelled", got)
 	}
 }
 
@@ -703,8 +703,8 @@ func TestActivityDuplicateMarkThroughUpdateIssue(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("mark: expected 200, got %d", resp.StatusCode)
 	}
-	if got := activityActions(t, queries, duplicateID); len(got) != 1 || got[0] != "duplicate_marked" {
-		t.Fatalf("after mark, duplicate activities = %v, want [duplicate_marked]", got)
+	if got := activityActions(t, queries, duplicateID); len(got) != 2 || got[0] != "duplicate_marked" || got[1] != "status_changed" {
+		t.Fatalf("after mark, duplicate activities = %v, want [duplicate_marked status_changed]", got)
 	}
 	if got := activityActions(t, queries, originalID); len(got) != 1 || got[0] != "duplicate_added" {
 		t.Fatalf("after mark, original activities = %v, want [duplicate_added]", got)
@@ -715,14 +715,35 @@ func TestActivityDuplicateMarkThroughUpdateIssue(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("reopen: expected 200, got %d", resp.StatusCode)
 	}
-	if got := activityActions(t, queries, duplicateID); len(got) != 2 || got[1] != "duplicate_unmarked" {
-		t.Fatalf("after reopen, duplicate activities = %v, want [duplicate_marked duplicate_unmarked]", got)
+	if got := activityActions(t, queries, duplicateID); len(got) != 3 || got[2] != "duplicate_unmarked" {
+		t.Fatalf("after reopen, duplicate activities = %v, want [duplicate_marked status_changed duplicate_unmarked]", got)
 	}
 	if got := activityDetails(t, queries, duplicateID, "duplicate_unmarked"); got["to"] != "todo" {
 		t.Fatalf("duplicate_unmarked to = %q, want todo", got["to"])
 	}
 	if got := activityActions(t, queries, originalID); len(got) != 2 || got[1] != "duplicate_removed" {
 		t.Fatalf("after reopen, original activities = %v, want [duplicate_added duplicate_removed]", got)
+	}
+}
+
+func TestActivityBatchCancellation(t *testing.T) {
+	queries := db.New(testPool)
+	issueID := createTestIssue(t, testWorkspaceID, testUserID)
+	t.Cleanup(func() {
+		cleanupActivities(t, issueID)
+		cleanupTestIssue(t, issueID)
+	})
+
+	resp := authRequest(t, "POST", "/api/issues/batch-update", map[string]any{
+		"issue_ids": []string{issueID},
+		"updates":   map[string]any{"status": "cancelled"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch cancellation: expected 200, got %d", resp.StatusCode)
+	}
+	if got := activityDetails(t, queries, issueID, "status_changed"); got["to"] != "cancelled" {
+		t.Fatalf("status_changed details = %v, want to=cancelled", got)
 	}
 }
 
@@ -769,9 +790,19 @@ func TestActivityLeftoverDuplicatePointer(t *testing.T) {
 	}
 	wantStatusMove := func(t *testing.T, issueID, from, to string) {
 		t.Helper()
-		if got := activityDetails(t, queries, issueID, "status_changed"); got["from"] != from || got["to"] != to {
-			t.Fatalf("status_changed = %v, want %s -> %s", got, from, to)
+		for _, activity := range slices.Backward(listActivitiesForIssue(t, queries, issueID)) {
+			if activity.Action == "status_changed" {
+				var got map[string]string
+				if err := json.Unmarshal(activity.Details, &got); err != nil {
+					t.Fatal(err)
+				}
+				if got["from"] != from || got["to"] != to {
+					t.Fatalf("status_changed = %v, want %s -> %s", got, from, to)
+				}
+				return
+			}
 		}
+		t.Fatalf("no status_changed activity for %s", issueID)
 	}
 
 	t.Run("reopened, then moved", func(t *testing.T) {
@@ -780,7 +811,7 @@ func TestActivityLeftoverDuplicatePointer(t *testing.T) {
 
 		send(t, "PUT", duplicateID, map[string]any{"status": "in_progress"})
 
-		wantActions(t, duplicateID, "duplicate_marked", "status_changed")
+		wantActions(t, duplicateID, "duplicate_marked", "status_changed", "status_changed")
 		wantStatusMove(t, duplicateID, "todo", "in_progress")
 		wantActions(t, originalID, "duplicate_added")
 	})
@@ -791,7 +822,7 @@ func TestActivityLeftoverDuplicatePointer(t *testing.T) {
 
 		send(t, "PUT", duplicateID, map[string]any{"title": "renamed after a rollback"})
 
-		wantActions(t, duplicateID, "duplicate_marked", "title_changed")
+		wantActions(t, duplicateID, "duplicate_marked", "status_changed", "title_changed")
 		wantActions(t, originalID, "duplicate_added")
 	})
 
@@ -801,7 +832,7 @@ func TestActivityLeftoverDuplicatePointer(t *testing.T) {
 
 		send(t, "DELETE", originalID, nil)
 
-		wantActions(t, duplicateID, "duplicate_marked")
+		wantActions(t, duplicateID, "duplicate_marked", "status_changed")
 	})
 
 	// The mark was live but its original is gone, so there is no duplicate
@@ -812,7 +843,7 @@ func TestActivityLeftoverDuplicatePointer(t *testing.T) {
 
 		send(t, "PUT", duplicateID, map[string]any{"status": "todo"})
 
-		wantActions(t, duplicateID, "duplicate_marked", "status_changed")
+		wantActions(t, duplicateID, "duplicate_marked", "status_changed", "status_changed")
 		wantStatusMove(t, duplicateID, "cancelled", "todo")
 	})
 }

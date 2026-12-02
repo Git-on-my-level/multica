@@ -63,13 +63,9 @@ func registerActivityListeners(bus *events.Bus, queries *db.Queries) {
 		}
 
 		statusChanged, _ := payload["status_changed"].(bool)
-		// A duplicate mark change is a status change with a better name: the
-		// duplicate row names the other issue and where the status went, so
-		// the generic status row would only repeat it (MUL-7349). Only a row
-		// that was actually written stands in for it; when the original is
-		// gone there is no duplicate row and the status row still records
-		// the move.
-		if recordDuplicateMarkActivities(ctx, bus, queries, e, issue, payload) {
+		// Keep cancellations visible to consumers of the status timeline even
+		// when the same write also records a duplicate relationship.
+		if recordDuplicateMarkActivities(ctx, bus, queries, e, issue, payload) && issue.Status != "cancelled" {
 			statusChanged = false
 		}
 		priorityChanged, _ := payload["priority_changed"].(bool)
