@@ -1,19 +1,22 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"regexp"
+	"strconv"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/multica-ai/multica/server/internal/logger"
-	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
@@ -49,12 +52,34 @@ type SetIssueMetadataKeyRequest struct {
 	Value json.RawMessage `json:"value"`
 }
 
+// DeleteIssueMetadataKeyRequest optionally guards a delete with the exact
+// JSON value the caller previously read and archived.
+type DeleteIssueMetadataKeyRequest struct {
+	ExpectedValue json.RawMessage `json:"expected_value"`
+}
+
 func validateIssueMetadataKey(key string) error {
 	if key == "" {
 		return errors.New("key is required")
 	}
 	if !issueMetadataKeyRE.MatchString(key) {
 		return errors.New("key must match ^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$")
+	}
+	return nil
+}
+
+func validateIssueMetadataNumber(number json.Number) error {
+	value, err := number.Float64()
+	if err != nil {
+		return errors.New("number cannot round-trip through float64")
+	}
+	original, ok := new(big.Rat).SetString(number.String())
+	if !ok {
+		return errors.New("number is invalid")
+	}
+	roundTrip, ok := new(big.Rat).SetString(strconv.FormatFloat(value, 'g', -1, 64))
+	if !ok || original.Cmp(roundTrip) != 0 {
+		return errors.New("number cannot round-trip through float64")
 	}
 	return nil
 }
@@ -67,12 +92,23 @@ func validateIssueMetadataValue(raw json.RawMessage) error {
 		return errors.New("value is required")
 	}
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&v); err != nil {
 		return fmt.Errorf("value must be valid JSON: %w", err)
 	}
-	switch v.(type) {
-	case string, bool, float64:
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("value must be valid JSON")
+		}
+		return fmt.Errorf("value must be valid JSON: %w", err)
+	}
+	switch value := v.(type) {
+	case string, bool:
 		return nil
+	case json.Number:
+		return validateIssueMetadataNumber(value)
 	case nil:
 		return errors.New("value cannot be null (use DELETE to remove a key)")
 	default:
@@ -87,7 +123,20 @@ func validateIssueMetadataValue(raw json.RawMessage) error {
 // service-layer broadcast rendering (service.IssueToMap) so both ways of
 // describing an issue agree on what an unset bag looks like on the wire.
 func parseIssueMetadata(raw []byte) map[string]any {
-	return util.JSONObjectOrEmpty(raw)
+	metadata := map[string]any{}
+	if len(raw) == 0 {
+		return metadata
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&metadata); err != nil || metadata == nil {
+		return map[string]any{}
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return map[string]any{}
+	}
+	return metadata
 }
 
 func (h *Handler) recordIssueMetadataMutation(r *http.Request, op, result, issueID, key string, duration time.Duration) {
@@ -262,6 +311,17 @@ func (h *Handler) SetIssueMetadataKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) DeleteIssueMetadataKey(w http.ResponseWriter, r *http.Request) {
+	h.deleteIssueMetadataKey(w, r, false)
+}
+
+// DeleteIssueMetadataKeyConditional serves the opt-in route used by updated
+// clients. Requiring the guard here keeps a malformed conditional request from
+// falling back to the legacy unconditional behavior.
+func (h *Handler) DeleteIssueMetadataKeyConditional(w http.ResponseWriter, r *http.Request) {
+	h.deleteIssueMetadataKey(w, r, true)
+}
+
+func (h *Handler) deleteIssueMetadataKey(w http.ResponseWriter, r *http.Request, requireExpectedValue bool) {
 	r = h.withWakeupActor(r)
 	issueID := chi.URLParam(r, "id")
 	key := chi.URLParam(r, "key")
@@ -269,12 +329,46 @@ func (h *Handler) DeleteIssueMetadataKey(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	var req DeleteIssueMetadataKeyRequest
+	var expectedValue json.RawMessage
+	if requireExpectedValue {
+		if r.Body == nil {
+			writeError(w, http.StatusBadRequest, "expected_value is required")
+			return
+		}
+		var requestBody json.RawMessage
+		bodyDecoder := json.NewDecoder(r.Body)
+		if err := bodyDecoder.Decode(&requestBody); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		var trailing json.RawMessage
+		if err := bodyDecoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		if json.Unmarshal(requestBody, &req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		expectedValue = req.ExpectedValue
+	}
+	if requireExpectedValue && len(expectedValue) == 0 {
+		writeError(w, http.StatusBadRequest, "expected_value is required")
+		return
+	}
+	if len(expectedValue) > 0 {
+		if err := validateIssueMetadataValue(expectedValue); err != nil {
+			writeError(w, http.StatusBadRequest, "expected_value: "+err.Error())
+			return
+		}
+	}
 	issue, ok := h.loadIssueForUser(w, r, issueID)
 	if !ok {
 		return
 	}
 	existing := parseIssueMetadata(issue.Metadata)
-	if key == issueCurrentStateMetadataKey {
+	if key == issueCurrentStateMetadataKey && len(expectedValue) == 0 {
 		legacyValue, present := existing[key]
 		if present && !isLegacyIssueMetadataPrimitive(legacyValue) {
 			writeError(w, http.StatusBadRequest, "current_state contains a structured record; use the issue current-state endpoint")
@@ -289,37 +383,17 @@ func (h *Handler) DeleteIssueMetadataKey(w http.ResponseWriter, r *http.Request)
 	queryStarted := time.Now()
 	updated, err := wakeupWrite(h, r, func(q *db.Queries) (db.DeleteIssueMetadataKeyRow, error) {
 		return q.DeleteIssueMetadataKey(r.Context(), db.DeleteIssueMetadataKeyParams{
-			ID:          issue.ID,
-			WorkspaceID: issue.WorkspaceID,
-			Key:         key,
+			ID:            issue.ID,
+			WorkspaceID:   issue.WorkspaceID,
+			Key:           key,
+			ExpectedValue: expectedValue,
 		})
 	})
 	queryDuration := time.Since(queryStarted)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			fallbackStarted := time.Now()
-			current, getErr := h.Queries.GetIssueMetadataInWorkspace(r.Context(), db.GetIssueMetadataInWorkspaceParams{
-				ID:          issue.ID,
-				WorkspaceID: issue.WorkspaceID,
-			})
-			queryDuration += time.Since(fallbackStarted)
-			if errors.Is(getErr, pgx.ErrNoRows) {
-				h.recordIssueMetadataMutation(r, "delete", "not_found", issueID, key, queryDuration)
-				writeError(w, http.StatusNotFound, "issue not found")
-				return
-			}
-			if getErr != nil {
-				h.recordIssueMetadataMutation(r, "delete", "error", issueID, key, queryDuration)
-				slog.Warn("GetIssueMetadataInWorkspace after metadata delete no-op failed", append(logger.RequestAttrs(r), "error", getErr, "issue_id", issueID, "key", key)...)
-				writeError(w, http.StatusInternalServerError, "failed to load issue metadata")
-				return
-			}
-			h.recordIssueMetadataMutation(r, "delete", "noop", issueID, key, queryDuration)
-			metadata, currentState := issueMetadataForResponse(current.Metadata)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"metadata": metadata, "current_state": currentState,
-				"issue_revision": current.Revision,
-			})
+			h.recordIssueMetadataMutation(r, "delete", "not_found", issueID, key, queryDuration)
+			writeError(w, http.StatusNotFound, "issue not found")
 			return
 		}
 		h.recordIssueMetadataMutation(r, "delete", "error", issueID, key, queryDuration)
@@ -327,23 +401,50 @@ func (h *Handler) DeleteIssueMetadataKey(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to delete metadata key")
 		return
 	}
+	metadata, currentState := issueMetadataForResponse(updated.Metadata)
+	if updated.Conflict {
+		h.recordIssueMetadataMutation(r, "delete", "conflict", issueID, key, queryDuration)
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":          "metadata conflict",
+			"current_value":  json.RawMessage(updated.CurrentValue),
+			"metadata":       metadata,
+			"current_state":  currentState,
+			"issue_revision": updated.Revision,
+		})
+		return
+	}
+	if !updated.Deleted {
+		h.recordIssueMetadataMutation(r, "delete", "noop", issueID, key, queryDuration)
+		response := map[string]any{
+			"metadata": metadata, "current_state": currentState,
+			"issue_revision": updated.Revision,
+		}
+		if requireExpectedValue {
+			response["conditional_delete"] = true
+		}
+		writeJSON(w, http.StatusOK, response)
+		return
+	}
 	h.recordIssueMetadataMutation(r, "delete", "changed", issueID, key, queryDuration)
 
 	workspaceID := uuidToString(updated.WorkspaceID)
 	actorType, actorID := h.resolveActor(r, userID, workspaceID)
-	metadata, currentState := issueMetadataForResponse(updated.Metadata)
 	h.publish(protocol.EventIssueMetadataChanged, workspaceID, actorType, actorID, map[string]any{
 		"issue_id":       uuidToString(updated.ID),
 		"metadata":       metadata,
 		"current_state":  currentState,
 		"issue_revision": updated.Revision,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"metadata": metadata, "current_state": currentState, "issue_revision": updated.Revision})
+	response := map[string]any{"metadata": metadata, "current_state": currentState, "issue_revision": updated.Revision}
+	if requireExpectedValue {
+		response["conditional_delete"] = true
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func isLegacyIssueMetadataPrimitive(value any) bool {
 	switch value.(type) {
-	case string, bool, float64:
+	case string, bool, float64, json.Number:
 		return true
 	default:
 		return false

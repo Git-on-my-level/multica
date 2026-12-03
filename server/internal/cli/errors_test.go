@@ -347,7 +347,7 @@ func TestExitCodeFor(t *testing.T) {
 		{"not found 404", &HTTPError{StatusCode: 404}, ExitNotFound},
 		{"validation 400", &HTTPError{StatusCode: 400}, ExitValidation},
 		{"validation 422", &HTTPError{StatusCode: 422}, ExitValidation},
-		{"conflict 409", &HTTPError{StatusCode: 409}, ExitGeneric},
+		{"conflict 409 remains command-specific", &HTTPError{StatusCode: 409}, ExitGeneric},
 		{"too large 413", &HTTPError{StatusCode: 413}, ExitGeneric},
 		{"rate limited 429", &HTTPError{StatusCode: 429}, ExitGeneric},
 		{"server 500", &HTTPError{StatusCode: 500}, ExitGeneric},

@@ -352,19 +352,20 @@ func TestPlatformSkillDescriptionNamesEveryDomain(t *testing.T) {
 	// These are task nouns, not section headings: a task arrives as "set up an
 	// autopilot", never as "Core model".
 	triggerWords := map[string]string{
-		"references/issues.md":        "issue",
-		"references/sub-issues.md":    "sub-issue",
-		"references/batch-changes.md": "batch",
-		"references/mentions.md":      "mention",
-		"references/agents.md":        "agent",
-		"references/squads.md":        "squad",
-		"references/autopilots.md":    "autopilot",
-		"references/projects.md":      "project",
-		"references/runtimes.md":      "runtime",
-		"references/environments.md":  "local environment",
-		"references/skill-import.md":  "skill import",
-		"references/themes.md":        "theme",
-		"references/inbox.md":         "inbox",
+		"references/issues.md":          "issue",
+		"references/metadata-delete.md": "metadata deletion",
+		"references/sub-issues.md":      "sub-issue",
+		"references/batch-changes.md":   "batch",
+		"references/mentions.md":        "mention",
+		"references/agents.md":          "agent",
+		"references/squads.md":          "squad",
+		"references/autopilots.md":      "autopilot",
+		"references/projects.md":        "project",
+		"references/runtimes.md":        "runtime",
+		"references/environments.md":    "local environment",
+		"references/skill-import.md":    "skill import",
+		"references/themes.md":          "theme",
+		"references/inbox.md":           "inbox",
 	}
 
 	skill, ok := findSkill(t, PlatformSkillName)
@@ -430,6 +431,7 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 				"Do not read them all",
 				// The router's whole job: name every domain and its file.
 				"references/issues.md",
+				"references/metadata-delete.md",
 				"references/sub-issues.md",
 				"references/mentions.md",
 				"references/agents.md",
@@ -546,6 +548,22 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 				"Start from the trigger, not from memory",
 				"multica issue comment list <issue-id> --thread <trigger-comment-id>",
 				"multica issue comment add <issue-id> --parent <trigger-comment-id>",
+			},
+		},
+		{
+			file: "references/metadata-delete.md",
+			want: []string{
+				"--expect-value",
+				"JSONB equality",
+				"metadata conflict",
+				"current value, metadata,",
+				"issue revision",
+				"exits with code 6",
+				"missing key remains a successful no-op",
+			},
+			notWant: []string{
+				"multica issue metadata set",
+				"multica issue metadata list",
 			},
 		},
 		{

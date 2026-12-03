@@ -770,16 +770,42 @@ WHERE id = sqlc.arg('id') AND workspace_id = sqlc.arg('workspace_id')
 RETURNING id, workspace_id, metadata, revision;
 
 -- name: DeleteIssueMetadataKey :one
--- Atomically removes a single key from the issue's metadata JSONB.
--- Deleting a missing key is a no-op (returns no rows).
-UPDATE issue SET
-    metadata = metadata - sqlc.arg('key')::text,
-    revision = revision + 1,
-    last_activity_at = GREATEST(COALESCE(last_activity_at, updated_at), now()),
-    updated_at = now()
-WHERE id = sqlc.arg('id') AND workspace_id = sqlc.arg('workspace_id')
-  AND metadata ? sqlc.arg('key')::text
-RETURNING id, workspace_id, metadata, revision;
+-- Atomically removes a single key from the issue's metadata JSONB, optionally
+-- only when its current value is JSONB-equal to expected_value. The locked
+-- snapshot lets the caller return the exact current value on a mismatch
+-- without mutating the row or racing a follow-up read. A missing key is a
+-- no-op; a missing issue returns no rows.
+WITH expected AS (
+    SELECT sqlc.narg('expected_value')::jsonb AS value
+), current_issue AS MATERIALIZED (
+    SELECT source.id, source.workspace_id, source.metadata, source.revision, source.updated_at, source.last_activity_at
+    FROM issue AS source
+    WHERE source.id = sqlc.arg('id') AND source.workspace_id = sqlc.arg('workspace_id')
+    FOR UPDATE
+), deleted AS (
+    UPDATE issue AS issue_row SET
+        metadata = current_issue.metadata - sqlc.arg('key')::text,
+        revision = current_issue.revision + 1,
+        last_activity_at = GREATEST(COALESCE(current_issue.last_activity_at, current_issue.updated_at), now()),
+        updated_at = now()
+    FROM current_issue, expected
+    WHERE issue_row.id = current_issue.id
+      AND current_issue.metadata ? sqlc.arg('key')::text
+      AND (expected.value IS NULL OR current_issue.metadata -> sqlc.arg('key')::text = expected.value)
+    RETURNING issue_row.id, issue_row.workspace_id, issue_row.metadata, issue_row.revision
+)
+SELECT current_issue.id,
+       current_issue.workspace_id,
+       (CASE WHEN deleted.id IS NOT NULL THEN deleted.metadata ELSE current_issue.metadata END)::jsonb AS metadata,
+       (CASE WHEN deleted.id IS NOT NULL THEN deleted.revision ELSE current_issue.revision END)::bigint AS revision,
+       (deleted.id IS NOT NULL)::boolean AS deleted,
+       (current_issue.metadata ? sqlc.arg('key')::text)::boolean AS key_exists,
+       (expected.value IS NOT NULL
+           AND current_issue.metadata ? sqlc.arg('key')::text
+           AND current_issue.metadata -> sqlc.arg('key')::text IS DISTINCT FROM expected.value)::boolean AS conflict,
+       (current_issue.metadata -> sqlc.arg('key')::text)::jsonb AS current_value
+FROM current_issue CROSS JOIN expected
+LEFT JOIN deleted ON TRUE;
 
 -- name: SetIssueCurrentState :one
 -- Replaces the complete reserved current_state record atomically. The handler

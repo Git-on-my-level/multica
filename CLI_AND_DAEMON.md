@@ -974,7 +974,20 @@ multica issue metadata set <issue-id> --key code --value 42 --type string
 
 # Remove a key
 multica issue metadata delete <issue-id> --key pipeline_status
+
+# Remove only if the stored JSON value still matches (a string here)
+multica issue metadata delete <issue-id> --key pipeline_status --expect-value '"waiting_review"'
 ```
+
+Delete remains unconditional when `--expect-value` is omitted. With that flag,
+the server compares the raw JSON value using JSONB equality. A mismatch leaves
+the key untouched; the CLI prints `metadata conflict` with the current value
+and exits with code 6. The command fails closed if the API does not support
+conditional delete. On a conditional delete, `--output json` returns
+`metadata`, `current_state`, and `issue_revision` from the same request.
+The CLI uses a dedicated POST action, requires its HTTP 200
+`conditional_delete: true` acknowledgement, and does not follow redirects or
+fall back to the key-only DELETE.
 
 All writes are single-key atomic — concurrent agents writing different keys do not lose each other's updates. To query, use `multica issue list --metadata key=value` (see *List Issues* above).
 

@@ -550,39 +550,79 @@ func (q *Queries) DeleteIssue(ctx context.Context, arg DeleteIssueParams) error 
 }
 
 const deleteIssueMetadataKey = `-- name: DeleteIssueMetadataKey :one
-UPDATE issue SET
-    metadata = metadata - $1::text,
-    revision = revision + 1,
-    last_activity_at = GREATEST(COALESCE(last_activity_at, updated_at), now()),
-    updated_at = now()
-WHERE id = $2 AND workspace_id = $3
-  AND metadata ? $1::text
-RETURNING id, workspace_id, metadata, revision
+WITH expected AS (
+    SELECT $2::jsonb AS value
+), current_issue AS MATERIALIZED (
+    SELECT source.id, source.workspace_id, source.metadata, source.revision, source.updated_at, source.last_activity_at
+    FROM issue AS source
+    WHERE source.id = $3 AND source.workspace_id = $4
+    FOR UPDATE
+), deleted AS (
+    UPDATE issue AS issue_row SET
+        metadata = current_issue.metadata - $1::text,
+        revision = current_issue.revision + 1,
+        last_activity_at = GREATEST(COALESCE(current_issue.last_activity_at, current_issue.updated_at), now()),
+        updated_at = now()
+    FROM current_issue, expected
+    WHERE issue_row.id = current_issue.id
+      AND current_issue.metadata ? $1::text
+      AND (expected.value IS NULL OR current_issue.metadata -> $1::text = expected.value)
+    RETURNING issue_row.id, issue_row.workspace_id, issue_row.metadata, issue_row.revision
+)
+SELECT current_issue.id,
+       current_issue.workspace_id,
+       (CASE WHEN deleted.id IS NOT NULL THEN deleted.metadata ELSE current_issue.metadata END)::jsonb AS metadata,
+       (CASE WHEN deleted.id IS NOT NULL THEN deleted.revision ELSE current_issue.revision END)::bigint AS revision,
+       (deleted.id IS NOT NULL)::boolean AS deleted,
+       (current_issue.metadata ? $1::text)::boolean AS key_exists,
+       (expected.value IS NOT NULL
+           AND current_issue.metadata ? $1::text
+           AND current_issue.metadata -> $1::text IS DISTINCT FROM expected.value)::boolean AS conflict,
+       (current_issue.metadata -> $1::text)::jsonb AS current_value
+FROM current_issue CROSS JOIN expected
+LEFT JOIN deleted ON TRUE
 `
 
 type DeleteIssueMetadataKeyParams struct {
-	Key         string      `json:"key"`
-	ID          pgtype.UUID `json:"id"`
-	WorkspaceID pgtype.UUID `json:"workspace_id"`
+	Key           string      `json:"key"`
+	ExpectedValue []byte      `json:"expected_value"`
+	ID            pgtype.UUID `json:"id"`
+	WorkspaceID   pgtype.UUID `json:"workspace_id"`
 }
 
 type DeleteIssueMetadataKeyRow struct {
-	ID          pgtype.UUID `json:"id"`
-	WorkspaceID pgtype.UUID `json:"workspace_id"`
-	Metadata    []byte      `json:"metadata"`
-	Revision    int64       `json:"revision"`
+	ID           pgtype.UUID `json:"id"`
+	WorkspaceID  pgtype.UUID `json:"workspace_id"`
+	Metadata     []byte      `json:"metadata"`
+	Revision     int64       `json:"revision"`
+	Deleted      bool        `json:"deleted"`
+	KeyExists    bool        `json:"key_exists"`
+	Conflict     bool        `json:"conflict"`
+	CurrentValue []byte      `json:"current_value"`
 }
 
-// Atomically removes a single key from the issue's metadata JSONB.
-// Deleting a missing key is a no-op (returns no rows).
+// Atomically removes a single key from the issue's metadata JSONB, optionally
+// only when its current value is JSONB-equal to expected_value. The locked
+// snapshot lets the caller return the exact current value on a mismatch
+// without mutating the row or racing a follow-up read. A missing key is a
+// no-op; a missing issue returns no rows.
 func (q *Queries) DeleteIssueMetadataKey(ctx context.Context, arg DeleteIssueMetadataKeyParams) (DeleteIssueMetadataKeyRow, error) {
-	row := q.db.QueryRow(ctx, deleteIssueMetadataKey, arg.Key, arg.ID, arg.WorkspaceID)
+	row := q.db.QueryRow(ctx, deleteIssueMetadataKey,
+		arg.Key,
+		arg.ExpectedValue,
+		arg.ID,
+		arg.WorkspaceID,
+	)
 	var i DeleteIssueMetadataKeyRow
 	err := row.Scan(
 		&i.ID,
 		&i.WorkspaceID,
 		&i.Metadata,
 		&i.Revision,
+		&i.Deleted,
+		&i.KeyExists,
+		&i.Conflict,
+		&i.CurrentValue,
 	)
 	return i, err
 }
