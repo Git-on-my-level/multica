@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -21,6 +23,8 @@ const (
 	hermesGatewayKillGrace = 2 * time.Second
 )
 
+var errHermesGatewayLeaderDone = errors.New("Hermes gateway leader is no longer live")
+
 type hermesGatewayPIDRecord struct {
 	Kind       string `json:"kind"`
 	PID        int    `json:"pid"`
@@ -28,17 +32,24 @@ type hermesGatewayPIDRecord struct {
 	HermesHome string `json:"hermes_home"`
 }
 
-type hermesGatewayReaper struct {
-	pgid  int
+type hermesGatewayProcess struct {
 	start uint64
+	fd    int
+}
+
+type hermesGatewayReaper struct {
+	pgid      int
+	start     uint64
+	processes map[int]hermesGatewayProcess
 }
 
 // prepareHermesTaskGatewayReap retains the detached owner's exact process
 // incarnation before the CLI stop runs. Hermes starts that owner in a new
 // session, so the ACP wrapper's process group cannot reach it after the wrapper
 // exits. Cleanup still runs when the CLI stop fails or reports success without
-// waiting for the owner; only the recorded home's start-time-fenced group is
-// signalled.
+// waiting for the owner. Linux pidfds fence every signal to the processes
+// captured from the recorded home's group; numeric PIDs and executable names
+// are never signal targets.
 func prepareHermesTaskGatewayReap(home string) func() error {
 	reaper, err := captureHermesTaskGateway(home)
 	return func() error {
@@ -48,6 +59,7 @@ func prepareHermesTaskGatewayReap(home string) func() error {
 		if reaper == nil {
 			return nil
 		}
+		defer reaper.close()
 		return reaper.reap()
 	}
 }
@@ -105,10 +117,73 @@ func captureHermesTaskGateway(home string) (*hermesGatewayReaper, error) {
 	if err != nil {
 		return nil, err
 	}
-	if process.start != record.StartTime || process.pgid != record.PID {
+	if process.start != record.StartTime || process.pgid != record.PID || process.zombie {
 		return nil, fmt.Errorf("Hermes gateway PID %d no longer matches its recorded process group incarnation", record.PID)
 	}
-	return &hermesGatewayReaper{pgid: record.PID, start: record.StartTime}, nil
+	reaper := &hermesGatewayReaper{
+		pgid: record.PID, start: record.StartTime, processes: make(map[int]hermesGatewayProcess),
+	}
+	if err := reaper.captureLiveGroup(); err != nil {
+		reaper.close()
+		return nil, err
+	}
+	return reaper, nil
+}
+
+func (r *hermesGatewayReaper) close() {
+	for pid, process := range r.processes {
+		_ = unix.Close(process.fd)
+		delete(r.processes, pid)
+	}
+}
+
+// captureLiveGroup retains every currently live member while the recorded
+// leader can still prove the group's identity. Later scans are allowed only
+// while that same leader is live; once it exits, only already-retained pidfds
+// may be signalled.
+func (r *hermesGatewayReaper) captureLiveGroup() error {
+	leader, err := readUnixProcessInfo(r.pgid)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && leader.zombie) {
+		return errHermesGatewayLeaderDone
+	}
+	if err != nil {
+		return err
+	}
+	if leader.start != r.start || leader.pgid != r.pgid {
+		return fmt.Errorf("refusing to reuse Hermes gateway PID %d for a new incarnation", r.pgid)
+	}
+	processes, err := listUnixProcessInfos()
+	if err != nil {
+		return err
+	}
+	for _, info := range processes {
+		if info.pgid != r.pgid || info.zombie {
+			continue
+		}
+		if _, captured := r.processes[info.pid]; captured {
+			continue
+		}
+		fd, err := unix.PidfdOpen(info.pid, 0)
+		if errors.Is(err, unix.ESRCH) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		current, err := readUnixProcessInfo(info.pid)
+		if err != nil || current.start != info.start || current.pgid != r.pgid || current.zombie {
+			_ = unix.Close(fd)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("Hermes gateway process %d changed while it was retained", info.pid)
+		}
+		r.processes[info.pid] = hermesGatewayProcess{start: info.start, fd: fd}
+	}
+	return nil
 }
 
 func (r *hermesGatewayReaper) reap() error {
@@ -116,14 +191,14 @@ func (r *hermesGatewayReaper) reap() error {
 	if err != nil || gone {
 		return err
 	}
-	if err := r.signal(syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := r.signal(syscall.SIGTERM); err != nil {
 		return err
 	}
 	gone, err = r.waitGone(hermesGatewayTermGrace)
 	if err != nil || gone {
 		return err
 	}
-	if err := r.signal(syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := r.signal(syscall.SIGKILL); err != nil {
 		return err
 	}
 	gone, err = r.waitGone(hermesGatewayKillGrace)
@@ -137,38 +212,58 @@ func (r *hermesGatewayReaper) reap() error {
 }
 
 func (r *hermesGatewayReaper) signal(sig syscall.Signal) error {
-	if err := r.checkLeaderIncarnation(); err != nil {
+	if err := r.captureLiveGroup(); err != nil && !errors.Is(err, errHermesGatewayLeaderDone) {
 		return err
 	}
-	return syscall.Kill(-r.pgid, sig)
-}
-
-func (r *hermesGatewayReaper) checkLeaderIncarnation() error {
-	process, err := readUnixProcessInfo(r.pgid)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	var result error
+	for _, process := range r.processes {
+		if err := unix.PidfdSendSignal(process.fd, unix.Signal(sig), nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+			result = errors.Join(result, err)
+		}
 	}
-	if err != nil {
-		return err
-	}
-	if process.start != r.start || process.pgid != r.pgid {
-		return fmt.Errorf("refusing to signal reused Hermes gateway PID %d", r.pgid)
-	}
-	return nil
+	return result
 }
 
 func (r *hermesGatewayReaper) waitGone(timeout time.Duration) (bool, error) {
 	deadline := time.Now().Add(timeout)
 	for {
-		err := syscall.Kill(-r.pgid, 0)
-		if errors.Is(err, syscall.ESRCH) {
-			return true, nil
+		captureErr := r.captureLiveGroup()
+		if captureErr != nil && !errors.Is(captureErr, errHermesGatewayLeaderDone) {
+			return false, captureErr
 		}
+		leaderDone := errors.Is(captureErr, errHermesGatewayLeaderDone)
+		for pid, process := range r.processes {
+			current, err := readUnixProcessInfo(pid)
+			if errors.Is(err, os.ErrNotExist) || (err == nil && (current.start != process.start || current.zombie)) {
+				_ = unix.Close(process.fd)
+				delete(r.processes, pid)
+				continue
+			}
+			if err != nil {
+				return false, err
+			}
+		}
+		processes, err := listUnixProcessInfos()
 		if err != nil {
 			return false, err
 		}
-		if err := r.checkLeaderIncarnation(); err != nil {
-			return false, err
+		live := false
+		for _, info := range processes {
+			if info.pgid != r.pgid || info.zombie {
+				continue
+			}
+			process, captured := r.processes[info.pid]
+			if captured && process.start == info.start {
+				live = true
+				continue
+			}
+			if leaderDone {
+				return false, fmt.Errorf("unretained process %d appeared in Hermes gateway group %d after its leader exited", info.pid, r.pgid)
+			}
+			live = true
+		}
+		if !live {
+			return true, nil
 		}
 		if time.Now().After(deadline) {
 			return false, nil

@@ -124,6 +124,7 @@ func TestStopHermesTaskGatewayReapsDetachedProvider(t *testing.T) {
 	t.Run("PID reuse fence", func(t *testing.T) {
 		gateway := startHermesGatewayFixture(t, "normal")
 		gateway.start++
+		gateway.writeRecord(t)
 		if err := stopHermesGatewayFixture(t, gateway, 0); err == nil || !strings.Contains(err.Error(), "recorded process") {
 			t.Fatalf("incarnation mismatch = %v, want refusal", err)
 		}
