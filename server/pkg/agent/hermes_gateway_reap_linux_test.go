@@ -58,7 +58,7 @@ func TestHermesGatewayProcessFixture(t *testing.T) {
 		signal.Ignore(syscall.SIGTERM)
 	}
 	child := exec.Command(os.Args[0], "-test.run=^TestHermesGatewayDescendantFixture$")
-	child.Env = append(os.Environ(), hermesDescendantFixtureEnv+"=1")
+	child.Env = append(os.Environ(), hermesDescendantFixtureEnv+"=root")
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -75,8 +75,26 @@ func TestHermesGatewayProcessFixture(t *testing.T) {
 }
 
 func TestHermesGatewayDescendantFixture(t *testing.T) {
-	if os.Getenv(hermesDescendantFixtureEnv) == "" {
+	role := os.Getenv(hermesDescendantFixtureEnv)
+	if role == "" {
 		t.Skip("Hermes gateway descendant fixture")
+	}
+	if role == "root" && os.Getenv(hermesFixtureModeEnv) == "late-fork" {
+		dir := os.Getenv(hermesGatewayFixtureEnv)
+		for {
+			if _, err := os.Stat(filepath.Join(dir, "fork")); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		child := exec.Command(os.Args[0], "-test.run=^TestHermesGatewayDescendantFixture$")
+		child.Env = append(os.Environ(), hermesDescendantFixtureEnv+"=leaf")
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "late-ready"), []byte(strconv.Itoa(child.Process.Pid)), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for {
 		time.Sleep(time.Hour)
@@ -119,6 +137,51 @@ func TestStopHermesTaskGatewayReapsDetachedProvider(t *testing.T) {
 		if err := syscall.Kill(-active.pid, 0); err != nil {
 			t.Fatalf("active inverse-control group was signalled: %v", err)
 		}
+	})
+
+	t.Run("descendant forks after leader exit", func(t *testing.T) {
+		gateway := startHermesGatewayFixture(t, "late-fork")
+		reaper, err := captureHermesTaskGateway(gateway.home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reaper.close()
+		if err := syscall.Kill(gateway.pid, syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		leaderDeadline := time.Now().Add(3 * time.Second)
+		for {
+			process, err := readUnixProcessInfo(gateway.pid)
+			if errors.Is(err, os.ErrNotExist) || (err == nil && process.zombie) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if time.Now().After(leaderDeadline) {
+				t.Fatal("gateway leader did not exit")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := os.WriteFile(filepath.Join(gateway.home, "fork"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		forkDeadline := time.Now().Add(10 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(gateway.home, "late-ready")); err == nil {
+				break
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if time.Now().After(forkDeadline) {
+				t.Fatal("provider child did not fork after the gateway leader exited")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := reaper.reap(); err != nil {
+			t.Fatal(err)
+		}
+		gateway.requireGone(t)
 	})
 
 	t.Run("PID reuse fence", func(t *testing.T) {
@@ -181,7 +244,7 @@ func startHermesGatewayFixture(t *testing.T, mode string) hermesGatewayFixture {
 		_ = syscall.Kill(-gatewayPID, syscall.SIGKILL)
 	})
 	switch mode {
-	case "normal":
+	case "normal", "late-fork":
 		if err := cmd.Wait(); err != nil {
 			t.Fatalf("normal wrapper: %v; stderr: %s", err, stderr.String())
 		}

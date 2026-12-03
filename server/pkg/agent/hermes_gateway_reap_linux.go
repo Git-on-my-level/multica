@@ -23,7 +23,7 @@ const (
 	hermesGatewayKillGrace = 2 * time.Second
 )
 
-var errHermesGatewayLeaderDone = errors.New("Hermes gateway leader is no longer live")
+var errHermesGatewayGroupDone = errors.New("Hermes gateway group has no live start-time-fenced member")
 
 type hermesGatewayPIDRecord struct {
 	Kind       string `json:"kind"`
@@ -137,26 +137,20 @@ func (r *hermesGatewayReaper) close() {
 	}
 }
 
-// captureLiveGroup retains every currently live member while the recorded
-// leader can still prove the group's identity. Later scans are allowed only
-// while that same leader is live; once it exits, only already-retained pidfds
-// may be signalled.
+// captureLiveGroup retains every currently live member while a previously
+// retained, start-time-fenced member can still prove the group's identity. The
+// recorded leader is the initial anchor; after it exits, another retained group
+// member lets cleanup keep discovering descendants without trusting a reused
+// numeric PGID after the original group has drained.
 func (r *hermesGatewayReaper) captureLiveGroup() (retErr error) {
-	leader, err := readUnixProcessInfo(r.pgid)
-	if errors.Is(err, os.ErrNotExist) || (err == nil && leader.zombie) {
-		return errHermesGatewayLeaderDone
-	}
-	if err != nil {
+	if err := r.requireLiveGroupAnchor(nil); err != nil {
 		return err
-	}
-	if leader.start != r.start || leader.pgid != r.pgid {
-		return fmt.Errorf("refusing to reuse Hermes gateway PID %d for a new incarnation", r.pgid)
 	}
 	var added []int
 	defer func() {
-		// New candidates do not inherit the older captures' trust until the
-		// same leader has been observed again after enumeration. If it exited,
-		// the numeric PGID may have been reused mid-scan.
+		// New candidates do not inherit the older captures' trust until an
+		// older member has been observed again after enumeration. If every old
+		// member exited, the numeric PGID may have been reused mid-scan.
 		if retErr == nil {
 			return
 		}
@@ -201,17 +195,42 @@ func (r *hermesGatewayReaper) captureLiveGroup() (retErr error) {
 		r.processes[info.pid] = hermesGatewayProcess{start: info.start, fd: fd}
 		added = append(added, info.pid)
 	}
-	leader, err = readUnixProcessInfo(r.pgid)
-	if errors.Is(err, os.ErrNotExist) || (err == nil && leader.zombie) {
-		return errHermesGatewayLeaderDone
+	excludeAdded := make(map[int]struct{}, len(added))
+	for _, pid := range added {
+		excludeAdded[pid] = struct{}{}
 	}
-	if err != nil {
+	return r.requireLiveGroupAnchor(excludeAdded)
+}
+
+func (r *hermesGatewayReaper) requireLiveGroupAnchor(exclude map[int]struct{}) error {
+	leader, err := readUnixProcessInfo(r.pgid)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if leader.start != r.start || leader.pgid != r.pgid {
-		return fmt.Errorf("Hermes gateway leader changed while its group was retained")
+	if err == nil && !leader.zombie {
+		if leader.start == r.start && leader.pgid == r.pgid {
+			return nil
+		}
+		if len(r.processes) == 0 {
+			return fmt.Errorf("refusing to reuse Hermes gateway PID %d for a new incarnation", r.pgid)
+		}
 	}
-	return nil
+	for pid, process := range r.processes {
+		if _, skipped := exclude[pid]; skipped {
+			continue
+		}
+		current, err := readUnixProcessInfo(pid)
+		if errors.Is(err, os.ErrNotExist) || (err == nil && current.zombie) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if current.start == process.start && current.pgid == r.pgid {
+			return nil
+		}
+	}
+	return errHermesGatewayGroupDone
 }
 
 func (r *hermesGatewayReaper) reap() error {
@@ -240,7 +259,7 @@ func (r *hermesGatewayReaper) reap() error {
 }
 
 func (r *hermesGatewayReaper) signal(sig syscall.Signal) error {
-	if err := r.captureLiveGroup(); err != nil && !errors.Is(err, errHermesGatewayLeaderDone) {
+	if err := r.captureLiveGroup(); err != nil && !errors.Is(err, errHermesGatewayGroupDone) {
 		return err
 	}
 	var result error
@@ -256,10 +275,10 @@ func (r *hermesGatewayReaper) waitGone(timeout time.Duration) (bool, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		captureErr := r.captureLiveGroup()
-		if captureErr != nil && !errors.Is(captureErr, errHermesGatewayLeaderDone) {
+		if captureErr != nil && !errors.Is(captureErr, errHermesGatewayGroupDone) {
 			return false, captureErr
 		}
-		leaderDone := errors.Is(captureErr, errHermesGatewayLeaderDone)
+		groupDone := errors.Is(captureErr, errHermesGatewayGroupDone)
 		for pid, process := range r.processes {
 			current, err := readUnixProcessInfo(pid)
 			if errors.Is(err, os.ErrNotExist) || (err == nil && (current.start != process.start || current.zombie)) {
@@ -285,8 +304,8 @@ func (r *hermesGatewayReaper) waitGone(timeout time.Duration) (bool, error) {
 				live = true
 				continue
 			}
-			if leaderDone {
-				return false, fmt.Errorf("unretained process %d appeared in Hermes gateway group %d after its leader exited", info.pid, r.pgid)
+			if groupDone {
+				return false, fmt.Errorf("unretained process %d appeared in Hermes gateway group %d after its last fenced member exited", info.pid, r.pgid)
 			}
 			live = true
 		}
