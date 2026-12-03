@@ -241,12 +241,19 @@ func (g hermesGatewayFixture) requireGone(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		err := syscall.Kill(-g.pid, 0)
-		if errors.Is(err, syscall.ESRCH) {
-			return
-		}
+		processes, err := listUnixProcessInfos()
 		if err != nil {
 			t.Fatal(err)
+		}
+		live := false
+		for _, process := range processes {
+			if process.pgid == g.pid && !process.zombie {
+				live = true
+				break
+			}
+		}
+		if !live {
+			return
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("provider group %d survived its wrapper and bounded cleanup", g.pid)

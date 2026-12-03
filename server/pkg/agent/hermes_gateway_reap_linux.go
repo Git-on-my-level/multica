@@ -141,7 +141,7 @@ func (r *hermesGatewayReaper) close() {
 // leader can still prove the group's identity. Later scans are allowed only
 // while that same leader is live; once it exits, only already-retained pidfds
 // may be signalled.
-func (r *hermesGatewayReaper) captureLiveGroup() error {
+func (r *hermesGatewayReaper) captureLiveGroup() (retErr error) {
 	leader, err := readUnixProcessInfo(r.pgid)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && leader.zombie) {
 		return errHermesGatewayLeaderDone
@@ -152,6 +152,21 @@ func (r *hermesGatewayReaper) captureLiveGroup() error {
 	if leader.start != r.start || leader.pgid != r.pgid {
 		return fmt.Errorf("refusing to reuse Hermes gateway PID %d for a new incarnation", r.pgid)
 	}
+	var added []int
+	defer func() {
+		// New candidates do not inherit the older captures' trust until the
+		// same leader has been observed again after enumeration. If it exited,
+		// the numeric PGID may have been reused mid-scan.
+		if retErr == nil {
+			return
+		}
+		for _, pid := range added {
+			if process, ok := r.processes[pid]; ok {
+				_ = unix.Close(process.fd)
+				delete(r.processes, pid)
+			}
+		}
+	}()
 	processes, err := listUnixProcessInfos()
 	if err != nil {
 		return err
@@ -171,17 +186,30 @@ func (r *hermesGatewayReaper) captureLiveGroup() error {
 			return err
 		}
 		current, err := readUnixProcessInfo(info.pid)
-		if err != nil || current.start != info.start || current.pgid != r.pgid || current.zombie {
+		if errors.Is(err, os.ErrNotExist) || (err == nil && current.zombie) {
 			_ = unix.Close(fd)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
+			continue
+		}
+		if err != nil {
+			_ = unix.Close(fd)
+			return err
+		}
+		if current.start != info.start || current.pgid != r.pgid {
+			_ = unix.Close(fd)
 			return fmt.Errorf("Hermes gateway process %d changed while it was retained", info.pid)
 		}
 		r.processes[info.pid] = hermesGatewayProcess{start: info.start, fd: fd}
+		added = append(added, info.pid)
+	}
+	leader, err = readUnixProcessInfo(r.pgid)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && leader.zombie) {
+		return errHermesGatewayLeaderDone
+	}
+	if err != nil {
+		return err
+	}
+	if leader.start != r.start || leader.pgid != r.pgid {
+		return fmt.Errorf("Hermes gateway leader changed while its group was retained")
 	}
 	return nil
 }
