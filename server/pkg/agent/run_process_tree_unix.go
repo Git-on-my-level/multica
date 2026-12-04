@@ -62,11 +62,11 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("read runtime process identity: %w", err)
 	}
-	if root.zombie {
-		return fmt.Errorf("runtime process %d exited before ownership registration", root.pid)
-	}
 	if root.pid != cmd.Process.Pid || root.pgid != root.pid {
 		return fmt.Errorf("runtime process %d did not enter its registered process group", cmd.Process.Pid)
+	}
+	if root.zombie {
+		return validateExitedRunProcessHasNoLiveDescendants(root)
 	}
 	sid, err := unix.Getsid(root.pid)
 	if err != nil {
@@ -102,6 +102,24 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 	runOwnedProcessTrees.byCommand[cmd] = tree
 	runOwnedProcessTrees.Unlock()
 	go tree.observe()
+	return nil
+}
+
+func validateExitedRunProcessHasNoLiveDescendants(root cursorUnixProcessInfo) error {
+	// A command that completed before registration needs no owner, but any live
+	// process still provably attached to its group or ancestry remains unowned.
+	all, err := listCursorUnixProcessInfos()
+	if err != nil {
+		return fmt.Errorf("inspect descendants of exited runtime process %d: %w", root.pid, err)
+	}
+	for _, info := range all {
+		if info.pid == root.pid || info.start < root.start {
+			continue
+		}
+		if info.pgid == root.pid || cursorUnixIsDescendant(info.pid, root) {
+			return fmt.Errorf("runtime process %d exited before ownership registration with live descendant %d", root.pid, info.pid)
+		}
+	}
 	return nil
 }
 

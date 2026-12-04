@@ -47,7 +47,6 @@ func TestRunOwnedProcessTreeFixture(t *testing.T) {
 	switch role {
 	case "fast-wrapper":
 		child := runTreeFixtureCommand("firestore", dir)
-		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := child.Start(); err != nil {
 			runTreeFixtureExit(2, "start detached fixture: %v", err)
 		}
@@ -227,10 +226,32 @@ func TestRunOwnedProcessTreePreservesActiveTaskAndUnrelatedProcess(t *testing.T)
 }
 
 func TestRunOwnedProcessTreeRegistersFastExit(t *testing.T) {
-	cmd := exec.Command("/bin/sh", "-c", "sleep 0.1")
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
 	configureProcessGroup(cmd)
-	if err := startOwnedProcessTree(cmd, slog.Default()); err != nil {
+	if err := cmd.Start(); err != nil {
 		t.Fatalf("start fast-exit command: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+		_ = releaseProcessGroup(cmd)
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		info, readErr := readCursorUnixProcessInfo(cmd.Process.Pid)
+		if readErr == nil && info.zombie {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	info, err := readCursorUnixProcessInfo(cmd.Process.Pid)
+	if err != nil || !info.zombie {
+		t.Fatalf("fast-exit command did not exit before ownership registration: info=%+v err=%v", info, err)
+	}
+	if err := registerRunOwnedProcessTree(cmd, slog.Default()); err != nil {
+		t.Fatalf("register completed direct child: %v", err)
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("wait for fast-exit command: %v", err)
