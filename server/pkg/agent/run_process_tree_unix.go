@@ -65,12 +65,21 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 	if root.pid != cmd.Process.Pid || root.pgid != root.pid {
 		return fmt.Errorf("runtime process %d did not enter its registered process group", cmd.Process.Pid)
 	}
+	var sid int
 	if root.zombie {
-		return validateExitedRunProcessHasNoLiveDescendants(root)
-	}
-	sid, err := unix.Getsid(root.pid)
-	if err != nil {
-		return fmt.Errorf("read runtime session identity: %w", err)
+		var hasOriginalGroupMember bool
+		sid, hasOriginalGroupMember, err = inspectExitedRunProcess(root)
+		if err != nil {
+			return err
+		}
+		if !hasOriginalGroupMember {
+			return nil
+		}
+	} else {
+		sid, err = unix.Getsid(root.pid)
+		if err != nil {
+			return fmt.Errorf("read runtime session identity: %w", err)
+		}
 	}
 	var identity piProcessIdentity
 	if !root.zombie {
@@ -91,11 +100,17 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 	// registration. The child remains unreaped until its caller reaches Wait,
 	// and a live group member pins the original process-group identity after that.
 	tree.groups[runProcessGroupKey{pgid: root.pid, sid: sid}] = root.start
-	if err := tree.snapshot(); err != nil {
+	var snapshotErr error
+	if root.zombie {
+		snapshotErr = tree.snapshotOwnedGroups()
+	} else {
+		snapshotErr = tree.snapshot()
+	}
+	if snapshotErr != nil {
 		for _, process := range tree.known {
 			process.identity.close()
 		}
-		return fmt.Errorf("initial run-owned process observation failed: %w", err)
+		return fmt.Errorf("initial run-owned process observation failed: %w", snapshotErr)
 	}
 
 	runOwnedProcessTrees.Lock()
@@ -105,22 +120,38 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 	return nil
 }
 
-func validateExitedRunProcessHasNoLiveDescendants(root cursorUnixProcessInfo) error {
-	// A command that completed before registration needs no owner, but any live
-	// process still provably attached to its group or ancestry remains unowned.
+func inspectExitedRunProcess(root cursorUnixProcessInfo) (int, bool, error) {
+	// A member of the original, still-fenced process group can be registered
+	// below. A descendant that escaped that group cannot be safely adopted here.
 	all, err := listCursorUnixProcessInfos()
 	if err != nil {
-		return fmt.Errorf("inspect descendants of exited runtime process %d: %w", root.pid, err)
+		return 0, false, fmt.Errorf("inspect descendants of exited runtime process %d: %w", root.pid, err)
 	}
+	var rootSID int
+	hasOriginalGroupMember := false
 	for _, info := range all {
 		if info.pid == root.pid || info.start < root.start {
 			continue
 		}
-		if info.pgid == root.pid || cursorUnixIsDescendant(info.pid, root) {
-			return fmt.Errorf("runtime process %d exited before ownership registration with live descendant %d", root.pid, info.pid)
+		if info.pgid == root.pid {
+			sid, sidErr := unix.Getsid(info.pid)
+			if sidErr != nil {
+				if piProcessMissing(info.pid, sidErr) {
+					continue
+				}
+				return 0, false, fmt.Errorf("inspect original process-group member %d for exited runtime process %d: %w", info.pid, root.pid, sidErr)
+			}
+			if hasOriginalGroupMember && sid != rootSID {
+				return 0, false, fmt.Errorf("original process group %d has conflicting session identities", root.pid)
+			}
+			rootSID, hasOriginalGroupMember = sid, true
+			continue
+		}
+		if cursorUnixIsDescendant(info.pid, root) {
+			return 0, false, fmt.Errorf("runtime process %d exited before ownership registration with escaped descendant %d", root.pid, info.pid)
 		}
 	}
-	return nil
+	return rootSID, hasOriginalGroupMember, nil
 }
 
 func cleanupRunOwnedProcessTree(cmd *exec.Cmd) error {
@@ -162,6 +193,12 @@ func (t *runOwnedProcessTree) snapshot() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.snapshotLocked(false)
+}
+
+func (t *runOwnedProcessTree) snapshotOwnedGroups() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.snapshotLocked(true)
 }
 
 func (t *runOwnedProcessTree) snapshotLocked(scanOwnedGroups bool) error {

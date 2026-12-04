@@ -261,7 +261,7 @@ func TestRunOwnedProcessTreeRegistersFastExit(t *testing.T) {
 	}
 }
 
-func TestRunOwnedProcessTreeRejectsDetachedChildAfterRootExitsBeforeRegistration(t *testing.T) {
+func TestRunOwnedProcessTreeReapsOriginalGroupAfterRootExitsBeforeRegistration(t *testing.T) {
 	dir := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestRunOwnedProcessTreeFixture$")
 	cmd.Env = append(os.Environ(), runTreeFixtureRole+"=fast-wrapper", runTreeFixtureDir+"="+dir)
@@ -310,20 +310,15 @@ func TestRunOwnedProcessTreeRejectsDetachedChildAfterRootExitsBeforeRegistration
 	if err != nil || !rootInfo.zombie {
 		t.Fatalf("wrapper did not exit before registration: info=%+v err=%v", rootInfo, err)
 	}
-	if err := registerRunOwnedProcessTree(cmd, slog.Default()); err == nil {
-		t.Fatal("registration accepted a detached child after the wrapper exited")
+	if err := registerRunOwnedProcessTree(cmd, slog.Default()); err != nil {
+		t.Fatalf("register fenced original process group: %v", err)
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("wait for exited wrapper: %v", err)
 	}
 	assertRunOwnedIdentityAlive(t, detachedPID, detachedStart)
-
-	process, err := os.FindProcess(detachedPID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := process.Kill(); err != nil {
-		t.Fatalf("kill detached test fixture: %v", err)
+	if err := releaseProcessGroup(cmd); err != nil {
+		t.Fatalf("release fenced original process group: %v", err)
 	}
 	waitRunOwnedIdentityGone(t, detachedPID, detachedStart)
 }
