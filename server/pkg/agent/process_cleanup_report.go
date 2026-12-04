@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const runProcessStartFailureWaitDelay = 5 * time.Second
+
 type processCleanupReporterKey struct{}
 
 type processCleanupReporter struct {
@@ -19,8 +21,13 @@ type processCleanupReporter struct {
 
 var runProcessCleanupTickets = struct {
 	sync.Mutex
-	byCommand map[*exec.Cmd]func()
-}{byCommand: make(map[*exec.Cmd]func())}
+	byCommand map[*exec.Cmd]processCleanupTicket
+}{byCommand: make(map[*exec.Cmd]processCleanupTicket)}
+
+type processCleanupTicket struct {
+	ctx  context.Context
+	done func()
+}
 
 // WithRunProcessCleanupReporter lets a task boundary receive cleanup failures
 // and wait for registered process owners without making every backend
@@ -111,37 +118,52 @@ func (r *processCleanupReporter) notifyLocked() {
 	r.changed = make(chan struct{})
 }
 
+func bindRunProcessCleanupContext(cmd *exec.Cmd, cmdContext context.Context) {
+	if cmd == nil || cmdContext == nil {
+		return
+	}
+	if _, ok := cmdContext.Value(processCleanupReporterKey{}).(*processCleanupReporter); !ok {
+		return
+	}
+	runProcessCleanupTickets.Lock()
+	runProcessCleanupTickets.byCommand[cmd] = processCleanupTicket{ctx: cmdContext}
+	runProcessCleanupTickets.Unlock()
+}
+
 func beginRunProcessCleanup(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
 	}
-	ctx := cmd.Context()
-	if ctx == nil {
-		return
-	}
-	if _, ok := ctx.Value(processCleanupReporterKey{}).(*processCleanupReporter); !ok {
-		return
-	}
-	done := TrackRunProcessCleanup(ctx)
 	runProcessCleanupTickets.Lock()
-	runProcessCleanupTickets.byCommand[cmd] = done
+	ticket, ok := runProcessCleanupTickets.byCommand[cmd]
+	if !ok || ticket.ctx == nil || ticket.done != nil {
+		runProcessCleanupTickets.Unlock()
+		return
+	}
+	ticket.done = TrackRunProcessCleanup(ticket.ctx)
+	runProcessCleanupTickets.byCommand[cmd] = ticket
 	runProcessCleanupTickets.Unlock()
+}
+
+func reportRunProcessCleanupFailure(cmd *exec.Cmd, err error) {
+	if cmd == nil || err == nil {
+		return
+	}
+	runProcessCleanupTickets.Lock()
+	ticket := runProcessCleanupTickets.byCommand[cmd]
+	runProcessCleanupTickets.Unlock()
+	ReportRunProcessCleanupFailure(ticket.ctx, err)
 }
 
 func finishRunProcessCleanup(cmd *exec.Cmd) {
-	done := takeRunProcessCleanup(cmd)
-	if done != nil {
-		done()
-	}
-}
-
-func takeRunProcessCleanup(cmd *exec.Cmd) func() {
 	if cmd == nil {
-		return nil
+		return
 	}
 	runProcessCleanupTickets.Lock()
-	done := runProcessCleanupTickets.byCommand[cmd]
+	ticket := runProcessCleanupTickets.byCommand[cmd]
 	delete(runProcessCleanupTickets.byCommand, cmd)
 	runProcessCleanupTickets.Unlock()
-	return done
+	if ticket.done != nil {
+		ticket.done()
+	}
 }

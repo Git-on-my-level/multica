@@ -46,8 +46,11 @@ func startOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 	}
 	if err := registerRunOwnedProcessTree(cmd, logger); err != nil {
 		signalProcessGroup(cmd, syscall.SIGKILL)
+		if cmd.WaitDelay == 0 {
+			cmd.WaitDelay = runProcessStartFailureWaitDelay
+		}
 		_ = cmd.Wait()
-		ReportRunProcessCleanupFailure(cmd.Context(), err)
+		reportRunProcessCleanupFailure(cmd, err)
 		finishRunProcessCleanup(cmd)
 		return fmt.Errorf("register owned process tree: %w", err)
 	}
@@ -57,9 +60,7 @@ func startOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 // releaseProcessGroup drains detached descendant groups before the caller
 // allows the task to reach a terminal state.
 func releaseProcessGroup(cmd *exec.Cmd) error {
-	if done := takeRunProcessCleanup(cmd); done != nil {
-		defer done()
-	}
+	defer finishRunProcessCleanup(cmd)
 	return cleanupRunOwnedProcessTree(cmd)
 }
 

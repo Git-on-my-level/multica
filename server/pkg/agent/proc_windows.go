@@ -92,12 +92,13 @@ type jobObjectBasicAccountingInformation struct {
 // the escaped app-server is still running, and cleanup would be reported as
 // confirmed when it is not.
 //
-// The child is never left suspended. If ownership cannot be taken it is resumed
-// anyway and runs unowned, exactly as it did before Job Objects, with the reason
-// logged. Only a failure to resume is unrecoverable: that child is killed and
-// the error returned, so the caller fails the launch instead of waiting forever
-// on a process that will never run.
+// The child is never resumed without ownership. If the Job Object cannot be
+// assigned, the suspended child is killed and the caller fails the launch.
 func startOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
+	return startOwnedProcessTreeWithOwner(cmd, logger, ownProcessTree)
+}
+
+func startOwnedProcessTreeWithOwner(cmd *exec.Cmd, logger *slog.Logger, own func(*exec.Cmd) error) error {
 	beginRunProcessCleanup(cmd)
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
@@ -110,16 +111,23 @@ func startOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 		return wrapArgvLimitError(err)
 	}
 
-	if err := ownProcessTree(cmd); err != nil && logger != nil {
-		// Deliberately fail open. Failing the launch instead would take a host
-		// down entirely rather than degrade it, and the realistic causes are
-		// environmental — an outer job that forbids assignment, or a hardened
-		// policy denying PROCESS_SET_QUOTA — not per-task. The consequence is
-		// named in the message because it is the only signal an operator gets
-		// that cancellation on this host is back to killing the leader alone.
-		logger.Warn("could not take ownership of the agent process tree; cancelling or timing out this "+
-			"process will kill only the direct child and can leave its descendants running",
-			"error", err, "pid", cmd.Process.Pid, "executable", cmd.Path)
+	if err := own(cmd); err != nil {
+		if logger != nil {
+			logger.Warn("could not take ownership of the agent process tree; failing launch before child resumes",
+				"error", err, "pid", cmd.Process.Pid, "executable", cmd.Path)
+		}
+		if killErr := cmd.Process.Kill(); killErr != nil {
+			reportRunProcessCleanupFailure(cmd, fmt.Errorf("kill suspended process after ownership failure: %w", killErr))
+			_ = cmd.Process.Release()
+			finishRunProcessCleanup(cmd)
+			return fmt.Errorf("take ownership of runtime process tree: %w; kill suspended process: %v", err, killErr)
+		}
+		if cmd.WaitDelay == 0 {
+			cmd.WaitDelay = runProcessStartFailureWaitDelay
+		}
+		_ = cmd.Wait()
+		finishRunProcessCleanup(cmd)
+		return fmt.Errorf("take ownership of runtime process tree: %w", err)
 	}
 
 	if err := resumeProcess(cmd.Process.Pid); err != nil {
@@ -216,16 +224,14 @@ func resumeProcess(pid int) error {
 // has reaped the process — never on a path that could still be serving a live
 // agent.
 func releaseProcessGroup(cmd *exec.Cmd) error {
-	if done := takeRunProcessCleanup(cmd); done != nil {
-		defer done()
-	}
+	defer finishRunProcessCleanup(cmd)
 	ownedProcessTreesMu.Lock()
 	tree, ok := ownedProcessTrees[cmd]
 	delete(ownedProcessTrees, cmd)
 	ownedProcessTreesMu.Unlock()
 	if ok {
 		err := windows.CloseHandle(tree.job)
-		ReportRunProcessCleanupFailure(cmd.Context(), err)
+		reportRunProcessCleanupFailure(cmd, err)
 		return err
 	}
 	return nil

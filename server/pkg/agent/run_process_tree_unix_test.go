@@ -9,11 +9,14 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -42,6 +45,17 @@ func TestRunOwnedProcessTreeFixture(t *testing.T) {
 		runTreeFixtureExit(2, "fixture directory is empty")
 	}
 	switch role {
+	case "fast-wrapper":
+		child := runTreeFixtureCommand("firestore", dir)
+		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := child.Start(); err != nil {
+			runTreeFixtureExit(2, "start detached fixture: %v", err)
+		}
+		waitRunTreeFixtureFile(filepath.Join(dir, "firestore-ready"))
+		if err := writeRunTreeFixtureFile(filepath.Join(dir, "detached-ready"), strconv.Itoa(child.Process.Pid)); err != nil {
+			runTreeFixtureExit(2, "write detached readiness: %v", err)
+		}
+		return
 	case "wrapper":
 		child := runTreeFixtureCommand("pre-push", dir)
 		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -212,17 +226,85 @@ func TestRunOwnedProcessTreePreservesActiveTaskAndUnrelatedProcess(t *testing.T)
 	assertRunOwnedIdentityAlive(t, unrelatedPID, unrelatedInfo.start)
 }
 
-func TestRunOwnedProcessTreeRegistersFastExit(t *testing.T) {
-	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+func TestRunOwnedProcessTreeRegistersLiveCommand(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "sleep 5")
+	configureProcessGroup(cmd)
 	if err := startOwnedProcessTree(cmd, slog.Default()); err != nil {
-		t.Fatalf("start fast-exit command: %v", err)
+		t.Fatalf("start live command: %v", err)
 	}
 	if err := cmd.Wait(); err != nil {
-		t.Fatalf("wait for fast-exit command: %v", err)
+		t.Fatalf("wait for live command: %v", err)
 	}
 	if err := releaseProcessGroup(cmd); err != nil {
-		t.Fatalf("release fast-exit command: %v", err)
+		t.Fatalf("release live command: %v", err)
 	}
+}
+
+func TestRunOwnedProcessTreeRejectsDetachedChildAfterRootExitsBeforeRegistration(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRunOwnedProcessTreeFixture$")
+	cmd.Env = append(os.Environ(), runTreeFixtureRole+"=fast-wrapper", runTreeFixtureDir+"="+dir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var detachedPID int
+	var detachedStart uint64
+	t.Cleanup(func() {
+		if detachedPID > 0 && detachedStart != 0 {
+			info, err := readCursorUnixProcessInfo(detachedPID)
+			if err == nil && info.start == detachedStart && !info.zombie {
+				if process, findErr := os.FindProcess(detachedPID); findErr == nil {
+					_ = process.Kill()
+				}
+			}
+		}
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+		_ = releaseProcessGroup(cmd)
+	})
+
+	pid, err := waitRunTreeFixturePID(filepath.Join(dir, "detached-ready"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	detachedPID = pid
+	detachedInfo, err := readCursorUnixProcessInfo(pid)
+	if err != nil || detachedInfo.zombie {
+		t.Fatalf("detached fixture is not live: info=%+v err=%v", detachedInfo, err)
+	}
+	detachedStart = detachedInfo.start
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rootInfo, readErr := readCursorUnixProcessInfo(cmd.Process.Pid)
+		if readErr == nil && rootInfo.zombie {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rootInfo, err := readCursorUnixProcessInfo(cmd.Process.Pid)
+	if err != nil || !rootInfo.zombie {
+		t.Fatalf("wrapper did not exit before registration: info=%+v err=%v", rootInfo, err)
+	}
+	if err := registerRunOwnedProcessTree(cmd, slog.Default()); err == nil {
+		t.Fatal("registration accepted a detached child after the wrapper exited")
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("wait for exited wrapper: %v", err)
+	}
+	assertRunOwnedIdentityAlive(t, detachedPID, detachedStart)
+
+	process, err := os.FindProcess(detachedPID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := process.Kill(); err != nil {
+		t.Fatalf("kill detached test fixture: %v", err)
+	}
+	waitRunOwnedIdentityGone(t, detachedPID, detachedStart)
 }
 
 func startRunOwnedFixture(t *testing.T, mode string) (*exec.Cmd, runTreeFixturePIDs, map[int]uint64, int, string) {
@@ -235,6 +317,7 @@ func startRunOwnedFixture(t *testing.T, mode string) (*exec.Cmd, runTreeFixtureP
 		runTreeFixtureMode+"="+mode,
 		runTreeFixtureGate+"="+filepath.Join(dir, "finish"),
 	)
+	configureProcessGroup(cmd)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if err := startOwnedProcessTree(cmd, logger); err != nil {
 		t.Fatalf("start fixture: %v", err)
@@ -246,7 +329,7 @@ func startRunOwnedFixture(t *testing.T, mode string) (*exec.Cmd, runTreeFixtureP
 		}
 		_ = releaseProcessGroup(cmd)
 	})
-	rootSID, err := syscall.Getsid(cmd.Process.Pid)
+	rootSID, err := unix.Getsid(cmd.Process.Pid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,9 +337,7 @@ func startRunOwnedFixture(t *testing.T, mode string) (*exec.Cmd, runTreeFixtureP
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Allow the run-scoped observer to register the detached process group and
-	// emulator session before the wrapper reaches its terminal boundary.
-	time.Sleep(350 * time.Millisecond)
+	waitRunOwnedFixtureObserved(t, cmd, pids)
 	starts := make(map[int]uint64)
 	for _, pid := range []int{pids.Prepush, pids.Emulator, pids.Firestore} {
 		info, err := readCursorUnixProcessInfo(pid)
@@ -268,6 +349,33 @@ func startRunOwnedFixture(t *testing.T, mode string) (*exec.Cmd, runTreeFixtureP
 	return cmd, pids, starts, rootSID, dir
 }
 
+func waitRunOwnedFixtureObserved(t *testing.T, cmd *exec.Cmd, pids runTreeFixturePIDs) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	wanted := []int{pids.Prepush, pids.Emulator, pids.Firestore}
+	for time.Now().Before(deadline) {
+		runOwnedProcessTrees.Lock()
+		tree := runOwnedProcessTrees.byCommand[cmd]
+		runOwnedProcessTrees.Unlock()
+		if tree != nil {
+			tree.mu.Lock()
+			observed := true
+			for _, pid := range wanted {
+				if _, ok := tree.known[pid]; !ok {
+					observed = false
+					break
+				}
+			}
+			tree.mu.Unlock()
+			if observed {
+				return
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("run-owned process observer did not register fixture processes %v", wanted)
+}
+
 func assertRunFixtureGroups(t *testing.T, rootPID, rootSID int, pids runTreeFixturePIDs) {
 	t.Helper()
 	prepush, err := readCursorUnixProcessInfo(pids.Prepush)
@@ -277,7 +385,7 @@ func assertRunFixtureGroups(t *testing.T, rootPID, rootSID int, pids runTreeFixt
 	if prepush.pgid != pids.Prepush || prepush.pgid == rootPID {
 		t.Fatalf("pre-push process group = %d; want its own group, separate from wrapper %d", prepush.pgid, rootPID)
 	}
-	if sid, err := syscall.Getsid(pids.Prepush); err != nil || sid != rootSID {
+	if sid, err := unix.Getsid(pids.Prepush); err != nil || sid != rootSID {
 		t.Fatalf("pre-push session = %d, err=%v; want wrapper session %d", sid, err, rootSID)
 	}
 	emulator, err := readCursorUnixProcessInfo(pids.Emulator)
@@ -287,7 +395,7 @@ func assertRunFixtureGroups(t *testing.T, rootPID, rootSID int, pids runTreeFixt
 	if emulator.pgid != pids.Emulator || emulator.pgid == prepush.pgid {
 		t.Fatalf("emulator process group = %d; want its new session group %d", emulator.pgid, pids.Emulator)
 	}
-	if sid, err := syscall.Getsid(pids.Emulator); err != nil || sid != pids.Emulator || sid == rootSID {
+	if sid, err := unix.Getsid(pids.Emulator); err != nil || sid != pids.Emulator || sid == rootSID {
 		t.Fatalf("emulator session = %d, err=%v; want detached session %d", sid, err, pids.Emulator)
 	}
 	firestore, err := readCursorUnixProcessInfo(pids.Firestore)
@@ -297,7 +405,7 @@ func assertRunFixtureGroups(t *testing.T, rootPID, rootSID int, pids runTreeFixt
 	if firestore.pgid != pids.Firestore {
 		t.Fatalf("Firestore child group = %d; want its own group %d", firestore.pgid, pids.Firestore)
 	}
-	if sid, err := syscall.Getsid(pids.Firestore); err != nil || sid != pids.Emulator {
+	if sid, err := unix.Getsid(pids.Firestore); err != nil || sid != pids.Emulator {
 		t.Fatalf("Firestore child session = %d, err=%v; want emulator session %d", sid, err, pids.Emulator)
 	}
 }

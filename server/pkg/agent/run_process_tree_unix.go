@@ -10,6 +10,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -60,10 +62,13 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("read runtime process identity: %w", err)
 	}
+	if root.zombie {
+		return fmt.Errorf("runtime process %d exited before ownership registration", root.pid)
+	}
 	if root.pid != cmd.Process.Pid || root.pgid != root.pid {
 		return fmt.Errorf("runtime process %d did not enter its registered process group", cmd.Process.Pid)
 	}
-	sid, err := syscall.Getsid(root.pid)
+	sid, err := unix.Getsid(root.pid)
 	if err != nil {
 		return fmt.Errorf("read runtime session identity: %w", err)
 	}
@@ -87,7 +92,16 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 	// and a live group member pins the original process-group identity after that.
 	tree.groups[runProcessGroupKey{pgid: root.pid, sid: sid}] = root.start
 	if err := tree.snapshot(); err != nil {
-		logger.Warn("initial run-owned process observation failed", "pid", root.pid, "error", err)
+		for _, process := range tree.known {
+			process.identity.close()
+		}
+		return fmt.Errorf("initial run-owned process observation failed: %w", err)
+	}
+	if _, ok := tree.known[root.pid]; !ok {
+		for _, process := range tree.known {
+			process.identity.close()
+		}
+		return fmt.Errorf("runtime process %d exited before initial ownership observation", root.pid)
 	}
 
 	runOwnedProcessTrees.Lock()
@@ -110,7 +124,7 @@ func cleanupRunOwnedProcessTree(cmd *exec.Cmd) error {
 	}
 	if err := tree.finish(); err != nil {
 		tree.logger.Error("run-owned process cleanup unconfirmed", "pid", tree.rootPID, "error", err)
-		ReportRunProcessCleanupFailure(cmd.Context(), err)
+		reportRunProcessCleanupFailure(cmd, err)
 		return err
 	}
 	return nil
@@ -171,7 +185,7 @@ func (t *runOwnedProcessTree) snapshotLocked(scanOwnedGroups bool) error {
 			delete(t.known, pid)
 			continue
 		}
-		sid, sidErr := syscall.Getsid(pid)
+		sid, sidErr := unix.Getsid(pid)
 		if sidErr != nil {
 			if piProcessMissing(pid, sidErr) {
 				previous.identity.close()
@@ -198,7 +212,7 @@ func (t *runOwnedProcessTree) snapshotLocked(scanOwnedGroups bool) error {
 			if !fromRun && !scanOwnedGroups {
 				continue
 			}
-			sid, sidErr := syscall.Getsid(info.pid)
+			sid, sidErr := unix.Getsid(info.pid)
 			if sidErr != nil {
 				if !piProcessMissing(info.pid, sidErr) {
 					observeErr = errors.Join(observeErr, fmt.Errorf("inspect session for process %d: %w", info.pid, sidErr))
@@ -216,7 +230,7 @@ func (t *runOwnedProcessTree) snapshotLocked(scanOwnedGroups bool) error {
 				continue
 			}
 			latest, latestErr := readCursorUnixProcessInfo(info.pid)
-			latestSID, latestSIDErr := syscall.Getsid(info.pid)
+			latestSID, latestSIDErr := unix.Getsid(info.pid)
 			if latestErr != nil || latestSIDErr != nil || latest.zombie || latest.start != info.start || latest.ppid != info.ppid || latest.pgid != info.pgid || latestSID != sid {
 				identity.close()
 				continue
@@ -232,7 +246,7 @@ func (t *runOwnedProcessTree) snapshotLocked(scanOwnedGroups bool) error {
 		found := false
 		for _, info := range current {
 			if info.pgid == key.pgid {
-				if sid, sidErr := syscall.Getsid(info.pid); sidErr == nil && sid == key.sid {
+				if sid, sidErr := unix.Getsid(info.pid); sidErr == nil && sid == key.sid {
 					found = true
 					break
 				}
@@ -245,7 +259,7 @@ func (t *runOwnedProcessTree) snapshotLocked(scanOwnedGroups bool) error {
 	for sid := range t.sessions {
 		found := false
 		for _, info := range current {
-			if currentSID, sidErr := syscall.Getsid(info.pid); sidErr == nil && currentSID == sid {
+			if currentSID, sidErr := unix.Getsid(info.pid); sidErr == nil && currentSID == sid {
 				found = true
 				break
 			}
@@ -328,7 +342,7 @@ func (t *runOwnedProcessTree) belongsToOwnedGroup(info cursorUnixProcessInfo, si
 	if leader.zombie {
 		return true
 	}
-	leaderSID, err := syscall.Getsid(info.pgid)
+	leaderSID, err := unix.Getsid(info.pgid)
 	return err == nil && leaderSID == sid
 }
 
@@ -347,7 +361,7 @@ func (t *runOwnedProcessTree) belongsToOwnedSession(sid int) bool {
 	if err != nil || leader.pid != sid {
 		return false
 	}
-	currentSID, err := syscall.Getsid(sid)
+	currentSID, err := unix.Getsid(sid)
 	return err == nil && currentSID == sid && leader.start == leaderStart
 }
 
@@ -366,7 +380,7 @@ func (t *runOwnedProcessTree) rememberGroup(info cursorUnixProcessInfo, sid int)
 	if !ok || owned.info.start != leader.start {
 		return
 	}
-	leaderSID, err := syscall.Getsid(leader.pid)
+	leaderSID, err := unix.Getsid(leader.pid)
 	if err == nil && leaderSID == sid {
 		t.groups[runProcessGroupKey{pgid: info.pgid, sid: sid}] = leader.start
 	}
@@ -387,7 +401,7 @@ func (t *runOwnedProcessTree) rememberSession(info cursorUnixProcessInfo, sid in
 	if !ok || owned.info.start != leader.start {
 		return
 	}
-	currentSID, err := syscall.Getsid(sid)
+	currentSID, err := unix.Getsid(sid)
 	if err == nil && currentSID == sid {
 		t.sessions[sid] = leader.start
 	}
