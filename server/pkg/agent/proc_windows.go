@@ -98,6 +98,7 @@ type jobObjectBasicAccountingInformation struct {
 // the error returned, so the caller fails the launch instead of waiting forever
 // on a process that will never run.
 func startOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
+	beginRunProcessCleanup(cmd)
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
@@ -105,6 +106,7 @@ func startOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 
 	if err := cmd.Start(); err != nil {
 		// An over-long command line is reported as ErrArgvLimitExceeded.
+		finishRunProcessCleanup(cmd)
 		return wrapArgvLimitError(err)
 	}
 
@@ -213,14 +215,20 @@ func resumeProcess(pid int) error {
 // is what kills anything still inside it, so this must run only after the caller
 // has reaped the process — never on a path that could still be serving a live
 // agent.
-func releaseProcessGroup(cmd *exec.Cmd) {
+func releaseProcessGroup(cmd *exec.Cmd) error {
+	if done := takeRunProcessCleanup(cmd); done != nil {
+		defer done()
+	}
 	ownedProcessTreesMu.Lock()
 	tree, ok := ownedProcessTrees[cmd]
 	delete(ownedProcessTrees, cmd)
 	ownedProcessTreesMu.Unlock()
 	if ok {
-		_ = windows.CloseHandle(tree.job)
+		err := windows.CloseHandle(tree.job)
+		ReportRunProcessCleanupFailure(cmd.Context(), err)
+		return err
 	}
+	return nil
 }
 
 func lookupProcessTree(cmd *exec.Cmd) (ownedProcessTree, bool) {
