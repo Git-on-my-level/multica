@@ -97,12 +97,6 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 		}
 		return fmt.Errorf("initial run-owned process observation failed: %w", err)
 	}
-	if _, ok := tree.known[root.pid]; !ok {
-		for _, process := range tree.known {
-			process.identity.close()
-		}
-		return fmt.Errorf("runtime process %d exited before initial ownership observation", root.pid)
-	}
 
 	runOwnedProcessTrees.Lock()
 	runOwnedProcessTrees.byCommand[cmd] = tree

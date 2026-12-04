@@ -226,17 +226,17 @@ func TestRunOwnedProcessTreePreservesActiveTaskAndUnrelatedProcess(t *testing.T)
 	assertRunOwnedIdentityAlive(t, unrelatedPID, unrelatedInfo.start)
 }
 
-func TestRunOwnedProcessTreeRegistersLiveCommand(t *testing.T) {
-	cmd := exec.Command("/bin/sh", "-c", "sleep 5")
+func TestRunOwnedProcessTreeRegistersFastExit(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "sleep 0.1")
 	configureProcessGroup(cmd)
 	if err := startOwnedProcessTree(cmd, slog.Default()); err != nil {
-		t.Fatalf("start live command: %v", err)
+		t.Fatalf("start fast-exit command: %v", err)
 	}
 	if err := cmd.Wait(); err != nil {
-		t.Fatalf("wait for live command: %v", err)
+		t.Fatalf("wait for fast-exit command: %v", err)
 	}
 	if err := releaseProcessGroup(cmd); err != nil {
-		t.Fatalf("release live command: %v", err)
+		t.Fatalf("release fast-exit command: %v", err)
 	}
 }
 
