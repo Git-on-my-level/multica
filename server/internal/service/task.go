@@ -4374,6 +4374,31 @@ func (s *TaskService) RequeueTaskAfterClaimFailure(ctx context.Context, task db.
 	return &requeued, nil
 }
 
+// RequeueSameSessionRecoveryForDiscovery returns an unlaunched pinned recovery
+// to the queue once after its original session was not found. Reusing the same
+// row preserves its attempt budget, provenance and side-effect fence. The SQL
+// marker makes a second refusal terminal instead of looping on a lost session.
+func (s *TaskService) RequeueSameSessionRecoveryForDiscovery(ctx context.Context, task db.AgentTaskQueue) (*db.AgentTaskQueue, error) {
+	requeued, err := s.Queries.RequeueSameSessionRecoveryForDiscovery(ctx, db.RequeueSameSessionRecoveryForDiscoveryParams{
+		TaskID:       task.ID,
+		RuntimeID:    task.RuntimeID,
+		DispatchedAt: task.DispatchedAt,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("requeue same-session recovery for discovery: %w", err)
+	}
+	s.forgetTaskReclaim(requeued)
+	s.ReconcileAgentStatus(ctx, requeued.AgentID)
+	s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, requeued)
+	s.notifyTaskAvailable(requeued)
+	slog.Info("same-session recovery requeued for one session rediscovery",
+		"task_id", util.UUIDToString(requeued.ID),
+		"runtime_id", util.UUIDToString(requeued.RuntimeID),
+		"attempt", requeued.Attempt,
+	)
+	return &requeued, nil
+}
+
 // ClaimTasksForRuntimes is the machine-level (MUL-4257) batch counterpart of
 // ClaimTaskForRuntime: it claims up to maxTasks tasks across every runtime in
 // runtimeIDs in a single call, so a daemon can poll for all of its runtimes

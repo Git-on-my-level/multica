@@ -5031,6 +5031,59 @@ func (h *Handler) ExtendTaskPrepareLease(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, taskToResponse(*updated, taskWorkspaceID))
 }
 
+// RequeueSameSessionRecoveryForDiscovery gives a pinned recovery one bounded
+// chance to rediscover its original session before launch. It neither creates
+// a task nor increments the existing attempt.
+func (h *Handler) RequeueSameSessionRecoveryForDiscovery(w http.ResponseWriter, r *http.Request) {
+	taskID := chi.URLParam(r, "taskId")
+	task, _, ok := h.requireDaemonTaskAccessWithWorkspace(w, r, taskID)
+	if !ok {
+		return
+	}
+	var req struct {
+		RuntimeID    string `json:"runtime_id"`
+		DispatchedAt string `json:"dispatched_at"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	runtimeID, ok := parseUUIDOrBadRequest(w, req.RuntimeID, "runtime_id")
+	if !ok {
+		return
+	}
+	generation, err := time.Parse(time.RFC3339Nano, req.DispatchedAt)
+	if err != nil || generation.Nanosecond()%1000 != 0 {
+		writeError(w, http.StatusBadRequest, "dispatched_at must be a PostgreSQL claim timestamp")
+		return
+	}
+	required, _ := service.SameSessionRetry(*task)
+	if !required || task.RuntimeID != runtimeID {
+		writeError(w, http.StatusConflict, "task is not a same-session recovery on this runtime")
+		return
+	}
+	if service.SameSessionRecoveryRediscovery(*task) {
+		// A queued row with the marker is the idempotent replay of a successful
+		// requeue whose response was lost. A dispatched row has since been
+		// reclaimed and is now at its bounded terminal decision.
+		writeJSON(w, http.StatusOK, map[string]bool{"requeued": task.Status == "queued"})
+		return
+	}
+	if !task.DispatchedAt.Valid || !task.DispatchedAt.Time.Equal(generation) {
+		writeError(w, http.StatusConflict, "task claim is stale")
+		return
+	}
+	if _, err := h.TaskService.RequeueSameSessionRecoveryForDiscovery(r.Context(), *task); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusConflict, "task claim is stale or recovery rediscovery was already used")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to requeue same-session recovery")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"requeued": true})
+}
+
 // StartTask marks a dispatched task as running.
 func (h *Handler) StartTask(w http.ResponseWriter, r *http.Request) {
 	taskID := chi.URLParam(r, "taskId")
