@@ -5057,12 +5057,12 @@ func (h *Handler) RequeueSameSessionRecoveryForDiscovery(w http.ResponseWriter, 
 		writeError(w, http.StatusBadRequest, "dispatched_at must be a PostgreSQL claim timestamp")
 		return
 	}
-	required, _ := service.SameSessionRetry(*task)
+	required, _ := service.SameSessionRetry(task)
 	if !required || task.RuntimeID != runtimeID {
 		writeError(w, http.StatusConflict, "task is not a same-session recovery on this runtime")
 		return
 	}
-	if service.SameSessionRecoveryRediscovery(*task) && (task.Status == "queued" || task.Status == "deferred") {
+	if service.SameSessionRecoveryRediscovery(task) && (task.Status == "queued" || task.Status == "deferred") {
 		// The requeue cleared dispatched_at. Its already-queued/deferred marker is
 		// the only safe idempotent replay of a response lost after that commit.
 		writeJSON(w, http.StatusOK, map[string]bool{"requeued": true})
@@ -5075,11 +5075,11 @@ func (h *Handler) RequeueSameSessionRecoveryForDiscovery(w http.ResponseWriter, 
 		writeError(w, http.StatusConflict, "task claim is stale")
 		return
 	}
-	if service.SameSessionRecoveryRediscovery(*task) {
+	if service.SameSessionRecoveryRediscovery(task) {
 		writeJSON(w, http.StatusOK, map[string]bool{"requeued": false})
 		return
 	}
-	if _, err := h.TaskService.RequeueSameSessionRecoveryForDiscovery(r.Context(), *task); err != nil {
+	if _, err := h.TaskService.RequeueSameSessionRecoveryForDiscovery(r.Context(), task); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusConflict, "task claim is stale or recovery rediscovery was already used")
 			return
