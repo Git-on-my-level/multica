@@ -68,6 +68,7 @@ printf '%s\n' "$*" >> "$CODEX_ATTEMPTS"
 				client: NewClient(server.URL), logger: logger,
 				workspaces: make(map[string]*workspaceState), activeEnvRoots: make(map[string]int),
 				runtimeIndex: map[string]Runtime{"rt-codex": {ID: "rt-codex", Provider: "codex"}},
+				activeStores: make(map[string]int),
 				cfg: Config{WorkspacesRoot: t.TempDir(), AgentTimeout: 10 * time.Second, ServerBaseURL: server.URL,
 					Agents: map[string]AgentEntry{"codex": {Path: fakeCodex}}},
 			}
