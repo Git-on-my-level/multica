@@ -20,10 +20,12 @@ func TestRunTaskSameSessionRecoveryRequeuesBeforeLaunch(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		requeue      bool
+		conflict     bool
 		wantRequeued bool
 	}{
 		{name: "first unavailable session stays retryable", requeue: true, wantRequeued: true},
 		{name: "second unavailable session fails with bounded reason"},
+		{name: "stale rediscovery claim is discarded", conflict: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			redirectTestHome(t, t.TempDir())
@@ -46,6 +48,10 @@ printf '%s\n' "$*" >> "$CODEX_ATTEMPTS"
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["runtime_id"] != "rt-codex" || body["dispatched_at"] == "" {
 						t.Errorf("invalid rediscovery request: %+v, %v", body, err)
 						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if tc.conflict {
+						w.WriteHeader(http.StatusConflict)
 						return
 					}
 					_ = json.NewEncoder(w).Encode(map[string]bool{"requeued": tc.requeue})
@@ -77,7 +83,10 @@ printf '%s\n' "$*" >> "$CODEX_ATTEMPTS"
 			if tc.wantRequeued && !errors.Is(err, errSameSessionRecoveryRequeued) {
 				t.Fatalf("first loss error = %v, want requeue sentinel", err)
 			}
-			if !tc.wantRequeued && (err == nil || !strings.Contains(err.Error(), "after one session-discovery retry") || strings.Contains(err.Error(), "cannot reach the original session")) {
+			if tc.conflict && !errors.Is(err, errStartClaimRejected) {
+				t.Fatalf("stale rediscovery error = %v, want start-claim rejection", err)
+			}
+			if !tc.wantRequeued && !tc.conflict && (err == nil || !strings.Contains(err.Error(), "after one session-discovery retry") || strings.Contains(err.Error(), "cannot reach the original session")) {
 				t.Fatalf("second loss error = %v, want bounded terminal reason", err)
 			}
 			if requeueCalls != 1 || startCalls != 0 {

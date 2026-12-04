@@ -5062,15 +5062,21 @@ func (h *Handler) RequeueSameSessionRecoveryForDiscovery(w http.ResponseWriter, 
 		writeError(w, http.StatusConflict, "task is not a same-session recovery on this runtime")
 		return
 	}
-	if service.SameSessionRecoveryRediscovery(*task) {
-		// A queued row with the marker is the idempotent replay of a successful
-		// requeue whose response was lost. A dispatched row has since been
-		// reclaimed and is now at its bounded terminal decision.
-		writeJSON(w, http.StatusOK, map[string]bool{"requeued": task.Status == "queued" || task.Status == "deferred"})
+	if service.SameSessionRecoveryRediscovery(*task) && (task.Status == "queued" || task.Status == "deferred") {
+		// The requeue cleared dispatched_at. Its already-queued/deferred marker is
+		// the only safe idempotent replay of a response lost after that commit.
+		writeJSON(w, http.StatusOK, map[string]bool{"requeued": true})
 		return
 	}
+	// Fence both the first request and a marked replay against the CURRENT
+	// claim generation. Otherwise an old retry could receive false after a new
+	// claim already found the session, then fail that newer running task.
 	if !task.DispatchedAt.Valid || !task.DispatchedAt.Time.Equal(generation) {
 		writeError(w, http.StatusConflict, "task claim is stale")
+		return
+	}
+	if service.SameSessionRecoveryRediscovery(*task) {
+		writeJSON(w, http.StatusOK, map[string]bool{"requeued": false})
 		return
 	}
 	if _, err := h.TaskService.RequeueSameSessionRecoveryForDiscovery(r.Context(), *task); err != nil {

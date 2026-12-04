@@ -580,6 +580,10 @@ func (c *Client) RequeueSameSessionRecoveryForDiscovery(ctx context.Context, tas
 		"runtime_id":    task.RuntimeID,
 		"dispatched_at": task.DispatchedAt,
 	}, &response, startTaskRetrySchedule)
+	var reqErr *requestError
+	if errors.As(err, &reqErr) && reqErr.StatusCode == http.StatusConflict {
+		return false, fmt.Errorf("%w: %w", errStartClaimRejected, err)
+	}
 	return response.Requeued, err
 }
 

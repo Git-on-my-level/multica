@@ -86,9 +86,14 @@ func TestSameSessionRecoveryRediscoveryClaim(t *testing.T) {
 		t.Fatalf("recovery identity changed: status=%s attempt=%d/%d retry_of=%s", status, attempt, maxAttempts, retryOf)
 	}
 
+	// A delayed replay from the old claim cannot be mistaken for the new
+	// claim's bounded decision after the new generation is already dispatched.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status='dispatched', dispatched_at=$2 WHERE id=$1`, id, generation.Add(time.Microsecond))
+	testutil.Call(t, testHandler.RequeueSameSessionRecoveryForDiscovery, request()).Want(http.StatusConflict)
+
 	// A genuinely reclaimed task carries the durable rediscovery marker. Its
 	// second pre-launch miss receives false rather than another queue cycle.
-	dbfx.Exec(t, `UPDATE agent_task_queue SET status='dispatched', dispatched_at=$2 WHERE id=$1`, id, generation)
+	dbfx.Exec(t, `UPDATE agent_task_queue SET dispatched_at=$2 WHERE id=$1`, id, generation)
 	w := testutil.Call(t, testHandler.RequeueSameSessionRecoveryForDiscovery, request()).Want(http.StatusOK)
 	var response struct {
 		Requeued bool `json:"requeued"`

@@ -9205,13 +9205,14 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// StartTask so the server can requeue the exact attempt and so no provider
 	// process can duplicate work from the interrupted turn.
 	recoverySessionChecked := false
+	resumeReachable := false
 	if task.RequireSameSession {
 		recoverySessionChecked = true
 		taskCtx = execenv.ApplyPreparedSkillNames(taskCtx, env.PreparedSkillNames)
 		claudeResumeReady := provider == "claude" && migrateClaudeWorktreeTranscript(
 			env, task.PriorSessionID, env.WorkDir, task.PriorWorkDir, taskAccount.claudeLookupEnv(sanitizeAgentEnv(agentEnvOverrides)), taskLog,
 		)
-		resumeReachable := gateResumeToReachableSession(
+		resumeReachable = gateResumeToReachableSession(
 			&task, &taskCtx, provider, env.WorkDir,
 			sessionHomeReachable(provider, env, envReused),
 			providerRefusesMissingSessionCwd(provider, !usesCustomProfileCommand),
@@ -9279,7 +9280,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		claudeResumeReady := provider == "claude" && migrateClaudeWorktreeTranscript(
 			env, task.PriorSessionID, env.WorkDir, task.PriorWorkDir, taskAccount.claudeLookupEnv(sanitizeAgentEnv(agentEnvOverrides)), taskLog,
 		)
-		resumeReachable := gateResumeToReachableSession(
+		resumeReachable = gateResumeToReachableSession(
 			&task, &taskCtx, provider, env.WorkDir,
 			sessionHomeReachable(provider, env, envReused),
 			providerRefusesMissingSessionCwd(provider, !usesCustomProfileCommand),
