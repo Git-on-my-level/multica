@@ -5066,7 +5066,7 @@ func (h *Handler) RequeueSameSessionRecoveryForDiscovery(w http.ResponseWriter, 
 		// A queued row with the marker is the idempotent replay of a successful
 		// requeue whose response was lost. A dispatched row has since been
 		// reclaimed and is now at its bounded terminal decision.
-		writeJSON(w, http.StatusOK, map[string]bool{"requeued": task.Status == "queued"})
+		writeJSON(w, http.StatusOK, map[string]bool{"requeued": task.Status == "queued" || task.Status == "deferred"})
 		return
 	}
 	if !task.DispatchedAt.Valid || !task.DispatchedAt.Time.Equal(generation) {

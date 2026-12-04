@@ -59,6 +59,46 @@ func TestStartClaimLostResponseAndOwnership(t *testing.T) {
 	}
 }
 
+func TestSameSessionRecoveryRediscoveryClaim(t *testing.T) {
+	id, runtimeID, generation := startClaimFixture(t, "dispatched")
+	dbfx.Exec(t, `UPDATE agent_task_queue SET session_id='original-session', attempt=2, max_attempts=2, context=$2::jsonb WHERE id=$1`, id,
+		`{"same_session_retry":{"runtime_id":"`+runtimeID+`","session_id":"original-session"}}`)
+	request := func() *http.Request {
+		return withURLParam(newOwnerDaemonRequest("POST", "/api/daemon/tasks/"+id+"/requeue-same-session-recovery", map[string]string{
+			"runtime_id": runtimeID, "dispatched_at": generation.Format(time.RFC3339Nano),
+		}), "taskId", id)
+	}
+	for replay := 0; replay < 2; replay++ {
+		w := testutil.Call(t, testHandler.RequeueSameSessionRecoveryForDiscovery, request()).Want(http.StatusOK)
+		var response struct {
+			Requeued bool `json:"requeued"`
+		}
+		w.JSON(&response)
+		if !response.Requeued {
+			t.Fatal("initial rediscovery and its lost-response replay must both report requeued")
+		}
+	}
+	var attempt, maxAttempts int
+	var status string
+	var retryOf pgtype.UUID
+	dbfx.QueryRow(t, `SELECT status, attempt, max_attempts, COALESCE(retry_of_task_id, id) FROM agent_task_queue WHERE id=$1`, id).Scan(&status, &attempt, &maxAttempts, &retryOf)
+	if status != "deferred" || attempt != 2 || maxAttempts != 2 || retryOf.String() != id {
+		t.Fatalf("recovery identity changed: status=%s attempt=%d/%d retry_of=%s", status, attempt, maxAttempts, retryOf)
+	}
+
+	// A genuinely reclaimed task carries the durable rediscovery marker. Its
+	// second pre-launch miss receives false rather than another queue cycle.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status='dispatched', dispatched_at=$2 WHERE id=$1`, id, generation)
+	w := testutil.Call(t, testHandler.RequeueSameSessionRecoveryForDiscovery, request()).Want(http.StatusOK)
+	var response struct {
+		Requeued bool `json:"requeued"`
+	}
+	w.JSON(&response)
+	if response.Requeued {
+		t.Fatal("second rediscovery was not bounded")
+	}
+}
+
 func TestStartClaimReclaimedGeneration(t *testing.T) {
 	id, runtimeID, generation := startClaimFixture(t, "dispatched")
 	// Reclaim refreshes dispatched_at even if the runtime stays the same.

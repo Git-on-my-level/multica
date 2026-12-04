@@ -4374,9 +4374,9 @@ func (s *TaskService) RequeueTaskAfterClaimFailure(ctx context.Context, task db.
 	return &requeued, nil
 }
 
-// RequeueSameSessionRecoveryForDiscovery returns an unlaunched pinned recovery
-// to the queue once after its original session was not found. Reusing the same
-// row preserves its attempt budget, provenance and side-effect fence. The SQL
+// RequeueSameSessionRecoveryForDiscovery briefly defers an unlaunched pinned
+// recovery once after its original session was not found. Reusing the same row
+// preserves its attempt budget, provenance and side-effect fence. The SQL
 // marker makes a second refusal terminal instead of looping on a lost session.
 func (s *TaskService) RequeueSameSessionRecoveryForDiscovery(ctx context.Context, task db.AgentTaskQueue) (*db.AgentTaskQueue, error) {
 	requeued, err := s.Queries.RequeueSameSessionRecoveryForDiscovery(ctx, db.RequeueSameSessionRecoveryForDiscoveryParams{
@@ -4389,8 +4389,8 @@ func (s *TaskService) RequeueSameSessionRecoveryForDiscovery(ctx context.Context
 	}
 	s.forgetTaskReclaim(requeued)
 	s.ReconcileAgentStatus(ctx, requeued.AgentID)
-	s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, requeued)
-	s.notifyTaskAvailable(requeued)
+	// The ordinary deferred-task promoter broadcasts queued and wakes the
+	// runtime at fire_at; waking now would defeat the discovery grace.
 	slog.Info("same-session recovery requeued for one session rediscovery",
 		"task_id", util.UUIDToString(requeued.ID),
 		"runtime_id", util.UUIDToString(requeued.RuntimeID),

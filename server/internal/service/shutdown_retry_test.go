@@ -316,7 +316,7 @@ func TestSameSessionRecoveryDiscoveryRequeuePreservesAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("requeue lost original session: %v", err)
 	}
-	if requeued.ID != childID || requeued.Status != "queued" || requeued.Attempt != 2 || requeued.MaxAttempts != 2 ||
+	if requeued.ID != childID || requeued.Status != "deferred" || !requeued.FireAt.Valid || requeued.Attempt != 2 || requeued.MaxAttempts != 2 ||
 		requeued.IssueID != claimed.IssueID || requeued.RetryOfTaskID != claimed.RetryOfTaskID ||
 		requeued.SessionID.String != "original-session" || requeued.WorkDir.String != "/tmp/original-work" ||
 		!SameSessionRecoveryRediscovery(*requeued) {
@@ -330,9 +330,13 @@ func TestSameSessionRecoveryDiscoveryRequeuePreservesAttempt(t *testing.T) {
 		t.Fatalf("original failure was not preserved: %+v, %v", original, err)
 	}
 
-	// The same row can be reclaimed with its original budget. A second loss
-	// cannot requeue it again, which bounds discovery without a terminal row on
-	// the first, potentially transient post-restart miss.
+	// The same row can be reclaimed with its original budget after the bounded
+	// discovery grace. A second loss cannot requeue it again, which bounds
+	// discovery without a terminal row on the first transient miss.
+	fx.Exec(t, `UPDATE agent_task_queue SET fire_at = now() - interval '1 second' WHERE id = $1`, childID)
+	if err := svc.PromoteDueDeferredTasksForRuntime(ctx, util.MustParseUUID(runtime)); err != nil {
+		t.Fatal(err)
+	}
 	secondClaim, err := q.ClaimAgentTask(ctx, params)
 	if err != nil || secondClaim.ID != childID || secondClaim.Attempt != 2 {
 		t.Fatalf("reclaim after rediscovery = %+v, %v", secondClaim, err)

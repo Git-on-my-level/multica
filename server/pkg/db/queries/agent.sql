@@ -1056,7 +1056,8 @@ WITH enqueue_agent AS MATERIALIZED (
     FOR KEY SHARE OF a
 )
 UPDATE agent_task_queue AS task
-SET status = 'queued',
+SET status = 'deferred',
+    fire_at = now() + interval '5 seconds',
     dispatched_at = NULL,
     prepare_lease_expires_at = NULL,
     delivered_comment_ids = '{}',
