@@ -30,6 +30,16 @@ func requiresSameSessionRetry(task db.AgentTaskQueue) bool {
 		isInterruptedDaemonRecovery(task.FailureReason.String, task)
 }
 
+// SameSessionRecoveryRediscovery reports whether this task already used its
+// single pre-launch session-discovery requeue. The marker is durable so a
+// daemon restart cannot turn a genuinely missing session into a retry loop.
+func SameSessionRecoveryRediscovery(task db.AgentTaskQueue) bool {
+	var context struct {
+		Rediscovered bool `json:"same_session_recovery_rediscovery"`
+	}
+	return json.Unmarshal(task.Context, &context) == nil && context.Rediscovered
+}
+
 func pinnedRetrySession(task db.AgentTaskQueue, key string) (required bool, sessionID string) {
 	var context map[string]json.RawMessage
 	if json.Unmarshal(task.Context, &context) != nil || len(context[key]) == 0 {
