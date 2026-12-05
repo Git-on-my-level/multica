@@ -5081,7 +5081,32 @@ func (h *Handler) RequeueSameSessionRecoveryForDiscovery(w http.ResponseWriter, 
 	}
 	if _, err := h.TaskService.RequeueSameSessionRecoveryForDiscovery(r.Context(), task); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusConflict, "task claim is stale or recovery rediscovery was already used")
+			current, readErr := h.Queries.GetAgentTask(r.Context(), parseUUID(taskID))
+			if readErr != nil {
+				slog.Error("read same-session recovery after requeue miss failed", "task_id", taskID, "error", readErr)
+				writeError(w, http.StatusInternalServerError, "failed to confirm same-session recovery claim")
+				return
+			}
+			if service.SameSessionRecoveryRediscovery(current) && (current.Status == "queued" || current.Status == "deferred") {
+				// A concurrent request may have committed the one requeue after our
+				// initial read. Preserve the lost-response replay contract.
+				writeJSON(w, http.StatusOK, map[string]bool{"requeued": true})
+				return
+			}
+			currentRequired, _ := service.SameSessionRetry(current)
+			if !currentRequired || current.RuntimeID != runtimeID || !current.DispatchedAt.Valid ||
+				!current.DispatchedAt.Time.Equal(generation) || current.StartedAt.Valid ||
+				(current.Status != "dispatched" && current.Status != "waiting_local_directory") {
+				writeError(w, http.StatusConflict, "task claim is stale")
+				return
+			}
+			if service.SameSessionRecoveryRediscovery(current) {
+				writeJSON(w, http.StatusOK, map[string]bool{"requeued": false})
+				return
+			}
+			// This is still the same unstarted claim, so treating a failed
+			// requeue as a stale claim would silently abandon its recovery.
+			writeError(w, http.StatusInternalServerError, "same-session recovery was not requeued")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to requeue same-session recovery")

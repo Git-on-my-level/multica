@@ -1047,7 +1047,9 @@ RETURNING task.*;
 -- A pinned shutdown recovery could not find its original session before launch.
 -- Return that exact claim to the queue once, without consuming its attempt or
 -- creating a successor. The durable marker bounds discovery to one requeue and
--- preserves the original task, session, workdir and retry provenance.
+-- preserves the original task, session, workdir and retry provenance. A claim
+-- waiting on a local-directory lock keeps that status through resume checks, so
+-- leaving either eligible status also clears its wait reason.
 WITH enqueue_agent AS MATERIALIZED (
     SELECT a.id, a.runtime_id FROM agent a
     WHERE a.id = (SELECT agent_id FROM agent_task_queue WHERE id = @task_id)
@@ -1060,6 +1062,7 @@ SET status = 'deferred',
     fire_at = now() + interval '5 seconds',
     dispatched_at = NULL,
     prepare_lease_expires_at = NULL,
+    wait_reason = NULL,
     delivered_comment_ids = '{}',
     context = jsonb_set(
         COALESCE(task.context, '{}'::jsonb),
@@ -1071,7 +1074,7 @@ FROM enqueue_agent
 WHERE task.id = @task_id
   AND task.agent_id = enqueue_agent.id
   AND task.runtime_id = @runtime_id
-  AND task.status = 'dispatched'
+  AND task.status IN ('dispatched', 'waiting_local_directory')
   AND task.started_at IS NULL
   AND task.dispatched_at = @dispatched_at
   AND task.context->'same_session_retry'->>'runtime_id' = task.runtime_id::text

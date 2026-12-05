@@ -60,8 +60,8 @@ func TestStartClaimLostResponseAndOwnership(t *testing.T) {
 }
 
 func TestSameSessionRecoveryRediscoveryClaim(t *testing.T) {
-	id, runtimeID, generation := startClaimFixture(t, "dispatched")
-	dbfx.Exec(t, `UPDATE agent_task_queue SET session_id='original-session', attempt=2, max_attempts=2, context=$2::jsonb WHERE id=$1`, id,
+	id, runtimeID, generation := startClaimFixture(t, "waiting_local_directory")
+	dbfx.Exec(t, `UPDATE agent_task_queue SET session_id='original-session', attempt=2, max_attempts=2, wait_reason='held by another task', context=$2::jsonb WHERE id=$1`, id,
 		`{"same_session_retry":{"runtime_id":"`+runtimeID+`","session_id":"original-session"}}`)
 	request := func() *http.Request {
 		return withURLParam(newOwnerDaemonRequest("POST", "/api/daemon/tasks/"+id+"/requeue-same-session-recovery", map[string]string{
@@ -81,9 +81,10 @@ func TestSameSessionRecoveryRediscoveryClaim(t *testing.T) {
 	var attempt, maxAttempts int
 	var status string
 	var retryOf pgtype.UUID
-	dbfx.QueryRow(t, `SELECT status, attempt, max_attempts, COALESCE(retry_of_task_id, id) FROM agent_task_queue WHERE id=$1`, id).Scan(&status, &attempt, &maxAttempts, &retryOf)
-	if status != "deferred" || attempt != 2 || maxAttempts != 2 || retryOf.String() != id {
-		t.Fatalf("recovery identity changed: status=%s attempt=%d/%d retry_of=%s", status, attempt, maxAttempts, retryOf)
+	var waitReason pgtype.Text
+	dbfx.QueryRow(t, `SELECT status, attempt, max_attempts, COALESCE(retry_of_task_id, id), wait_reason FROM agent_task_queue WHERE id=$1`, id).Scan(&status, &attempt, &maxAttempts, &retryOf, &waitReason)
+	if status != "deferred" || attempt != 2 || maxAttempts != 2 || retryOf.String() != id || waitReason.Valid {
+		t.Fatalf("recovery identity/state changed: status=%s attempt=%d/%d retry_of=%s wait_reason=%v", status, attempt, maxAttempts, retryOf, waitReason)
 	}
 
 	// A delayed replay from the old claim cannot be mistaken for the new
@@ -102,6 +103,25 @@ func TestSameSessionRecoveryRediscoveryClaim(t *testing.T) {
 	if response.Requeued {
 		t.Fatal("second rediscovery was not bounded")
 	}
+}
+
+func TestSameSessionRecoveryRediscoveryNoRowsAreNotStaleClaims(t *testing.T) {
+	runtimeID := testRuntimeID
+	agentID := dbfx.Agent(t, "recovery rediscovery no-row agent", runtimeID)
+	issueID := dbfx.Issue(t, "same-session recovery no-row classification")
+	generation := time.Date(2026, 9, 17, 9, 0, 0, 123456000, time.UTC)
+	taskID := dbfx.Task(t, agentID, testutil.Cols{
+		"issue_id": issueID, "runtime_id": runtimeID,
+		"status": "waiting_local_directory", "dispatched_at": generation,
+		"session_id": "original-session", "attempt": 2, "max_attempts": 2,
+		"context": `{"same_session_retry":{"runtime_id":"` + runtimeID + `","session_id":"original-session"}}`,
+	})
+	otherRuntimeID := dbfx.Runtime(t, "recovery rediscovery no-row moved runtime")
+	dbfx.Exec(t, `UPDATE agent SET runtime_id=$2 WHERE id=$1`, agentID, otherRuntimeID)
+	request := withURLParam(newOwnerDaemonRequest("POST", "/api/daemon/tasks/"+taskID+"/requeue-same-session-recovery", map[string]string{
+		"runtime_id": runtimeID, "dispatched_at": generation.Format(time.RFC3339Nano),
+	}), "taskId", taskID)
+	testutil.Call(t, testHandler.RequeueSameSessionRecoveryForDiscovery, request).Want(http.StatusInternalServerError)
 }
 
 func TestStartClaimReclaimedGeneration(t *testing.T) {
