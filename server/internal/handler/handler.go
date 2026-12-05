@@ -220,6 +220,7 @@ type RuntimeRecoveryNotifier interface {
 }
 
 type Handler struct {
+	anxWaitWebhook         anxWaitWebhook
 	InboxReads             *inboxread.Guard
 	Queries                *db.Queries
 	ReadSelector           *dbreader.Selector

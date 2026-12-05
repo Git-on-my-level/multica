@@ -41,7 +41,7 @@ func lockManagedWakeup(ctx context.Context, tx pgx.Tx, q *db.Queries, issueID, i
 		return issue, db.IssueWakeup{}, pgx.ErrNoRows
 	}
 	// System rules are changed on the issue's system rule, not as a person's rule.
-	if w.SystemRule.Valid {
+	if w.SystemRule.Valid || isIssueStatusWait(issue, w.ID) {
 		return issue, db.IssueWakeup{}, ErrWakeupForbidden
 	}
 	if w.CreatedBy != member && membership.Role != "owner" && membership.Role != "admin" {

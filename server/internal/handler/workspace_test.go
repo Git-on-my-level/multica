@@ -623,6 +623,10 @@ VALUES ($1, $2, 'owner')
 		{workspaceID: neighborWorkspaceID, mediaKey: neighborMediaKey},
 	}
 	for _, fixture := range fixtures {
+		dbfx.Exec(t, `
+INSERT INTO anx_issue_outcome (workspace_id, ask_id, response_event_id, status)
+VALUES ($1, 'event:ev_teardown', 'ev_teardown_response', 'expired')
+`, fixture.workspaceID)
 		dbfx.QueryRow(t, `
 INSERT INTO issue (workspace_id, title, creator_type, creator_id)
 VALUES ($1, 'Workspace delete tenant isolation', 'member', $2)
@@ -661,9 +665,13 @@ VALUES ($1, $2, gen_random_uuid(), 's3://workspace-delete/tenant-isolation')
 	request := newRequest(http.MethodDelete, "/api/workspaces/"+targetWorkspaceID, nil)
 	request = withURLParam(request, "id", targetWorkspaceID)
 	testutil.Call(t, testHandler.DeleteWorkspace, request).Want(http.StatusNoContent)
+	if count := dbfx.Count(t, "SELECT count(*) FROM anx_issue_outcome WHERE workspace_id = $1", targetWorkspaceID); count != 0 {
+		t.Fatalf("deleted workspace ANX outcomes = %d, want 0", count)
+	}
 
 	for table, predicate := range map[string]string{
 		"workspace":                    "id",
+		"anx_issue_outcome":            "workspace_id",
 		"issue":                        "workspace_id",
 		"comment":                      "workspace_id",
 		"inbox_item":                   "workspace_id",
