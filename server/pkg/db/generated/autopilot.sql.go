@@ -92,6 +92,124 @@ func (q *Queries) ArchiveAutopilot(ctx context.Context, id pgtype.UUID) error {
 	return err
 }
 
+const cancelOlderQueuedScheduledAutopilotTasks = `-- name: CancelOlderQueuedScheduledAutopilotTasks :many
+UPDATE agent_task_queue t
+SET status = 'cancelled',
+    completed_at = now(),
+    error = $1,
+    prepare_lease_expires_at = NULL,
+    cancelled_by_type = 'system', cancelled_by_id = NULL, cancelled_by_name = NULL
+FROM autopilot_run r
+WHERE r.autopilot_id = $2
+  AND r.trigger_id = $3
+  AND r.source = 'schedule'
+  AND r.status = 'running'
+  AND r.issue_id IS NULL
+  AND r.planned_at < $4
+  AND t.id = r.task_id
+  AND t.autopilot_run_id = r.id
+  AND t.issue_id IS NULL
+  AND t.status = 'queued'
+  AND t.started_at IS NULL
+RETURNING t.id, t.agent_id, t.issue_id, t.status, t.priority, t.dispatched_at, t.started_at, t.completed_at, t.result, t.error, t.created_at, t.context, t.runtime_id, t.session_id, t.work_dir, t.trigger_comment_id, t.chat_session_id, t.autopilot_run_id, t.attempt, t.max_attempts, t.parent_task_id, t.failure_reason, t.trigger_summary, t.force_fresh_session, t.is_leader_task, t.wait_reason, t.initiator_user_id, t.handoff_note, t.prepare_lease_expires_at, t.squad_id, t.runtime_mcp_overlay, t.escalation_for_task_id, t.fire_at, t.originator_user_id, t.runtime_connected_apps, t.coalesced_comment_ids, t.delivered_comment_ids, t.chat_input_task_id, t.chat_finalize_deferred_at, t.originator_source, t.delegated_from_task_id, t.retry_of_task_id, t.rerun_of_task_id, t.rule_version_id, t.trigger_evidence_kind, t.trigger_evidence_ref_id, t.accountable_user_id, t.session_rollout_missing, t.retired_session_id, t.quick_actions_disabled, t.regenerate_quick_actions_for, t.branch_name, t.durable_work_dir, t.channel_context_revision, t.comment_thread_id, t.cancelled_by_type, t.cancelled_by_id, t.cancelled_by_name, t.issue_snapshot, t.workflow_step, t.autopilot_overload_without_output
+`
+
+type CancelOlderQueuedScheduledAutopilotTasksParams struct {
+	Reason      pgtype.Text        `json:"reason"`
+	AutopilotID pgtype.UUID        `json:"autopilot_id"`
+	TriggerID   pgtype.UUID        `json:"trigger_id"`
+	PlannedAt   pgtype.Timestamptz `json:"planned_at"`
+}
+
+// The admission lock serializes schedules, and this UPDATE's task predicate
+// is rechecked if a runtime claims a candidate while we wait for its row lock.
+func (q *Queries) CancelOlderQueuedScheduledAutopilotTasks(ctx context.Context, arg CancelOlderQueuedScheduledAutopilotTasksParams) ([]AgentTaskQueue, error) {
+	rows, err := q.db.Query(ctx, cancelOlderQueuedScheduledAutopilotTasks,
+		arg.Reason,
+		arg.AutopilotID,
+		arg.TriggerID,
+		arg.PlannedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AgentTaskQueue{}
+	for rows.Next() {
+		var i AgentTaskQueue
+		if err := rows.Scan(
+			&i.ID,
+			&i.AgentID,
+			&i.IssueID,
+			&i.Status,
+			&i.Priority,
+			&i.DispatchedAt,
+			&i.StartedAt,
+			&i.CompletedAt,
+			&i.Result,
+			&i.Error,
+			&i.CreatedAt,
+			&i.Context,
+			&i.RuntimeID,
+			&i.SessionID,
+			&i.WorkDir,
+			&i.TriggerCommentID,
+			&i.ChatSessionID,
+			&i.AutopilotRunID,
+			&i.Attempt,
+			&i.MaxAttempts,
+			&i.ParentTaskID,
+			&i.FailureReason,
+			&i.TriggerSummary,
+			&i.ForceFreshSession,
+			&i.IsLeaderTask,
+			&i.WaitReason,
+			&i.InitiatorUserID,
+			&i.HandoffNote,
+			&i.PrepareLeaseExpiresAt,
+			&i.SquadID,
+			&i.RuntimeMcpOverlay,
+			&i.EscalationForTaskID,
+			&i.FireAt,
+			&i.OriginatorUserID,
+			&i.RuntimeConnectedApps,
+			&i.CoalescedCommentIds,
+			&i.DeliveredCommentIds,
+			&i.ChatInputTaskID,
+			&i.ChatFinalizeDeferredAt,
+			&i.OriginatorSource,
+			&i.DelegatedFromTaskID,
+			&i.RetryOfTaskID,
+			&i.RerunOfTaskID,
+			&i.RuleVersionID,
+			&i.TriggerEvidenceKind,
+			&i.TriggerEvidenceRefID,
+			&i.AccountableUserID,
+			&i.SessionRolloutMissing,
+			&i.RetiredSessionID,
+			&i.QuickActionsDisabled,
+			&i.RegenerateQuickActionsFor,
+			&i.BranchName,
+			&i.DurableWorkDir,
+			&i.ChannelContextRevision,
+			&i.CommentThreadID,
+			&i.CancelledByType,
+			&i.CancelledByID,
+			&i.CancelledByName,
+			&i.IssueSnapshot,
+			&i.WorkflowStep,
+			&i.AutopilotOverloadWithoutOutput,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const createAutopilot = `-- name: CreateAutopilot :one
 INSERT INTO autopilot (
     workspace_id, title, description, assignee_type, assignee_id,
@@ -294,7 +412,6 @@ func (q *Queries) CreateAutopilotRun(ctx context.Context, arg CreateAutopilotRun
 }
 
 const createAutopilotTask = `-- name: CreateAutopilotTask :one
-
 WITH enqueue_agent AS MATERIALIZED (
     SELECT a.id, COALESCE(a.runtime_id, $12::uuid) AS runtime_id
     FROM agent a
@@ -336,9 +453,6 @@ type CreateAutopilotTaskParams struct {
 	RuntimeID            pgtype.UUID `json:"runtime_id"`
 }
 
-// =====================
-// Task Queue (run_only mode)
-// =====================
 // Fenced against workspace teardown: lock_task_owner_rows (migration 284)
 // locks the owners' workspace rows in the writer's own transaction and returns
 // false once they are gone, so this statement writes no row instead of stranding
@@ -1251,6 +1365,40 @@ func (q *Queries) GetWebhookTriggerByToken(ctx context.Context, webhookToken pgt
 		&i.AutopilotWorkspaceID,
 	)
 	return i, err
+}
+
+const hasNewerQueuedScheduledAutopilotTask = `-- name: HasNewerQueuedScheduledAutopilotTask :one
+
+SELECT EXISTS (
+    SELECT 1
+    FROM autopilot_run r
+    JOIN agent_task_queue t ON t.id = r.task_id AND t.autopilot_run_id = r.id
+    WHERE r.autopilot_id = $1
+      AND r.trigger_id = $2
+      AND r.source = 'schedule'
+      AND r.status = 'running'
+      AND r.issue_id IS NULL
+      AND r.planned_at > $3
+      AND t.issue_id IS NULL
+      AND t.status = 'queued'
+      AND t.started_at IS NULL
+)
+`
+
+type HasNewerQueuedScheduledAutopilotTaskParams struct {
+	AutopilotID pgtype.UUID        `json:"autopilot_id"`
+	TriggerID   pgtype.UUID        `json:"trigger_id"`
+	PlannedAt   pgtype.Timestamptz `json:"planned_at"`
+}
+
+// =====================
+// Task Queue (run_only mode)
+// =====================
+func (q *Queries) HasNewerQueuedScheduledAutopilotTask(ctx context.Context, arg HasNewerQueuedScheduledAutopilotTaskParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasNewerQueuedScheduledAutopilotTask, arg.AutopilotID, arg.TriggerID, arg.PlannedAt)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const isAutopilotCollaborator = `-- name: IsAutopilotCollaborator :one
@@ -2608,6 +2756,7 @@ WITH updated_run AS (
             ELSE ar.reason_code
         END
     WHERE ar.id = $5
+      AND (NOT $6::boolean OR ar.status = 'running')
     RETURNING ar.id, ar.autopilot_id, ar.trigger_id, ar.source, ar.status, ar.issue_id, ar.task_id, ar.triggered_at, ar.completed_at, ar.failure_reason, ar.trigger_payload, ar.result, ar.created_at, ar.squad_id, ar.planned_at, ar.webhook_delivery_id, ar.quota_reservation_id, ar.reason_code, ar.schedule_revision, ar.schedule_recovery_suppressed, ar.recovery_of_run_id, ar.recovery_planned_at
 ), locked_reservation AS MATERIALIZED (
     SELECT qr.id, qr.workspace_id, qr.period_start, qr.period_end, qr.policy_revision, qr.subscription_version, qr.source, qr.idempotency_key, qr.state, qr.created_at, qr.finalized_at
@@ -2617,7 +2766,7 @@ WITH updated_run AS (
     FOR UPDATE
 ), finalized_reservation AS (
     UPDATE autopilot_quota_reservation AS qr
-    SET state = CASE WHEN $6::boolean THEN 'consumed' ELSE 'released' END,
+    SET state = CASE WHEN $7::boolean THEN 'consumed' ELSE 'released' END,
         finalized_at = now()
     FROM locked_reservation AS locked
     WHERE qr.id = locked.id
@@ -2631,7 +2780,7 @@ WITH updated_run AS (
 ), settled_period AS (
     UPDATE autopilot_quota_period AS p
     SET reserved_count = reserved_count - 1,
-        used_count = used_count + CASE WHEN $6::boolean THEN 1 ELSE 0 END,
+        used_count = used_count + CASE WHEN $7::boolean THEN 1 ELSE 0 END,
         updated_at = now()
     FROM finalized_reservation AS finalized
     WHERE p.workspace_id = finalized.workspace_id
@@ -2648,6 +2797,7 @@ type UpdateAutopilotRunTerminalWithQuotaParams struct {
 	FailureReason  pgtype.Text `json:"failure_reason"`
 	ReasonCode     pgtype.Text `json:"reason_code"`
 	RunID          pgtype.UUID `json:"run_id"`
+	RequireRunning bool        `json:"require_running"`
 	Consume        bool        `json:"consume"`
 }
 
@@ -2691,6 +2841,7 @@ func (q *Queries) UpdateAutopilotRunTerminalWithQuota(ctx context.Context, arg U
 		arg.FailureReason,
 		arg.ReasonCode,
 		arg.RunID,
+		arg.RequireRunning,
 		arg.Consume,
 	)
 	var i UpdateAutopilotRunTerminalWithQuotaRow

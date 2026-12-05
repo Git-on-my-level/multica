@@ -47,6 +47,8 @@ Le mode **Exécution seule** exige que le runtime soit disponible au moment du d
 
 L'éditeur de planification vous permet de choisir l'heure d'exécution, les jours de répétition, la plage horaire et le fuseau horaire, et affiche un aperçu des prochaines exécutions. Une automatisation peut avoir plusieurs planifications ; pour modifier, activer ou désactiver un déclencheur individuel, cliquez sur le bouton de modification de sa ligne dans **Déclencheurs**, ou utilisez la commande CLI `autopilot trigger-update` — voir [Utiliser le CLI](/cli) pour les paramètres.
 
+En mode **Exécution seule**, lorsqu’une nouvelle occurrence du même calendrier peut être mise en file d’attente, elle remplace les occurrences antérieures qui attendent encore d’être prises en charge. L’historique indique que ces occurrences ont été ignorées.
+
 Lorsque vous avez besoin de règles plus complexes, modifiez directement le cron standard à 5 champs :
 
 ```text

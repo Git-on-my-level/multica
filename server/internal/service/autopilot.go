@@ -44,9 +44,9 @@ type AutopilotService struct {
 	QuotaMetrics            AutopilotQuotaMetrics
 	ScheduleRecoveryEnabled bool
 
-	// Recovery admissions nest quota reservation in the run/task transaction.
-	// Quota side effects must use the original service after its commit.
-	afterRecoveryCommit func(func(*AutopilotService))
+	// Transactional schedule admission publishes effects through the original
+	// service after the outer transaction commits.
+	afterAdmissionCommit func(func(*AutopilotService))
 }
 
 // DefaultAutopilotTriggerTimezone is the timezone used to render Autopilot
@@ -438,7 +438,9 @@ func (s *AutopilotService) repairAutopilotRunTaskLink(ctx context.Context, run d
 			return nil, false, fmt.Errorf("reload terminal repaired run: %w", err)
 		}
 	default:
-		s.TaskSvc.NotifyTaskEnqueued(ctx, task)
+		s.afterAutopilotCommit(func(s *AutopilotService) {
+			s.TaskSvc.NotifyTaskEnqueued(ctx, task)
+		})
 	}
 	return &updated, true, nil
 }
@@ -486,7 +488,15 @@ func (s *AutopilotService) DispatchAutopilotForPlan(
 		return nil, fmt.Errorf("dispatch for plan: planned_at is required")
 	}
 	plannedTS := pgtype.Timestamptz{Time: plannedAt.UTC(), Valid: true}
+	if source == "schedule" && autopilot.ExecutionMode == "run_only" {
+		return s.dispatchScheduledRunOnlyPlan(ctx, autopilot, triggerID, payload, plannedTS)
+	}
+	return s.dispatchAutopilotForPlan(ctx, autopilot, triggerID, source, payload, plannedTS, false)
+}
 
+func (s *AutopilotService) dispatchAutopilotForPlan(
+	ctx context.Context, autopilot db.Autopilot, triggerID pgtype.UUID, source string, payload []byte, plannedTS pgtype.Timestamptz, coalesce bool,
+) (*db.AutopilotRun, error) {
 	// Fast path: prior attempt already created a run for this exact
 	// occurrence. The partial unique index uq_autopilot_run_trigger_planned
 	// would also reject a duplicate INSERT, but doing the lookup up
@@ -519,7 +529,7 @@ func (s *AutopilotService) DispatchAutopilotForPlan(
 		slog.Warn("autopilot dispatch for plan: recovering partial run",
 			"run_id", util.UUIDToString(existing.ID),
 			"trigger_id", util.UUIDToString(triggerID),
-			"planned_at", plannedAt.UTC().Format(time.RFC3339),
+			"planned_at", plannedTS.Time.Format(time.RFC3339),
 			"status", existing.Status,
 			"issue_set", existing.IssueID.Valid,
 			"task_set", existing.TaskID.Valid,
@@ -540,8 +550,23 @@ func (s *AutopilotService) DispatchAutopilotForPlan(
 	// Scheduled dispatch has no member actor → it acts as the trigger's created_by
 	// principal (trigger_owner, MUL-6951), and has no human surface for a per-run reason
 	// code, so it is dropped. No webhook delivery on the scheduled-plan path.
-	key := "schedule:" + util.UUIDToString(triggerID) + ":" + plannedAt.UTC().Format(time.RFC3339Nano)
+	if coalesce {
+		newer, err := s.Queries.HasNewerQueuedScheduledAutopilotTask(ctx, db.HasNewerQueuedScheduledAutopilotTaskParams{
+			AutopilotID: autopilot.ID, TriggerID: triggerID, PlannedAt: plannedTS,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("check newer queued occurrence: %w", err)
+		}
+		if newer {
+			return s.recordSkippedRun(ctx, autopilot, triggerID, source, payload, plannedTS, pgtype.UUID{},
+				scheduledRunCoalescedReason, dispatch.ReasonScheduleCoalesced)
+		}
+	}
+	key := "schedule:" + util.UUIDToString(triggerID) + ":" + plannedTS.Time.Format(time.RFC3339Nano)
 	run, _, err := s.dispatchAutopilot(ctx, autopilot, triggerID, source, payload, plannedTS, pgtype.UUID{}, pgtype.UUID{}, key)
+	if err == nil && coalesce && run.TaskID.Valid {
+		err = s.coalesceOlderScheduledTasks(ctx, autopilot, *run)
+	}
 	return run, err
 }
 
@@ -708,19 +733,20 @@ func (s *AutopilotService) dispatchAutopilotRun(
 }
 
 func (s *AutopilotService) publishAutopilotRunStarted(ap db.Autopilot, run db.AutopilotRun) {
-	// Publish run start event.
-	s.Bus.Publish(events.Event{
-		Type:        protocol.EventAutopilotRunStart,
-		WorkspaceID: util.UUIDToString(ap.WorkspaceID),
-		ActorType:   "system",
-		Payload: map[string]any{
-			"run_id":       util.UUIDToString(run.ID),
-			"autopilot_id": util.UUIDToString(ap.ID),
-			"source":       run.Source,
-			"status":       run.Status,
-		},
+	s.afterAutopilotCommit(func(s *AutopilotService) {
+		// Publish run start event.
+		s.Bus.Publish(events.Event{
+			Type:        protocol.EventAutopilotRunStart,
+			WorkspaceID: util.UUIDToString(ap.WorkspaceID),
+			ActorType:   "system",
+			Payload: map[string]any{
+				"run_id":       util.UUIDToString(run.ID),
+				"autopilot_id": util.UUIDToString(ap.ID),
+				"source":       run.Source,
+				"status":       run.Status,
+			},
+		})
 	})
-
 }
 
 // guardAutopilotProjectAccess skips a run whose autopilot is bound to a
@@ -1081,12 +1107,18 @@ func (s *AutopilotService) dispatchRunOnly(ctx context.Context, ap db.Autopilot,
 		TaskID: task.ID,
 	})
 	if err != nil {
+		if s.afterAdmissionCommit != nil {
+			return fmt.Errorf("link scheduled run to task: %w", err)
+		}
 		slog.Warn("failed to update run with task_id", "run_id", util.UUIDToString(run.ID), "error", err)
 	} else {
 		*run = updatedRun
 	}
 
-	s.notifyAutopilotTaskEnqueued(ctx, ap, *run, task)
+	snapshot := *run
+	s.afterAutopilotCommit(func(s *AutopilotService) {
+		s.notifyAutopilotTaskEnqueued(ctx, ap, snapshot, task)
+	})
 	return nil
 }
 
@@ -1290,7 +1322,7 @@ func (s *AutopilotService) SyncRunFromTask(ctx context.Context, task db.AgentTas
 	}
 
 	run, err := s.Queries.GetAutopilotRun(ctx, task.AutopilotRunID)
-	if err != nil {
+	if err != nil || run.Status != "running" {
 		return
 	}
 
@@ -1303,9 +1335,13 @@ func (s *AutopilotService) SyncRunFromTask(ctx context.Context, task db.AgentTas
 	switch task.Status {
 	case "completed":
 		updatedRun, err := s.completeAutopilotRun(ctx, autopilotRunCompletion{
-			ID:     run.ID,
-			Result: task.Result,
+			ID:             run.ID,
+			Result:         task.Result,
+			RequireRunning: true,
 		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return // Another terminal transition won.
+		}
 		if err != nil {
 			slog.Warn("failed to complete autopilot run from task", "run_id", util.UUIDToString(run.ID), "error", err)
 			return
@@ -1315,9 +1351,13 @@ func (s *AutopilotService) SyncRunFromTask(ctx context.Context, task db.AgentTas
 	case "failed", "cancelled":
 		reason := taskFailureReasonForAutopilotRun(task)
 		updatedRun, err := s.failAutopilotRun(ctx, autopilotRunFailure{
-			ID:            run.ID,
-			FailureReason: pgtype.Text{String: reason, Valid: reason != ""},
+			ID:             run.ID,
+			FailureReason:  pgtype.Text{String: reason, Valid: reason != ""},
+			RequireRunning: true,
 		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return // Another terminal transition won.
+		}
 		if err != nil {
 			slog.Warn("failed to fail autopilot run from task", "run_id", util.UUIDToString(run.ID), "error", err)
 			return
@@ -1906,15 +1946,17 @@ func (s *AutopilotService) recordSkippedRun(
 }
 
 func (s *AutopilotService) publishRunDone(workspaceID string, run db.AutopilotRun, status string) {
-	s.Bus.Publish(events.Event{
-		Type:        protocol.EventAutopilotRunDone,
-		WorkspaceID: workspaceID,
-		ActorType:   "system",
-		Payload: map[string]any{
-			"run_id":       util.UUIDToString(run.ID),
-			"autopilot_id": util.UUIDToString(run.AutopilotID),
-			"status":       status,
-		},
+	s.afterAutopilotCommit(func(s *AutopilotService) {
+		s.Bus.Publish(events.Event{
+			Type:        protocol.EventAutopilotRunDone,
+			WorkspaceID: workspaceID,
+			ActorType:   "system",
+			Payload: map[string]any{
+				"run_id":       util.UUIDToString(run.ID),
+				"autopilot_id": util.UUIDToString(run.AutopilotID),
+				"status":       status,
+			},
+		})
 	})
 }
 
@@ -1938,56 +1980,62 @@ func (s *AutopilotService) captureIssueCreatedFromAutopilot(ap db.Autopilot, run
 }
 
 func (s *AutopilotService) captureAutopilotRunStarted(ap db.Autopilot, run db.AutopilotRun, triggerSource string) {
-	if s.TaskSvc == nil || s.TaskSvc.Analytics == nil {
-		return
-	}
-	obsmetrics.RecordEvent(s.TaskSvc.Analytics, s.TaskSvc.Metrics, analytics.AutopilotRunStarted(
-		autopilotActorID(ap),
-		util.UUIDToString(ap.WorkspaceID),
-		util.UUIDToString(ap.ID),
-		util.UUIDToString(run.ID),
-		triggerSource, // cadence proxy: see autopilot cadence note in metrics/labels_pr3.go
-		s.autopilotAssigneeAnalytics(ap),
-		triggerSource,
-	))
+	s.afterAutopilotCommit(func(s *AutopilotService) {
+		if s.TaskSvc == nil || s.TaskSvc.Analytics == nil {
+			return
+		}
+		obsmetrics.RecordEvent(s.TaskSvc.Analytics, s.TaskSvc.Metrics, analytics.AutopilotRunStarted(
+			autopilotActorID(ap),
+			util.UUIDToString(ap.WorkspaceID),
+			util.UUIDToString(ap.ID),
+			util.UUIDToString(run.ID),
+			triggerSource, // cadence proxy: see autopilot cadence note in metrics/labels_pr3.go
+			s.autopilotAssigneeAnalytics(ap),
+			triggerSource,
+		))
+	})
 }
 
 func (s *AutopilotService) captureAutopilotRunCompleted(ap db.Autopilot, run db.AutopilotRun) {
-	if s.TaskSvc == nil || s.TaskSvc.Analytics == nil {
-		return
-	}
-	obsmetrics.RecordEvent(s.TaskSvc.Analytics, s.TaskSvc.Metrics, analytics.AutopilotRunCompleted(
-		autopilotActorID(ap),
-		util.UUIDToString(ap.WorkspaceID),
-		util.UUIDToString(ap.ID),
-		util.UUIDToString(run.ID),
-		run.Source,
-		s.autopilotAssigneeAnalytics(ap),
-		run.Source,
-		autopilotRunDurationMS(run),
-	))
+	s.afterAutopilotCommit(func(s *AutopilotService) {
+		if s.TaskSvc == nil || s.TaskSvc.Analytics == nil {
+			return
+		}
+		obsmetrics.RecordEvent(s.TaskSvc.Analytics, s.TaskSvc.Metrics, analytics.AutopilotRunCompleted(
+			autopilotActorID(ap),
+			util.UUIDToString(ap.WorkspaceID),
+			util.UUIDToString(ap.ID),
+			util.UUIDToString(run.ID),
+			run.Source,
+			s.autopilotAssigneeAnalytics(ap),
+			run.Source,
+			autopilotRunDurationMS(run),
+		))
+	})
 }
 
 func (s *AutopilotService) captureAutopilotRunFailed(ap db.Autopilot, run db.AutopilotRun, triggerSource, reason string) {
-	if s.TaskSvc == nil || s.TaskSvc.Analytics == nil {
-		return
-	}
-	if reason == "" {
-		reason = "unknown"
-	}
-	obsmetrics.RecordEvent(s.TaskSvc.Analytics, s.TaskSvc.Metrics, analytics.AutopilotRunFailed(
-		autopilotActorID(ap),
-		util.UUIDToString(ap.WorkspaceID),
-		util.UUIDToString(ap.ID),
-		util.UUIDToString(run.ID),
-		triggerSource,
-		s.autopilotAssigneeAnalytics(ap),
-		triggerSource,
-		reason,
-		autopilotErrorType(reason),
-		false,
-		autopilotRunDurationMS(run),
-	))
+	s.afterAutopilotCommit(func(s *AutopilotService) {
+		if s.TaskSvc == nil || s.TaskSvc.Analytics == nil {
+			return
+		}
+		if reason == "" {
+			reason = "unknown"
+		}
+		obsmetrics.RecordEvent(s.TaskSvc.Analytics, s.TaskSvc.Metrics, analytics.AutopilotRunFailed(
+			autopilotActorID(ap),
+			util.UUIDToString(ap.WorkspaceID),
+			util.UUIDToString(ap.ID),
+			util.UUIDToString(run.ID),
+			triggerSource,
+			s.autopilotAssigneeAnalytics(ap),
+			triggerSource,
+			reason,
+			autopilotErrorType(reason),
+			false,
+			autopilotRunDurationMS(run),
+		))
+	})
 }
 
 // autopilotAssigneeAnalytics builds the PostHog assignee descriptor for an

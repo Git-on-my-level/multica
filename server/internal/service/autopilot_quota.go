@@ -167,7 +167,7 @@ func (s *AutopilotService) createAutopilotRunWithQuota(
 			if err := tx.Commit(ctx); err != nil {
 				return db.AutopilotRun{}, false, fmt.Errorf("commit idempotent quota admission: %w", err)
 			}
-			s.afterAutopilotQuotaCommit(func(s *AutopilotService) {
+			s.afterAutopilotCommit(func(s *AutopilotService) {
 				s.recordAutopilotQuotaDecision(policy.action, source, "reused")
 			})
 			return run, true, nil
@@ -192,7 +192,7 @@ func (s *AutopilotService) createAutopilotRunWithQuota(
 		// Overage recording and Inbox delivery are presentation-only. They run
 		// after the admission transaction commits so a failed write can never turn
 		// the quota response into a 500 or roll back blocked counts.
-		s.afterAutopilotQuotaCommit(func(s *AutopilotService) {
+		s.afterAutopilotCommit(func(s *AutopilotService) {
 			s.recordAutopilotQuotaExceeded(ctx, policy, workspaceID, period)
 			s.deliverAutopilotQuotaRejectionNotice(ctx, policy, workspaceID, source, params)
 			s.recordAutopilotQuotaDecision(policy.action, source, "blocked")
@@ -225,7 +225,7 @@ func (s *AutopilotService) createAutopilotRunWithQuota(
 	if err := tx.Commit(ctx); err != nil {
 		return db.AutopilotRun{}, false, fmt.Errorf("commit quota admission: %w", err)
 	}
-	s.afterAutopilotQuotaCommit(func(s *AutopilotService) {
+	s.afterAutopilotCommit(func(s *AutopilotService) {
 		result := "admitted"
 		if wouldBlock {
 			result = "would_block"
@@ -240,9 +240,9 @@ func (s *AutopilotService) createAutopilotRunWithQuota(
 	return run, false, nil
 }
 
-func (s *AutopilotService) afterAutopilotQuotaCommit(effect func(*AutopilotService)) {
-	if s.afterRecoveryCommit != nil {
-		s.afterRecoveryCommit(effect)
+func (s *AutopilotService) afterAutopilotCommit(effect func(*AutopilotService)) {
+	if s.afterAdmissionCommit != nil {
+		s.afterAdmissionCommit(effect)
 		return
 	}
 	effect(s)
@@ -293,14 +293,16 @@ func settleAutopilotQuota(ctx context.Context, q *db.Queries, reservationID pgty
 // that UpdateAutopilotRunTerminalWithQuota settles atomically with the run's
 // quota reservation.
 type autopilotRunCompletion struct {
-	ID     pgtype.UUID
-	Result []byte
+	ID             pgtype.UUID
+	Result         []byte
+	RequireRunning bool
 }
 
 type autopilotRunFailure struct {
-	ID            pgtype.UUID
-	FailureReason pgtype.Text
-	ReasonCode    pgtype.Text
+	ID             pgtype.UUID
+	FailureReason  pgtype.Text
+	ReasonCode     pgtype.Text
+	RequireRunning bool
 }
 
 func (s *AutopilotService) completeAutopilotRun(ctx context.Context, params autopilotRunCompletion) (db.AutopilotRun, error) {
@@ -309,6 +311,7 @@ func (s *AutopilotService) completeAutopilotRun(ctx context.Context, params auto
 		Result:         params.Result,
 		RunID:          params.ID,
 		Consume:        true,
+		RequireRunning: params.RequireRunning,
 	})
 	return autopilotRunFromTerminalRow(row), err
 }
@@ -319,6 +322,7 @@ func (s *AutopilotService) failAutopilotRun(ctx context.Context, params autopilo
 		FailureReason:  params.FailureReason,
 		ReasonCode:     params.ReasonCode,
 		RunID:          params.ID,
+		RequireRunning: params.RequireRunning,
 	})
 	return autopilotRunFromTerminalRow(row), err
 }

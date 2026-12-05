@@ -263,7 +263,7 @@ func (s *AutopilotService) recoverAutopilotSchedule(ctx context.Context, origina
 	scoped := *s
 	scoped.Queries = q
 	scoped.TxStarter = tx // Quota commits a savepoint within the admission transaction.
-	scoped.afterRecoveryCommit = func(f func(*AutopilotService)) {
+	scoped.afterAdmissionCommit = func(f func(*AutopilotService)) {
 		afterCommit = append(afterCommit, f)
 	}
 	run, recoveryTask, err := scoped.admitAutopilotScheduleRecovery(ctx, current, original)
