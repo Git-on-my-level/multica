@@ -532,6 +532,7 @@ WITH updated_run AS (
             ELSE ar.reason_code
         END
     WHERE ar.id = @run_id
+      AND (NOT @require_running::boolean OR ar.status = 'running')
     RETURNING ar.*
 ), locked_reservation AS MATERIALIZED (
     SELECT qr.*
@@ -603,6 +604,45 @@ ORDER BY t.id;
 -- =====================
 -- Task Queue (run_only mode)
 -- =====================
+
+-- name: HasNewerQueuedScheduledAutopilotTask :one
+SELECT EXISTS (
+    SELECT 1
+    FROM autopilot_run r
+    JOIN agent_task_queue t ON t.id = r.task_id AND t.autopilot_run_id = r.id
+    WHERE r.autopilot_id = @autopilot_id
+      AND r.trigger_id = @trigger_id
+      AND r.source = 'schedule'
+      AND r.status = 'running'
+      AND r.issue_id IS NULL
+      AND r.planned_at > @planned_at
+      AND t.issue_id IS NULL
+      AND t.status = 'queued'
+      AND t.started_at IS NULL
+);
+
+-- name: CancelOlderQueuedScheduledAutopilotTasks :many
+-- The admission lock serializes schedules, and this UPDATE's task predicate
+-- is rechecked if a runtime claims a candidate while we wait for its row lock.
+UPDATE agent_task_queue t
+SET status = 'cancelled',
+    completed_at = now(),
+    error = @reason,
+    prepare_lease_expires_at = NULL,
+    cancelled_by_type = 'system', cancelled_by_id = NULL, cancelled_by_name = NULL
+FROM autopilot_run r
+WHERE r.autopilot_id = @autopilot_id
+  AND r.trigger_id = @trigger_id
+  AND r.source = 'schedule'
+  AND r.status = 'running'
+  AND r.issue_id IS NULL
+  AND r.planned_at < @planned_at
+  AND t.id = r.task_id
+  AND t.autopilot_run_id = r.id
+  AND t.issue_id IS NULL
+  AND t.status = 'queued'
+  AND t.started_at IS NULL
+RETURNING t.*;
 
 -- name: CreateAutopilotTask :one
 -- Fenced against workspace teardown: lock_task_owner_rows (migration 284)

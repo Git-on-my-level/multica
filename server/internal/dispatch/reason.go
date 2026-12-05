@@ -96,6 +96,8 @@ const (
 	// ReasonQuotaExceeded is a policy-neutral refusal for an exhausted
 	// Cloud-provided autopilot interval.
 	ReasonQuotaExceeded ReasonCode = "quota_exceeded"
+	// ReasonScheduleCoalesced means a newer occurrence covers this queued run.
+	ReasonScheduleCoalesced ReasonCode = "schedule_coalesced"
 	// ReasonInternalError: an unexpected server error prevented a clean decision.
 	ReasonInternalError ReasonCode = "internal_error"
 )
