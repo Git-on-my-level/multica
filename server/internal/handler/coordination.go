@@ -337,8 +337,12 @@ func (h *Handler) RouteIssueCoordination(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	activeCounts := map[string]int{}
+	queuedCounts := map[string]int{}
 	for _, task := range taskSnapshot {
-		if task.Status == "queued" || task.Status == "dispatched" || task.Status == "running" || task.Status == "waiting_local_directory" {
+		switch task.Status {
+		case "queued":
+			queuedCounts[uuidToString(task.AgentID)]++
+		case "dispatched", "running", "waiting_local_directory":
 			activeCounts[uuidToString(task.AgentID)]++
 		}
 	}
@@ -368,7 +372,7 @@ func (h *Handler) RouteIssueCoordination(w http.ResponseWriter, r *http.Request)
 		}
 		candidateAgents = append(candidateAgents, map[string]any{
 			"id": id, "name": agent.Name, "available": available, "reason_code": reasonCode, "reason": reason,
-			"active_task_count": activeCounts[id], "max_concurrent_tasks": capacity,
+			"active_task_count": activeCounts[id], "queued_task_count": queuedCounts[id], "max_concurrent_tasks": capacity,
 		})
 	}
 
