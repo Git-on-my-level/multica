@@ -130,8 +130,8 @@ func NewStallAwareHTTPClient() *http.Client {
 		// ProxyFromEnvironment matches http.DefaultTransport. Dropping it
 		// would silently break every user behind a corporate proxy, which is
 		// a population that overlaps heavily with the slow links this change
-		// exists for.
-		Proxy:                 http.ProxyFromEnvironment,
+		// exists for. Tailnet servers are dialed directly (see proxy.go).
+		Proxy:                 cliProxy,
 		DialContext:           (&net.Dialer{Timeout: idle, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
