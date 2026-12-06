@@ -32,7 +32,7 @@ func TestClaimTaskConcurrentCapacityRespected(t *testing.T) {
 	createSleepTrigger(t, ctx, pool, triggerName, functionName, agentID)
 	svc := NewTaskService(queries, pool, nil, events.New())
 
-	const workers = 2
+	const workers = 4
 	start := make(chan struct{})
 	claimed := make(chan string, workers)
 	errs := make(chan error, workers)
@@ -82,6 +82,16 @@ func TestClaimTaskConcurrentCapacityRespected(t *testing.T) {
 	}
 	if active != 1 {
 		t.Fatalf("expected 1 active task after concurrent claims, got %d", active)
+	}
+
+	var queued int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM agent_task_queue WHERE agent_id = $1 AND status = 'queued'
+	`, agentID).Scan(&queued); err != nil {
+		t.Fatalf("count queued tasks: %v", err)
+	}
+	if queued != 1 {
+		t.Fatalf("expected the excess task to remain queued, got %d", queued)
 	}
 }
 
