@@ -61,8 +61,8 @@ import (
 // for: versions older than the ones checked, custom commands with unknown
 // versions on ordinary turns, agents with custom_args (they are `opencode run`
 // flags), and anyone who sets MULTICA_OPENCODE_TRANSPORT=run. A pinned recovery
-// may probe ACP on an unversioned custom command because it sends no prompt
-// until session/load confirms the exact original session ID.
+// may probe ACP on a custom command because it sends no prompt until
+// session/load confirms the exact original session ID.
 
 // opencodeTransportEnv selects the OpenCode transport. "run" forces the
 // `opencode run --format json` path; anything else lets the backend choose.
@@ -106,14 +106,14 @@ func opencodeUsesACP(cfg Config, opts ExecOptions) (bool, string) {
 	if len(opts.CustomArgs) != 0 {
 		return false, "agent has custom_args for `opencode run`"
 	}
+	// Only a pinned recovery gets to discover ACP dynamically on a custom
+	// command: executeACP requires positive session identity confirmation
+	// before it submits any owner work, regardless of the reported version.
+	if (!cfg.BuiltinRuntime || len(cfg.LaunchPrefix) != 0) && opts.RequireSameSession && opts.ResumeSessionID != "" {
+		return true, ""
+	}
 	version, err := parseSemver(strings.TrimSpace(cfg.CLIVersion))
 	if err != nil {
-		// Only a pinned recovery gets to discover ACP dynamically: executeACP
-		// requires positive session identity confirmation before it submits any
-		// owner work.
-		if (!cfg.BuiltinRuntime || len(cfg.LaunchPrefix) != 0) && opts.RequireSameSession && opts.ResumeSessionID != "" {
-			return true, ""
-		}
 		return false, "unknown OpenCode version"
 	}
 	switch {

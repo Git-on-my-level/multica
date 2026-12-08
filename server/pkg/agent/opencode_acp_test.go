@@ -24,6 +24,7 @@ func TestOpencodeUsesACP(t *testing.T) {
 		{"custom profile with a known compatible version", Config{BuiltinRuntime: false, CLIVersion: "1.19.4"}, ExecOptions{}, true},
 		{"custom profile with an unknown version", Config{BuiltinRuntime: false}, ExecOptions{}, false},
 		{"custom profile pinned recovery", Config{BuiltinRuntime: false, CLIVersion: "1.19.4"}, ExecOptions{ResumeSessionID: "ses_original", RequireSameSession: true}, true},
+		{"custom profile pinned recovery ignores an older reported version", Config{BuiltinRuntime: false, CLIVersion: "1.14.9"}, ExecOptions{ResumeSessionID: "ses_original", RequireSameSession: true}, true},
 		{"custom profile pinned recovery probes ACP without a version", Config{BuiltinRuntime: false}, ExecOptions{ResumeSessionID: "ses_original", RequireSameSession: true}, true},
 		{"launch prefix with a known compatible version", Config{BuiltinRuntime: true, CLIVersion: "1.19.4", LaunchPrefix: []string{"--x"}}, ExecOptions{}, true},
 		{"custom launch prefix pinned recovery", Config{BuiltinRuntime: false, LaunchPrefix: []string{"wrapper"}}, ExecOptions{ResumeSessionID: "ses_original", RequireSameSession: true}, true},
