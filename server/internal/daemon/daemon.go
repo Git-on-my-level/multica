@@ -8489,9 +8489,12 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if !ok {
 		return TaskResult{}, fmt.Errorf("no agent configured for provider %q", provider)
 	}
-	// Custom commands use the same fail-closed backend session proof as built-in
-	// runtimes. In particular, a pinned custom OpenCode command may use ACP, but
-	// its backend sends no prompt until session/load returns the exact prior ID.
+	// Only custom OpenCode has a pinned recovery transport that proves session
+	// identity before prompt delivery. Other custom commands may check identity
+	// only after reading the prompt or executing tools, so they remain refused.
+	if task.RequireSameSession && usesCustomProfileCommand && provider != "opencode" {
+		return TaskResult{}, errors.New("automatic recovery cannot verify same-session resume with a custom runtime command")
+	}
 	// Fork: pick the subscription account before anything reads the resume
 	// pointer, so a task moving accounts builds a cold prompt (account_pool_fork.go).
 	taskAccount := d.selectTaskAccount(provider, &task, usesCustomProfileCommand, taskLog)

@@ -110,4 +110,36 @@ func TestRunTaskSameSessionRetryRejectsUnverifiedTransport(t *testing.T) {
 		!strings.Contains(err.Error(), "cannot guarantee same-session resume for claude") {
 		t.Fatalf("unverified transport was not rejected before preparation: %v", err)
 	}
+
+	root := t.TempDir()
+	fakeCursor := filepath.Join(root, "custom-cursor")
+	launched := filepath.Join(root, "launched")
+	writeTestExecutable(t, fakeCursor, []byte("#!/bin/sh\ntouch \"$CURSOR_LAUNCHED\"\n"))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	d := &Daemon{
+		client: NewClient(server.URL), logger: slog.Default(),
+		workspaces: make(map[string]*workspaceState), activeEnvRoots: make(map[string]int),
+		runtimeIndex: map[string]Runtime{
+			"rt-custom-cursor": {ID: "rt-custom-cursor", Provider: "cursor", ProfileID: "profile-custom-cursor"},
+		},
+		profileLaunchSpecs: map[string]profileLaunchSpec{
+			"profile-custom-cursor": {path: fakeCursor},
+		},
+		cfg: Config{WorkspacesRoot: t.TempDir(), ServerBaseURL: server.URL},
+	}
+	customTask := Task{
+		ID: "custom-cursor-retry", WorkspaceID: "custom-cursor-workspace", RuntimeID: "rt-custom-cursor",
+		AgentID: "custom-cursor-agent", Agent: &AgentData{ID: "custom-cursor-agent", CustomEnv: map[string]string{"CURSOR_LAUNCHED": launched}},
+		PriorSessionID: "original-session", RequireSameSession: true,
+	}
+	if _, err := d.runTask(context.Background(), customTask, "cursor", 0, slog.Default()); err == nil ||
+		!strings.Contains(err.Error(), "automatic recovery cannot verify same-session resume with a custom runtime command") {
+		t.Fatalf("custom Cursor recovery was not refused before launch: %v", err)
+	}
+	if _, err := os.Stat(launched); !os.IsNotExist(err) {
+		t.Fatalf("custom Cursor recovery launched before session proof: %v", err)
+	}
 }
