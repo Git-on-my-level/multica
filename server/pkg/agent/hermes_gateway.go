@@ -7,20 +7,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
 
-// StartHermesTaskGateway owns the foreground gateway for a Windows task home.
-// ACP's detached auto-start requires breakaway, which would let tool processes
-// escape our kill-on-close job. A foreground owner needs no such exception.
+// StartHermesTaskGateway owns the foreground gateway for an isolated Hermes
+// task home (Hermes >= 0.22). Owning the gateway in-tree avoids detached
+// --idle-exit daemons (which outlive the task's ephemeral TMPDIR on Unix and
+// require job breakaway on Windows) and guarantees teardown completes before
+// the daemon deletes the task temp dir or hands the home to a later task.
 // The caller must first retire any previous owner with StopHermesTaskGateway.
 func StartHermesTaskGateway(ctx context.Context, cfg Config, home string) (func(), error) {
 	version, err := parseSemver(cfg.CLIVersion)
-	if runtime.GOOS != "windows" || home == "" || cfg.Env["HERMES_HOME"] != home ||
+	if home == "" || cfg.Env["HERMES_HOME"] != home ||
 		err != nil || version.lessThan(semver{Minor: 22}) {
 		return func() {}, nil
 	}
@@ -33,9 +34,9 @@ func startHermesTaskGateway(ctx context.Context, cfg Config, home string, reserv
 	hideAgentWindow(cmd)
 	cmd.Env = buildEnv(cfg.Env)
 	cmd.Env = append(cmd.Env, "HERMES_DISABLE_LAZY_INSTALLS=1", "PYTHONIOENCODING=utf-8", "HERMES_GATEWAY_DETACHED=1")
-	cmd.WaitDelay = 2 * time.Second
+	cmd.WaitDelay = hermesGatewayWaitDelay()
 	cmd.Cancel = func() error {
-		signalProcessGroup(cmd, syscall.SIGKILL)
+		signalProcessGroup(cmd, hermesGatewayCancelSignal())
 		return nil
 	}
 	// Keep gateway output out of ACP's protocol and avoid retaining unredacted
@@ -53,7 +54,19 @@ func startHermesTaskGateway(ctx context.Context, cfg Config, home string, reserv
 		close(done)
 	}()
 	var once sync.Once
-	stop := func() { once.Do(func() { cancel(); <-done }) }
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			timer := time.NewTimer(hermesGatewayWaitDelay())
+			defer timer.Stop()
+			select {
+			case <-done:
+			case <-timer.C:
+				signalProcessGroup(cmd, syscall.SIGKILL)
+				<-done
+			}
+		})
+	}
 	fail := func(err error) (func(), error) {
 		stop()
 		return nil, fmt.Errorf("start task Hermes gateway: %w", err)
