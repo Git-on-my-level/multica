@@ -1,0 +1,25 @@
+name: Fork Ops Scripts CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "scripts/ops/**"
+      - ".github/workflows/fork-ops-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "scripts/ops/**"
+      - ".github/workflows/fork-ops-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  ops-python-tests:
+    if: github.repository == 'Git-on-my-level/multica'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run ops sync unit tests
+        run: python3 -m unittest -v scripts/ops/test_oss_multica_upstream_sync.py
