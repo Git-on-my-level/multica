@@ -48,12 +48,3 @@ export function XMark({ className }: { className?: string }) {
     </svg>
   );
 }
-
-export function heroButtonClassName(tone: "ghost" | "solid") {
-  return cn(
-    "inline-flex items-center justify-center gap-2 rounded-(--landing-radius-action) px-5 py-3 text-body font-semibold transition-colors",
-    tone === "solid"
-      ? "bg-white text-[#0a0d12] hover:bg-white/92"
-      : "border border-white/18 bg-black/16 text-white backdrop-blur-sm hover:bg-black/24",
-  );
-}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
@@ -34,7 +35,7 @@ func TestCodexModelAdmissionFailureAndAgentUpdate(t *testing.T) {
 
 	// Codex stores the extracted turn.error.message in ExecutionResult.Error.
 	// This report follows the daemon failure endpoint through to the next claim.
-	req := withURLParam(newOwnerDaemonRequest(http.MethodPost, "/api/daemon/tasks/"+firstID+"/fail", TaskFailRequest{
+	req := withURLParam(newOwnerDaemonRequest(http.MethodPost, "/api/daemon/tasks/"+firstID+"/fail", protocol.TaskFailRequest{
 		Error:         "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.",
 		FailureReason: taskfailure.ReasonAgentUnknown.String(),
 	}), "taskId", firstID)

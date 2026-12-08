@@ -244,6 +244,10 @@ func (t ownedProcessTree) activeProcesses() (uint32, error) {
 	return info.ActiveProcesses, nil
 }
 
+// codexInitializeRetrySupported reports whether the platform can confirm a
+// reaped process tree, gating timeout retries that depend on that evidence.
+func codexInitializeRetrySupported() bool { return true }
+
 // signalProcessGroup terminates the whole owned process tree. Windows has no
 // SIGTERM/SIGKILL distinction and no process-group signalling, so the signal is
 // ignored and the Job Object is terminated; the caller's grace window still

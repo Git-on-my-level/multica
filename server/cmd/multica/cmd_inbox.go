@@ -18,7 +18,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/cli"
 )
 
-const inboxAccessNote = "Agent tasks may read and change the runtime owner's inbox only when that owner is the task's verified upstream human originator; cloud-node credentials are refused. Use --agent to read or mark the current agent's own mention inbox instead."
+const inboxAccessNote = "Agent tasks may read and change the runtime owner's inbox only when that owner is the task's verified upstream human originator. Use --agent to read or mark the current agent's own mention inbox instead."
 
 var inboxCmd = &cobra.Command{
 	Use:   "inbox",
@@ -41,7 +41,7 @@ var inboxListCmd = &cobra.Command{
 var inboxCountCmd = &cobra.Command{
 	Use:   "count",
 	Short: "Show your unread notification count",
-	Long:  "Show the unread notification count in the current workspace and every workspace you belong to. Use --agent for the current agent's own inbox; it requires an agent task token. Snoozed issues are not counted.\n\n" + inboxAccessNote,
+	Long:  "Show the unread notification count in the current workspace and in every workspace you belong to. Use --agent for the current agent's own inbox; it requires an agent task token. Snoozed issues are not counted. In an agent run, only the workspace the run belongs to is listed; the owner's other workspaces are left out.\n\n" + inboxAccessNote,
 	Args:  exactArgs(0),
 	RunE:  runInboxCount,
 }
@@ -301,6 +301,9 @@ func runInboxList(cmd *cobra.Command, _ []string) error {
 		if row.Body != nil {
 			row.Summary = strings.Join(strings.Fields(*row.Body), " ")
 		}
+		if row.IssueTitle != nil && *row.IssueTitle != "" {
+			row.Title = *row.IssueTitle
+		}
 		items = append(items, row.inboxListItem)
 	}
 
@@ -344,8 +347,11 @@ func runInboxList(cmd *cobra.Command, _ []string) error {
 
 type inboxListRow struct {
 	inboxListItem
-	Body    *string         `json:"body"`
-	Details json.RawMessage `json:"details"`
+	// IssueTitle is the linked issue's current title; Title is the snapshot
+	// written with the notification and goes stale once the issue is renamed.
+	IssueTitle *string         `json:"issue_title"`
+	Body       *string         `json:"body"`
+	Details    json.RawMessage `json:"details"`
 }
 
 // listArchivedInbox reads every page of the archive with the given filters,
