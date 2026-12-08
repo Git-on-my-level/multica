@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import { Check } from "@multica/ui/icons";
 import { Command as CommandPrimitive } from "cmdk";
+import { useCommandFrecencyStore } from "@multica/core/command-bar";
 import { cn } from "@multica/ui/lib/utils";
 import { ShortcutKeycaps } from "../common/shortcut-keycaps";
 import { HighlightText } from "./highlight-text";
@@ -18,7 +19,7 @@ export const GROUP_CLASS =
   "px-2 py-1 [&_[cmdk-group-heading]]:flex [&_[cmdk-group-heading]]:min-w-0 [&_[cmdk-group-heading]]:items-center [&_[cmdk-group-heading]]:gap-1.5 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:pt-1.5 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-caption [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-muted-foreground";
 
 export const ROW_CLASS =
-  "group/row flex min-h-[var(--issue-row-height)] cursor-default select-none items-center gap-2.5 rounded-md px-2 py-1 text-body outline-none data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-50 data-selected:bg-accent";
+  "group/row flex min-h-[var(--issue-row-height)] cursor-default select-none items-center gap-2.5 rounded-md px-2 py-1 text-body outline-none transition-[background-color,opacity] duration-100 motion-reduce:transition-none data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-50 data-selected:bg-accent";
 
 export const ROW_ICON_CLASS = "size-4 shrink-0 text-muted-foreground";
 
@@ -75,6 +76,7 @@ export function CommandRow({
       data-type="command"
       value={scope ? `command:${scope}:${command.id}` : `command:${command.id}`}
       onSelect={() => {
+        useCommandFrecencyStore.getState().recordUse(command.id);
         if (command.page) {
           palette.push({
             page: command.page,
