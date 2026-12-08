@@ -194,7 +194,7 @@ func TestOpenCodeCustomPinnedRetryRejectsAmbiguousMCPWithoutLaunch(t *testing.T)
 	bin := filepath.Join(dir, "custom-opencode")
 	launched := filepath.Join(dir, "launched")
 	writeTestExecutable(t, bin, []byte("#!/bin/sh\ntouch launched\n"))
-	backend := opencodeBackend{cfg: Config{ExecutablePath: bin, BuiltinRuntime: false, Logger: slog.Default()}}
+	backend := opencodeBackend{cfg: Config{ExecutablePath: bin, BuiltinRuntime: false, CLIVersion: "opencode v2.4.5", Logger: slog.Default()}}
 	session, err := backend.Execute(context.Background(), "do not send", ExecOptions{
 		Cwd: dir, ResumeSessionID: "ses_original", RequireSameSession: true,
 		McpConfig: []byte(`{"mcpServers":{"probe":{"command":"node","args":["server.js"]}}}`),
@@ -204,6 +204,51 @@ func TestOpenCodeCustomPinnedRetryRejectsAmbiguousMCPWithoutLaunch(t *testing.T)
 	}
 	if _, err := os.Stat(launched); !os.IsNotExist(err) {
 		t.Fatalf("ambiguous custom runtime must never launch, marker stat: %v", err)
+	}
+}
+
+func TestOpenCodeCustomProfileUsesACP(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "custom-opencode")
+	writeTestExecutable(t, bin, []byte(fakeOpencodeACPScript()))
+	logPath := filepath.Join(dir, "requests.log")
+	backend, err := New("opencode", Config{
+		ExecutablePath: bin,
+		BuiltinRuntime: false,
+		CLIVersion:     "opencode v2.4.5",
+		Logger:         slog.Default(),
+		Env:            map[string]string{"FAKE_LOG": logPath},
+	})
+	if err != nil {
+		t.Fatalf("new custom opencode backend: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session, err := backend.Execute(ctx, "run a long tool", ExecOptions{
+		Cwd:     dir,
+		Model:   "opencode/picked",
+		Timeout: 8 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	var toolUses int
+	for msg := range session.Messages {
+		if msg.Type == MessageToolUse {
+			toolUses++
+		}
+	}
+	result := <-session.Result
+	if result.Status != "completed" || toolUses != 1 {
+		t.Fatalf("result = %+v, tool uses = %d; custom OpenCode did not stream the executing tool over ACP", result, toolUses)
+	}
+	requests, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(requests), `"method":"session/new"`); got != 1 {
+		t.Fatalf("session/new count = %d, want one ACP session; requests:\n%s", got, requests)
 	}
 }
 

@@ -58,11 +58,11 @@ import (
 // group, so a group signal alone does not reach the tools.
 //
 // The run transport is kept as a fallback for everything this file cannot vouch
-// for: custom runtime profiles on ordinary turns, versions older than the ones
-// checked, agents with custom_args (they are `opencode run` flags), and anyone
-// who sets MULTICA_OPENCODE_TRANSPORT=run. A pinned recovery may probe ACP on a
-// custom command because it sends no prompt until session/load confirms the
-// exact original session ID.
+// for: versions older than the ones checked, custom commands with MCP or
+// unknown versions on ordinary turns, agents with custom_args (they are
+// `opencode run` flags), and anyone who sets MULTICA_OPENCODE_TRANSPORT=run.
+// A pinned recovery may probe ACP on a custom command because it sends no
+// prompt until session/load confirms the exact original session ID.
 
 // opencodeTransportEnv selects the OpenCode transport. "run" forces the
 // `opencode run --format json` path; anything else lets the backend choose.
@@ -106,16 +106,18 @@ func opencodeUsesACP(cfg Config, opts ExecOptions) (bool, string) {
 	if len(opts.CustomArgs) != 0 {
 		return false, "agent has custom_args for `opencode run`"
 	}
-	// A custom profile wraps a binary this package did not choose, so its
-	// version string does not establish which protocol it speaks — the same
-	// rule opencodeUsesV2Contract applies. Only a pinned recovery gets to
-	// discover ACP dynamically: executeACP requires positive session identity
-	// confirmation before it submits any owner work.
-	if !cfg.BuiltinRuntime || len(cfg.LaunchPrefix) != 0 {
-		if opts.RequireSameSession && opts.ResumeSessionID != "" {
-			return true, ""
-		}
-		return false, "custom runtime profile"
+	customCommand := !cfg.BuiltinRuntime || len(cfg.LaunchPrefix) != 0
+	// Only a pinned recovery gets to discover ACP dynamically on a custom
+	// command: executeACP requires positive session identity confirmation
+	// before it submits any owner work, regardless of the reported version.
+	if customCommand && opts.RequireSameSession && opts.ResumeSessionID != "" {
+		return true, ""
+	}
+	// A custom wrapper's version cannot establish which configuration path it
+	// honors. Keep custom MCP runs on their configured transport; built-in
+	// runtimes and custom commands without MCP can use ACP normally.
+	if customCommand && len(bytes.TrimSpace(opts.McpConfig)) != 0 {
+		return false, "custom runtime profile with MCP"
 	}
 	version, err := parseSemver(strings.TrimSpace(cfg.CLIVersion))
 	if err != nil {
@@ -305,15 +307,15 @@ func acpNameValues(v any) []map[string]any {
 }
 
 func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt string, opts ExecOptions) (*Session, error) {
-	usesV2 := opencodeUsesV2Contract(b.cfg)
+	usesV2 := OpenCodeVersionIsV2OrLater(b.cfg.CLIVersion)
 	if (!b.cfg.BuiltinRuntime || len(b.cfg.LaunchPrefix) != 0) && opts.RequireSameSession {
 		servers, err := opencodeACPMcpServers(opts.McpConfig, b.cfg)
 		if err != nil {
 			return nil, err
 		}
-		// Custom version strings cannot select between OpenCode's 1.x
-		// environment config and 2.x ACP config. Do not prove the session and
-		// then silently run its owner without the configured MCP tools.
+		// A custom wrapper's reported version need not match the OpenCode it
+		// executes. Do not prove the session dynamically and then silently run
+		// its owner with MCP sent through the wrong major's configuration path.
 		if len(servers) != 0 {
 			return nil, errors.New(customRuntimeSameSessionError)
 		}

@@ -45,10 +45,10 @@ var opencodeBlockedArgs = map[string]blockedArgMode{
 	"--dangerously-skip-permissions": blockedStandalone, // daemon manages non-interactive permission prompts
 }
 
-// opencodeBackend implements Backend for OpenCode. Built-in 1.15+ and 2.x
-// runtimes are driven over ACP (`opencode acp`, opencode_acp.go); everything
-// else spawns `opencode run --format json` and reads streaming JSON events from
-// stdout — the same pattern as Claude.
+// opencodeBackend implements Backend for OpenCode. Compatible built-in and
+// custom 1.15+ and 2.x runtimes are driven over ACP (`opencode acp`,
+// opencode_acp.go); everything else spawns `opencode run --format json` and
+// reads streaming JSON events from stdout — the same pattern as Claude.
 type opencodeBackend struct {
 	cfg Config
 	// session is per-run state, set by Execute on the copy it scans with, so
