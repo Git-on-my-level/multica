@@ -33,7 +33,10 @@ var guardedParamFields = map[string][]string{
 	"UpdateWorkspaceMcpServerParams": {"Config", "ConfigSealed"},
 }
 
-const codecHelpersFile = "internal/handler/agent_secrets.go"
+const (
+	codecHelpersFile        = "internal/handler/agent_secrets.go"
+	secretFingerprintHelper = "internal/agentsecret/fingerprint.go"
+)
 
 // paramWriterFiles may set the write parameters, in addition to the helpers.
 var paramWriterFiles = map[string]bool{
@@ -44,7 +47,7 @@ var paramWriterFiles = map[string]bool{
 }
 
 func allowedAccess(file, typeName string) bool {
-	if file == codecHelpersFile {
+	if file == codecHelpersFile || file == secretFingerprintHelper {
 		return true
 	}
 	_, isParam := guardedParamFields[typeName]

@@ -198,28 +198,38 @@ func TestWSHeartbeatFreshnessSuppressesHTTP(t *testing.T) {
 	}
 }
 
-// TestHeartbeatSkipIsSilent pins that the WS-satisfied branch of the per-runtime
-// heartbeat writes nothing to the log. It is the steady state of a healthy
-// daemon, taken once per runtime per interval, so a line here grows daemon.log
-// without bound and keeps an idle daemon writing to disk around the clock.
+// TestHeartbeatSkipIsSilent verifies that on this fork a fresh WS ack does NOT
+// suppress HTTP heartbeats (a half-open Tailscale TCP path can look freshly
+// acked while the server stops receiving frames), and that the tick completes
+// without logging the stale-WS disconnect notice when the WS ack is fresh.
 func TestHeartbeatSkipIsSilent(t *testing.T) {
-	var logs bytes.Buffer
-	d := New(Config{HeartbeatInterval: 15 * time.Second},
-		slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	var httpCalled atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalled.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
 
+	var logs bytes.Buffer
+	d := New(Config{
+		ServerBaseURL:     srv.URL,
+		HeartbeatInterval: 15 * time.Second,
+	}, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+
+	d.recordWSReceive()
 	d.recordWSHeartbeatAck("runtime-1")
 	if !d.wsHeartbeatRecentlyAcked("runtime-1") {
 		t.Fatalf("expected just-acked runtime to be fresh")
 	}
 
-	// The client is nil on purpose: a logging regression on this path is
-	// caught by the assertion below, while a behavioural regression (the
-	// branch letting the tick fall through to the HTTP call) panics here
-	// instead of quietly passing.
 	d.runHeartbeatTick(context.Background(), "runtime-1")
 
-	if logs.Len() != 0 {
-		t.Fatalf("WS-satisfied heartbeat tick must not log, got: %q", logs.String())
+	if !httpCalled.Load() {
+		t.Fatalf("fork requires HTTP heartbeat even when WS was recently acked")
+	}
+	if strings.Contains(logs.String(), "receive-silent") {
+		t.Fatalf("fresh WS heartbeat must not log stale disconnect, got: %q", logs.String())
 	}
 }
 

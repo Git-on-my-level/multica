@@ -475,15 +475,7 @@ multica issue wakeup create <issue> --until-issue-change <other-issue-id> --expi
 - Give waits an end: `--expires-in 72h` (restarts if the rule is re-enabled) or `--expires-at <RFC3339>`. With `--on-timeout wake`, an event rule runs the target once with a `wakeup.timeout` fact when the deadline passes first; the default `end` stops quietly. Recurring checks should carry an end date.
 - Members create the same rules from the issue sidebar. The parent's stage wake (see Stages in `references/sub-issues.md`) appears there as a system rule; a member may turn it off for one issue or set its instruction, which your `[WAKEUP]` block then carries.
 
-Read current state with issue get, comment list, and run inspection before
-judging business completion. Wait for a linked pull request with `--until-pr`
-(`checks`, `merged` or `conflicts`) rather than polling it from a timer. There is no separate
-CI event; when the woken run needs check details or logs, use the existing
-GitHub tools. A failed run does not imply its business goal is complete.
-Automatic retry chains are not followed by event filters; subscribe to a new run
-if needed. Once the goal is met, disable any continuous configuration. Every
-wakeup runs under ordinary execution and comment delivery rules; the one
-exception is a scheduled check that ends with `wakeup checkin`.
+Read current state with issue get, comment list, and run inspection before judging business completion. Wait for a linked pull request with `--until-pr` (`checks`, `merged` or `conflicts`) rather than polling it from a timer. There is no separate CI event; when the woken run needs check details or logs, use the existing GitHub tools. A failed run does not imply its business goal is complete. Automatic retry chains are not followed by event filters; subscribe to a new run if needed. Once the goal is met, disable any continuous configuration. Every wakeup runs under ordinary execution and comment delivery rules; the one exception is a scheduled check that ends with `wakeup checkin`.
 
 Self-trigger protection excludes the registering run and runs started by the
 same rule when their source identity is available. Your own comments and issue

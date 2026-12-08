@@ -176,9 +176,10 @@ func (s *TaskService) recoverChildAttentionParent(ctx context.Context, parentID 
 		return false, err
 	}
 	// Use existing attribution, archive, triage and runtime-overlay policy,
-	// but no pre-commit broadcast or wake. A distinct comment thread preserves
-	// this obligation behind an unrelated queued/dispatched/running parent run.
-	writer := NewTaskService(q, s.TxStarter, nil, events.New())
+	// but no pre-commit broadcast or wake. Pass nil TxStarter so enqueue runs
+	// inside the outer transaction `q` instead of opening a competing tx that
+	// deadlocks on the uncommitted comment and locked parent/agent rows.
+	writer := NewTaskService(q, nil, nil, events.New())
 	writer.FeatureFlags, writer.Composio = s.FeatureFlags, s.Composio
 	var task db.AgentTaskQueue
 	if squadID.Valid {

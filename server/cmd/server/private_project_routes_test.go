@@ -149,6 +149,7 @@ var routePrefixesNotProbed = map[string]string{
 var privateProjectRoutesNotProbed = map[string]string{
 	"GET /api/attachments/{id}/signed-download": "the signed URL is the credential, not a session; it is minted only by the attachment routes probed here",
 	"POST /api/projects/{id}/join":              "the workspace owner's way into a private project they cannot see; TestWorkspaceOwnerJoinsPrivateProject covers who may call it",
+	"POST /api/agent/inbox/{id}/read":           "requires an agent task token, not a member session; TestAgentInboxListsAndReadsOnlyItsOwnNotifications covers agent inbox isolation",
 }
 
 // privateRouteRequest shapes the probe for a route an empty request cannot
@@ -164,6 +165,12 @@ var privateProjectRouteRequests = map[string]privateRouteRequest{
 		return fmt.Sprintf(`{"label_id":%q}`, f.shared.labelID)
 	}},
 	"PUT /api/issues/{id}/metadata/{key}": {body: func(*privateRouteFixture, string) string { return `{"value":"probe"}` }},
+	"PUT /api/issues/{id}/current-state": {body: func(*privateRouteFixture, string) string {
+		return `{"state":"blocked","blocker":"probe","next_action":"probe","owner":"probe","expiry":"2026-12-01T12:00:00Z"}`
+	}},
+	"POST /api/issues/{id}/metadata/{key}/conditional-delete": {body: func(*privateRouteFixture, string) string {
+		return `{"expected_value":"probe"}`
+	}},
 	"POST /api/comments/{commentId}/sub-issues": {body: func(f *privateRouteFixture, _ string) string {
 		return fmt.Sprintf(`{"mode":"manual","capture_token":%q,"issue":{"title":"Probe sub-issue"}}`, f.captureToken())
 	}},

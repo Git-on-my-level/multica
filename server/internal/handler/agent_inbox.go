@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/inbox"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
@@ -72,7 +73,7 @@ func (h *Handler) ListAgentInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := runInboxRead(r.Context(), h, "agent_list", func(ctx context.Context, q *db.Queries) ([]db.ListInboxItemsRow, error) {
 		return q.ListInboxItems(ctx, db.ListInboxItemsParams{
-			WorkspaceID: wsUUID, RecipientType: "agent", RecipientID: agentID, HiddenProjectIds: hidden.Param(),
+			WorkspaceID: wsUUID, RecipientType: "agent", RecipientID: agentID, HiddenProjectIds: hidden.Param(), RowLimit: inbox.ActiveLimit,
 		})
 	})
 	if err != nil {
