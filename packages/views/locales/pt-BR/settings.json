@@ -577,6 +577,10 @@
       "voiceInput": {
         "label": "Entrada de voz",
         "description": "Ditar no campo de texto usado por último. Segure para falar."
+      },
+      "openThreadNav": {
+        "description": "Listar, pesquisar e navegar entre as threads de comentários da tarefa aberta.",
+        "label": "Abrir navegador de threads"
       }
     },
     "fixed": {

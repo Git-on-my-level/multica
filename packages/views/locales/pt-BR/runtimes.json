@@ -235,7 +235,12 @@
     "running_chip_one": "· {{count}} em execução",
     "running_chip_other": "· {{count}} em execução",
     "queued_chip_one": "· {{count}} na fila",
-    "queued_chip_other": "· {{count}} na fila"
+    "queued_chip_other": "· {{count}} na fila",
+    "visibility_hint_policy": {
+      "members": "Compartilhe com membros específicos além da política do operador.",
+      "private": "Limpar compartilhamentos explícitos. O acesso concedido pela política do operador continua válido."
+    },
+    "visibility_policy_peer_notice": "A política do operador permite que {{name}} aloque e execute agentes neste runtime."
   },
   "detail_page": {
     "not_found_title": "Runtime não encontrado",

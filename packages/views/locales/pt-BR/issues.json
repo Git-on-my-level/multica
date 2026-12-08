@@ -163,7 +163,8 @@
     "empty_description": "Uma tarefa é um trabalho concreto para um membro ou um agente. Atribua a um agente e ele inicia no seu runtime.",
     "break_down_with_chat": "Dividir com o chat",
     "break_down_prompt": "Quero realizar o seguinte. Pergunte o que precisar saber e depois divida em tarefas neste espaço de trabalho:\n\n",
-    "move_failed": "Falha ao mover a tarefa"
+    "move_failed": "Falha ao mover a tarefa",
+    "empty_hint": "Crie uma tarefa para começar."
   },
   "status": {
     "backlog": "Backlog",
@@ -452,10 +453,12 @@
     },
     "empty": {
       "assigned": {
-        "title": "Nenhuma tarefa atribuída"
+        "title": "Nenhuma tarefa atribuída",
+        "description": "As tarefas atribuídas aqui aparecerão nesta visualização."
       },
       "created": {
-        "title": "Nenhuma tarefa criada"
+        "title": "Nenhuma tarefa criada",
+        "description": "As tarefas criadas aqui aparecerão nesta visualização."
       }
     },
     "search_placeholder": "Buscar tarefas...",
@@ -480,7 +483,9 @@
     "empty_grouping": "Nenhuma tarefa correspondente",
     "no_value": "Sem valor",
     "ordered_by": "Quadro ordenado por {{field}}",
-    "manual_reorder_hint": "Mude para a ordenação Manual para reorganizar tarefas dentro de uma coluna."
+    "manual_reorder_hint": "Mude para a ordenação Manual para reorganizar tarefas dentro de uma coluna.",
+    "hidden_columns_label": "Colunas ocultas",
+    "show_column": "Mostrar coluna"
   },
   "peek": {
     "panel_label": "Prévia da tarefa",
@@ -656,6 +661,30 @@
       "created_for": "Criada por {{creator}} para {{requester}} · {{date}}",
       "created_at": "Criada {{time}}",
       "updated_at": "Atualizada {{time}}"
+    },
+    "pull_request_checks_failed_named": "{{failed}}/{{total}} falharam · {{names}}",
+    "pull_request_merge_has_hooks": "Possui hooks",
+    "pull_request_merge_unstable": "Instável",
+    "pull_requests_empty": "Nenhum pull request vinculado ainda. Coloque o identificador desta tarefa no nome da branch ou título do PR, ou escreva-o após Closes na descrição do PR, para vinculá-lo automaticamente.",
+    "thread_nav": {
+      "button_label_one": "Threads de comentários ({{count}})",
+      "button_label_other": "Threads de comentários ({{count}})",
+      "empty": "Nenhuma thread encontrada",
+      "filter_all": "Todas",
+      "filter_mine": "@eu",
+      "filter_resolved": "Resolvidas",
+      "filter_unresolved": "Não resolvidas",
+      "group": {
+        "earlier": "Anteriores",
+        "today": "Hoje",
+        "yesterday": "Ontem"
+      },
+      "hint_close": "fechar",
+      "hint_jump": "ir para",
+      "hint_select": "selecionar",
+      "match_count_one": "{{count}} resultado",
+      "match_count_other": "{{count}} resultados",
+      "search_placeholder": "Pesquisar threads ou autores"
     }
   },
   "timeline": {
@@ -944,7 +973,8 @@
   "filtered_empty": {
     "title": "Nenhuma tarefa corresponde a estes filtros",
     "unread_title": "Nenhuma tarefa não lida",
-    "clear_button": "Limpar filtros"
+    "clear_button": "Limpar filtros",
+    "hint": "Ajuste ou limpe os filtros para ver as tarefas nesta visualização."
   },
   "presence": {
     "viewing_one": "{{count}} visualizando",
@@ -1018,7 +1048,9 @@
     "more_runs_one": "Mostrar mais {{count}}",
     "more_runs_other": "Mostrar mais {{count}}",
     "queued_count_one": "{{count}} na fila",
-    "queued_count_other": "{{count}} na fila"
+    "queued_count_other": "{{count}} na fila",
+    "hide_past": "Ocultar execuções anteriores ({{count}})",
+    "show_past": "Mostrar execuções anteriores ({{count}})"
   },
   "runs_timeline": {
     "title": "Execuções",
@@ -1154,7 +1186,8 @@
       "assignee_not_allowed": "Não pode ser atribuída a este responsável",
       "properties_too_large": "As propriedades personalizadas excederiam o limite de tamanho",
       "write_failed": "Não foi possível salvar esta tarefa"
-    }
+    },
+    "delete_dialog_warning": "Qualquer membro do espaço de trabalho pode excluir tarefas."
   },
   "card": {
     "update_failed": "Falha ao atualizar a tarefa",
@@ -1283,7 +1316,39 @@
     "variant_my_any": "Qualquer relação",
     "variant_my_assigned": "Atribuídas a mim",
     "variant_my_created": "Criadas por mim",
-    "variant_my_involved": "Trabalho dos meus agentes"
+    "variant_my_involved": "Trabalho dos meus agentes",
+    "add_filter": "Adicionar filtro",
+    "cancel": "Cancelar",
+    "create": "Criar visualização",
+    "custom_property": "Propriedade personalizada",
+    "default_hint": "Como os membros veem esta visualização inicialmente; cada pessoa pode ajustar para si depois",
+    "display_defaults": "Exibição padrão",
+    "edit_title": "Editar visualização",
+    "filters_label": "Filtros",
+    "hint_my_any": "Baseada em Minhas tarefas · Todas",
+    "hint_my_assigned": "Baseada em Minhas tarefas · Atribuídas",
+    "hint_my_created": "Baseada em Minhas tarefas · Criadas",
+    "hint_my_involved": "Baseada em Minhas tarefas · Envolvidas",
+    "hint_project": "Baseada no projeto \"{{title}}\", disponível apenas na página desse projeto",
+    "hint_project_agents": "Baseada nas tarefas do projeto \"{{title}}\" atribuídas a agentes, disponível apenas na página desse projeto",
+    "hint_project_members": "Baseada nas tarefas do projeto \"{{title}}\" atribuídas a membros, disponível apenas na página desse projeto",
+    "hint_workspace": "Baseada em todas as tarefas do espaço de trabalho",
+    "hint_workspace_agents": "Baseada nas tarefas do espaço de trabalho atribuídas a agentes",
+    "hint_workspace_members": "Baseada nas tarefas do espaço de trabalho atribuídas a membros",
+    "layout_label": "Layout",
+    "my_private_note": "Visualizações de Minhas tarefas são visíveis apenas para você",
+    "name_label": "Nome",
+    "name_placeholder": "ex.: Precisa de revisão",
+    "name_required": "Informe um nome para a visualização",
+    "title": "Salvar como visualização",
+    "toast_conflict": "Outra pessoa editou esta visualização — reabra e tente novamente",
+    "toast_created": "Visualização criada",
+    "toast_failed": "Falha ao criar visualização",
+    "toast_updated": "Visualização atualizada",
+    "update": "Salvar alterações",
+    "visibility_label": "Visibilidade",
+    "visibility_private": "Visível apenas para mim",
+    "visibility_workspace": "Visível para membros do espaço de trabalho"
   },
   "plugins": {
     "panels": "Plugins",
@@ -2239,5 +2304,64 @@
     "project_updated": "Projeto atualizado",
     "issue_moved": "Tarefa movida",
     "issue_updated": "Tarefa atualizada"
+  },
+  "usage_detail": {
+    "by_agent": "Por agente",
+    "by_agent_total": "Total {{cost}}",
+    "col_cache_read": "Cache L",
+    "col_cache_write": "Cache E",
+    "col_cost": "Custo",
+    "col_duration": "Duração",
+    "col_input": "Ent.",
+    "col_model": "Modelo",
+    "col_output": "Saída",
+    "col_run": "Execução",
+    "col_tokens": "Tokens",
+    "empty": "Nenhuma execução nesta tarefa registrou uso de tokens ainda.",
+    "kpi_cache": "Economia de cache",
+    "kpi_cache_hint": "{{pct}}% de acerto · {{reads}} lidos",
+    "kpi_cost": "Custo",
+    "kpi_cost_hint_one": "{{count}} execução com falha representa {{pct}}%",
+    "kpi_cost_hint_other": "{{count}} execuções com falha representam {{pct}}%",
+    "kpi_tokens": "Tokens",
+    "kpi_tokens_hint": "{{input}} ent. · {{output}} saída",
+    "note_estimate": "O custo é estimado com base nas tarifas publicadas do modelo, exceto quando o provedor informou seu próprio valor.",
+    "note_unmapped": "Sem preço cadastrado para {{models}}; seus tokens são contabilizados, mas o custo não.",
+    "note_unpriced_one": "{{count}} execução não tem uso registrado e não entra no total.",
+    "note_unpriced_other": "{{count}} execuções não têm uso registrado e não entram no total.",
+    "subtitle_one": "{{identifier}} · {{count}} execução",
+    "subtitle_other": "{{identifier}} · {{count}} execuções",
+    "title": "Detalhamento de uso",
+    "total": "Total"
+  },
+  "view_bar": {
+    "builtin_tag": "Integrada",
+    "context_edit": "Editar visualização",
+    "context_pin": "Fixar na barra lateral",
+    "context_unpin": "Desafixar da barra lateral",
+    "delete": "Excluir",
+    "delete_description": "\"{{name}}\" será excluída para todas as pessoas que podem vê-la",
+    "delete_title": "Excluir visualização?",
+    "drag_handle": "Arraste para reordenar",
+    "manage_hint": "A ordem e a visibilidade afetam apenas você",
+    "manage_title": "Gerenciar visualizações",
+    "menu_label": "Visualizações",
+    "menu_manage": "Gerenciar visualizações",
+    "menu_new": "Nova visualização",
+    "more_label": "Mais visualizações",
+    "row_hide": "Ocultar da barra",
+    "row_menu": "Mais ações",
+    "row_show": "Mostrar na barra",
+    "toast_deleted": "Visualização excluída",
+    "visible_toggle": "Mostrar na barra de visualizações"
+  },
+  "view_selector": {
+    "edit": "Editar visualização",
+    "empty": "Nenhuma visualização salva ainda",
+    "exit": "Sair da visualização",
+    "private_group": "Privadas",
+    "shared_group": "Compartilhadas com o espaço de trabalho",
+    "trigger": "Visualizações",
+    "unavailable": "Esta visualização não está mais disponível"
   }
 }

@@ -339,7 +339,7 @@ describe("fork Desktop release policy", () => {
       resolve(repoRoot, ".github", "workflows", "release.yml"),
       "utf-8",
     );
-    const macGuide = readFileSync(resolve(repoRoot, "apps", "desktop", "MACOS_RELEASE.md"), "utf-8");
+    const macGuide = readFileSync(resolve(import.meta.dirname, "..", "MACOS_RELEASE.md"), "utf-8");
 
     // Keep upstream's Linux/Windows desktop job; do not let CI publish
     // signed macOS artifacts from this fork.
