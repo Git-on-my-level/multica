@@ -316,6 +316,38 @@ class MulticaUpstreamSyncTest(unittest.TestCase):
                 self.assertIn("480_foo.up.sql", sent[-1])
                 self.assertIn("do NOT squash", sent[-1])
 
+    def test_delegation_waits_out_gateway_draining_without_burning_attempts(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            calls = {"n": 0}
+            sleeps: list[float] = []
+            merged = {"ok": False}
+
+            def handle(args, cwd):
+                if args[:2] == ["git", "merge"] and "--no-ff" in args:
+                    return sync_module.Result(1, "", "CONFLICT")
+                if args[:3] == ["git", "status", "--porcelain"]:
+                    return sync_module.Result(0)
+                if args[:3] == ["git", "rev-parse", "--verify"]:
+                    return sync_module.Result(1)
+                if args[:3] == ["git", "merge-base", "--is-ancestor"]:
+                    if args[3] == UPSTREAM_SHA:
+                        return sync_module.Result(0 if merged["ok"] else 1)
+                    return sync_module.Result(0)
+                if args[0] == "env":
+                    calls["n"] += 1
+                    if calls["n"] < 3:
+                        return sync_module.Result(1, "Gateway draining: service_draining", "")
+                    merged["ok"] = True
+                    return sync_module.Result(0, "merged cleanly")
+                return sync_module.Result(0)
+
+            engine = make_sync(tmp, FakeRunner(handle), max_delegation_attempts=1)
+            engine.sleeper = lambda sec: sleeps.append(sec)
+            engine.merge_upstream()
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(sleeps, [20, 20])
+
 
 if __name__ == "__main__":
     unittest.main()
