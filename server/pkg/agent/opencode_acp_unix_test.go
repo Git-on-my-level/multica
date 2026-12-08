@@ -194,7 +194,7 @@ func TestOpenCodeCustomPinnedRetryRejectsAmbiguousMCPWithoutLaunch(t *testing.T)
 	bin := filepath.Join(dir, "custom-opencode")
 	launched := filepath.Join(dir, "launched")
 	writeTestExecutable(t, bin, []byte("#!/bin/sh\ntouch launched\n"))
-	backend := opencodeBackend{cfg: Config{ExecutablePath: bin, BuiltinRuntime: false, Logger: slog.Default()}}
+	backend := opencodeBackend{cfg: Config{ExecutablePath: bin, BuiltinRuntime: false, CLIVersion: "opencode v2.4.5", Logger: slog.Default()}}
 	session, err := backend.Execute(context.Background(), "do not send", ExecOptions{
 		Cwd: dir, ResumeSessionID: "ses_original", RequireSameSession: true,
 		McpConfig: []byte(`{"mcpServers":{"probe":{"command":"node","args":["server.js"]}}}`),
@@ -226,10 +226,9 @@ func TestOpenCodeCustomProfileUsesACP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	session, err := backend.Execute(ctx, "run a long tool", ExecOptions{
-		Cwd:       dir,
-		Model:     "opencode/picked",
-		McpConfig: []byte(`{"mcpServers":{"probe":{"command":"node","args":["server.js"]}}}`),
-		Timeout:   8 * time.Second,
+		Cwd:     dir,
+		Model:   "opencode/picked",
+		Timeout: 8 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("execute: %v", err)
@@ -248,8 +247,8 @@ func TestOpenCodeCustomProfileUsesACP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(requests), `"name":"probe"`) {
-		t.Fatalf("2.x custom profile did not receive MCP through session/new:\n%s", requests)
+	if got := strings.Count(string(requests), `"method":"session/new"`); got != 1 {
+		t.Fatalf("session/new count = %d, want one ACP session; requests:\n%s", got, requests)
 	}
 }
 
