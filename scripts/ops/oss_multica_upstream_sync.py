@@ -548,7 +548,7 @@ Follow FORK.md strictly:
 - Never re-enable 9012/415 workspace_event capture triggers.
 - Delete superseded fork files/tests only when upstream fully replaced them and tests prove fork behavior remains.
 - If SQL queries or migrations changed and `go` is installed, run `make sqlc` and include generated updates; never hand-edit generated models.go.
-- Run `bash scripts/install-fork.test.sh && bash scripts/selfhost-fork-env.test.sh` (and targeted Go/TS checks where available).
+- Run `bash scripts/install-fork.test.sh && bash scripts/selfhost-fork-env.test.sh` and focused `go build` / single-package checks only. Do NOT run the full `go test ./...` or `pnpm typecheck` suite locally on this 7 GB VM (it can OOM-kill the gateway); let GitHub Actions CI run the full suite.
 - Complete the merge as a real merge commit (do NOT abort or squash) so both {self.receipt.fork_main_sha[:10]} and {self.receipt.upstream_sha[:10]} are ancestors of HEAD, leaving a clean working tree."""
         self._delegate_with_retries(
             base_prompt=prompt,
@@ -572,7 +572,7 @@ Follow FORK.md strictly:
                     f"committed merge.\n\n{base_prompt}"
                 )
             started = self.monotonic()
-            result = self._run_hermes_once(prompt, f"{heading} attempt {attempt}/{attempts}")
+            result = self._run_hermes_with_drain_wait(prompt, f"{heading} attempt {attempt}/{attempts}")
             error = self._verify_delegation_result(result)
             if error is None:
                 return
@@ -612,6 +612,19 @@ Follow FORK.md strictly:
         except SyncError as exc:
             return str(exc)
         return None
+
+    def _run_hermes_with_drain_wait(self, prompt: str, heading: str) -> Result:
+        """Wait out transient hermes-gateway draining without burning retry attempts."""
+        max_waits = 18  # 18 * 20s = 6 min (> hermes-gateway TimeoutStopSec=240s)
+        for wait_idx in range(max_waits + 1):
+            result = self._run_hermes_once(prompt, heading)
+            if not _is_gateway_draining(result) or wait_idx == max_waits:
+                return result
+            delay = min(20, self.remaining_seconds())
+            if delay <= 0:
+                return result
+            self.sleeper(delay)
+        return result  # pragma: no cover
 
     def _run_hermes_once(self, prompt: str, heading: str) -> Result:
         isolated = self.delegation_command(prompt, yolo=True)
@@ -680,7 +693,7 @@ Follow FORK.md strictly:
         self.assert_merged_candidate()
         assert self.receipt.fork_main_sha
         added = self.git(
-            "diff", "--name-only", "--diff-filter=A",
+            "diff", "--name-only", "--diff-filter=AR",
             f"{self.receipt.fork_main_sha}..HEAD", "--", "server/migrations/",
             cwd=self.candidate, check=False,
         )
@@ -813,6 +826,11 @@ Failed CI log excerpt:
                 "CI-fix delegation modified protected qualification gates: " + ", ".join(touched_gates)
             )
         return True
+
+
+def _is_gateway_draining(result: Result) -> bool:
+    output = f"{result.stdout}\n{result.stderr}".lower()
+    return result.returncode != 0 and ("gateway draining" in output or "service_draining" in output)
 
 
 def _unsupported_yolo(result: Result) -> bool:
