@@ -2,6 +2,7 @@
 
 import type { ReactNode } from "react";
 import { SidebarProvider } from "@multica/ui/components/ui/sidebar";
+import { WorkspaceTrialNotices } from "../billing/trial-notices";
 import { AppearanceSync } from "../common/appearance-sync";
 import { ModalRegistry } from "../modals/registry";
 import { SourceBackfillModal } from "../onboarding";
@@ -14,6 +15,7 @@ import { NavigationProgress } from "./navigation-progress";
 import { ShellRouteDataPrefetch } from "./route-data-prefetch";
 import { SpacePanel } from "./space-panel";
 import { WorkspacePresencePrefetch } from "./workspace-presence-prefetch";
+import { AppShellSkeleton } from "./workspace-loader";
 import { GlobalShortcuts } from "./global-shortcuts";
 
 interface DashboardLayoutProps {
@@ -49,9 +51,13 @@ export function DashboardLayout({
       <AppearanceSync />
       <DashboardGuard
         loadingFallback={
-          <div className="flex h-svh items-center justify-center">
-            {loadingIndicator}
-          </div>
+          loadingIndicator ? (
+            <div className="flex h-svh items-center justify-center">
+              {loadingIndicator}
+            </div>
+          ) : (
+            <AppShellSkeleton />
+          )
         }
       >
         {/* Fills the screen with its content inside the safe area, so the
@@ -71,6 +77,7 @@ export function DashboardLayout({
               <div className="flex min-w-0 flex-1 flex-col">
                 <AppShellCard>
                   <NavigationProgress />
+                  <WorkspaceTrialNotices />
                   {children}
                   <ModalRegistry />
                   <SourceBackfillModal />

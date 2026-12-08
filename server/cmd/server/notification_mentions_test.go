@@ -7,6 +7,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/handler"
+	"github.com/multica-ai/multica/server/internal/inbox"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -122,7 +123,7 @@ func TestNotification_NoWakeAgentMentionCreatesAgentInboxItem(t *testing.T) {
 		},
 	})
 	items, err := queries.ListInboxItems(context.Background(), db.ListInboxItemsParams{
-		WorkspaceID: util.MustParseUUID(testWorkspaceID), RecipientType: "agent", RecipientID: util.MustParseUUID(agentID),
+		WorkspaceID: util.MustParseUUID(testWorkspaceID), RecipientType: "agent", RecipientID: util.MustParseUUID(agentID), RowLimit: inbox.ActiveLimit,
 	})
 	if err != nil {
 		t.Fatal(err)

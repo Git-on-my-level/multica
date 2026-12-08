@@ -1,4 +1,4 @@
-import { app, ipcMain, BrowserWindow, shell, dialog, type MessageBoxOptions } from "electron";
+import { app, ipcMain, BrowserWindow, shell, dialog, net, type MessageBoxOptions } from "electron";
 import { execFile } from "child_process";
 import {
   readFile,
@@ -26,6 +26,8 @@ import { ensureManagedCli, managedCliPath } from "./cli-bootstrap";
 import { decideVersionAction } from "./version-decision";
 import { createDaemonQuitHandler } from "./daemon-quit";
 import { quitConfirmationOptions, quitFailureOptions } from "./daemon-quit-dialogs";
+import { getEffectiveDialogLocale } from "./dialog-locale";
+import { getDaemonErrorCopy } from "./daemon-manager-copy";
 import {
   prepareDaemonForInstall,
   type DaemonInstallPrep,
@@ -96,6 +98,7 @@ let logTailOwner: Electron.WebContents | null = null;
 let currentState: DaemonStatus["state"] = "installing_cli";
 let getMainWindow: () => BrowserWindow | null = () => null;
 let getStatusWindows: () => readonly BrowserWindow[] = () => [];
+let onDaemonStatusChange: ((status: DaemonStatus) => void) | null = null;
 let statusPollInProgress = false;
 let cachedCliBinary: string | null | undefined = undefined;
 let cliResolvePromise: Promise<string | null> | null = null;
@@ -111,7 +114,13 @@ let activeProfile: ActiveProfile | null = null;
 let desiredDaemonRunning = false;
 // Non-null while the Windows updater owns daemon shutdown and installation.
 let desiredRunningBeforeUpdateStop: boolean | null = null;
-const UPDATE_IN_PROGRESS = { success: false, error: "An update is being installed. Try again shortly." };
+function currentLanguage(): string {
+  return getEffectiveDialogLocale(() => app.getPreferredSystemLanguages()[0] ?? "en");
+}
+
+function updateInProgressResult(): { success: false; error: string } {
+  return { success: false, error: getDaemonErrorCopy(currentLanguage()).updateInProgress };
+}
 let quitting = false;
 // Renderer recreation must not undo a failed-quit cancellation. Keep this
 // process-local until an explicit start/restart, without changing preferences.
@@ -180,6 +189,7 @@ function urlsMatch(a: string, b: string): boolean {
 }
 
 function sendStatus(status: DaemonStatus): void {
+  onDaemonStatusChange?.(status);
   // One daemon serves every main window, and each shows its status.
   for (const win of getStatusWindows()) {
     if (!win.isDestroyed()) win.webContents.send("daemon:status", status);
@@ -198,6 +208,7 @@ interface HealthPayload {
   server_url?: string;
   cli_version?: string;
   active_task_count?: number;
+  running_task_count?: number;
   agents?: string[];
   workspaces?: unknown[];
 }
@@ -264,7 +275,7 @@ async function probeTokenValidity(profile: string): Promise<AuthProbeResult> {
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4_000);
-    const res = await fetch(`${targetApiBaseUrl.replace(/\/+$/, "")}/api/me`, {
+    const res = await net.fetch(`${targetApiBaseUrl.replace(/\/+$/, "")}/api/me`, {
       headers: { Authorization: `Bearer ${token}` },
       signal: controller.signal,
     });
@@ -456,6 +467,18 @@ async function fetchHealth(): Promise<DaemonStatus> {
     workspaceCount: Array.isArray(data.workspaces)
       ? data.workspaces.length
       : 0,
+    activeTaskCount:
+      typeof data.active_task_count === "number" &&
+      Number.isFinite(data.active_task_count) &&
+      data.active_task_count >= 0
+        ? Math.floor(data.active_task_count)
+        : 0,
+    runningTaskCount:
+      typeof data.running_task_count === "number" &&
+      Number.isFinite(data.running_task_count) &&
+      data.running_task_count >= 0
+        ? Math.floor(data.running_task_count)
+        : 0,
     profile: active.name,
     serverUrl: data.server_url,
     externallyManaged,
@@ -705,7 +728,7 @@ async function mintPat(jwt: string): Promise<string> {
     throw new Error("mint PAT: target API URL not set");
   }
   const url = `${targetApiBaseUrl.replace(/\/+$/, "")}/api/tokens`;
-  const res = await fetch(url, {
+  const res = await net.fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -888,7 +911,7 @@ async function reauthenticate(
     return {
       ok: false,
       reason: "transient",
-      message: restart.error ?? "failed to restart daemon",
+      message: restart.error ?? getDaemonErrorCopy(currentLanguage()).failedToRestartDaemon,
     };
   }
   return { ok: true };
@@ -997,14 +1020,14 @@ function scheduleStatusRefresh(): void {
 async function startDaemon(
   recoveryProfile?: ActiveProfile,
 ): Promise<{ success: boolean; error?: string }> {
-  if (desiredRunningBeforeUpdateStop !== null) return UPDATE_IN_PROGRESS;
-  if (quitting) return { success: false, error: "Application is quitting" };
+  if (desiredRunningBeforeUpdateStop !== null) return updateInProgressResult();
+  if (quitting) return { success: false, error: getDaemonErrorCopy(currentLanguage()).appQuitting };
   const bin = await resolveCliBinary();
-  if (!bin) return { success: false, error: "multica CLI is not installed" };
+  if (!bin) return { success: false, error: getDaemonErrorCopy(currentLanguage()).cliNotInstalled };
 
   const active = await ensureActiveProfile();
   if (!active) {
-    return { success: false, error: "Waiting for the service address" };
+    return { success: false, error: getDaemonErrorCopy(currentLanguage()).waitingServiceAddress };
   }
   if (
     recoveryProfile &&
@@ -1015,7 +1038,7 @@ async function startDaemon(
       current: active,
     })
   ) {
-    return { success: false, error: "Daemon recovery was superseded" };
+    return { success: false, error: getDaemonErrorCopy(currentLanguage()).recoverySuperseded };
   }
   const existing = await fetchProfileHealth(active);
   if (daemonStatusAlive(existing?.status)) {
@@ -1038,11 +1061,11 @@ async function startDaemon(
       current: active,
     })
   ) {
-    return { success: false, error: "Daemon recovery was superseded" };
+    return { success: false, error: getDaemonErrorCopy(currentLanguage()).recoverySuperseded };
   }
 
-  if (desiredRunningBeforeUpdateStop !== null) return UPDATE_IN_PROGRESS;
-  if (quitting) return { success: false, error: "Application is quitting" };
+  if (desiredRunningBeforeUpdateStop !== null) return updateInProgressResult();
+  if (quitting) return { success: false, error: getDaemonErrorCopy(currentLanguage()).appQuitting };
   if (recoveryProfile) recoveryPolicy.recordRecoveryAttempt(Date.now());
   currentState = "starting";
   // Begin a fresh auth-probe window for this attempt.
@@ -1107,7 +1130,7 @@ async function stopDaemon(
   if (await lifecycleBlockedByForeignDaemon()) return { success: true };
 
   const bin = await resolveCliBinary();
-  if (!bin) return { success: false, error: "multica CLI is not installed" };
+  if (!bin) return { success: false, error: getDaemonErrorCopy(currentLanguage()).cliNotInstalled };
 
   const active = await ensureActiveProfile();
   if (!active) return { success: true };
@@ -1136,8 +1159,8 @@ async function stopDaemon(
 }
 
 async function restartDaemon(): Promise<{ success: boolean; error?: string }> {
-  if (desiredRunningBeforeUpdateStop !== null) return UPDATE_IN_PROGRESS;
-  if (quitting) return { success: false, error: "Application is quitting" };
+  if (desiredRunningBeforeUpdateStop !== null) return updateInProgressResult();
+  if (quitting) return { success: false, error: getDaemonErrorCopy(currentLanguage()).appQuitting };
   // Same central, live-preflighted guard as stopDaemon: we can neither stop nor
   // start a daemon we don't manage, so don't try (user-switch, reauth,
   // first-workspace, and any future restart caller all route through here).
@@ -1456,6 +1479,17 @@ export function resumeDaemonAfterAbortedUpdateInstall(): void {
   startPolling();
 }
 
+export interface SetupDaemonManagerOptions {
+  onStatusChange?: (status: DaemonStatus) => void;
+}
+
+export interface DaemonManagerController {
+  start: () => Promise<{ success: boolean; error?: string }>;
+  stop: () => Promise<{ success: boolean; error?: string }>;
+  restart: () => Promise<{ success: boolean; error?: string }>;
+  getStatus: () => Promise<DaemonStatus>;
+}
+
 /**
  * `windowGetter` is the main window that hosts dialogs and progress;
  * `statusWindowsGetter` lists every main window that shows daemon status.
@@ -1466,9 +1500,32 @@ export function setupDaemonManager(
     const window = windowGetter();
     return window ? [window] : [];
   },
-): void {
+  options: SetupDaemonManagerOptions = {},
+): DaemonManagerController {
   getMainWindow = windowGetter;
   getStatusWindows = statusWindowsGetter;
+  onDaemonStatusChange = options.onStatusChange ?? null;
+
+  const requestStart = () => {
+    if (desiredRunningBeforeUpdateStop !== null) return Promise.resolve(updateInProgressResult());
+    externalDaemonObserved = false;
+    setDesiredDaemonRunning(true, true);
+    return lifecycleOperations.runForeground(() => startDaemon());
+  };
+  const requestStop = () => {
+    if (desiredRunningBeforeUpdateStop !== null) {
+      desiredRunningBeforeUpdateStop = false;
+      return Promise.resolve({ success: true });
+    }
+    setDesiredDaemonRunning(false, true);
+    return lifecycleOperations.runForeground(() => stopDaemon());
+  };
+  const requestRestart = () => {
+    if (desiredRunningBeforeUpdateStop !== null) return Promise.resolve(updateInProgressResult());
+    externalDaemonObserved = false;
+    setDesiredDaemonRunning(true, true);
+    return lifecycleOperations.runForeground(() => restartDaemon());
+  };
 
   ipcMain.handle("daemon:set-target-api-url", async (_e, url: string) => {
     const normalized = url || null;
@@ -1480,26 +1537,9 @@ export function setupDaemonManager(
       await pollOnce();
     }
   });
-  ipcMain.handle("daemon:start", () => {
-    if (desiredRunningBeforeUpdateStop !== null) return UPDATE_IN_PROGRESS;
-    externalDaemonObserved = false;
-    setDesiredDaemonRunning(true, true);
-    return lifecycleOperations.runForeground(() => startDaemon());
-  });
-  ipcMain.handle("daemon:stop", () => {
-    if (desiredRunningBeforeUpdateStop !== null) {
-      desiredRunningBeforeUpdateStop = false;
-      return { success: true };
-    }
-    setDesiredDaemonRunning(false, true);
-    return lifecycleOperations.runForeground(() => stopDaemon());
-  });
-  ipcMain.handle("daemon:restart", () => {
-    if (desiredRunningBeforeUpdateStop !== null) return UPDATE_IN_PROGRESS;
-    externalDaemonObserved = false;
-    setDesiredDaemonRunning(true, true);
-    return lifecycleOperations.runForeground(() => restartDaemon());
-  });
+  ipcMain.handle("daemon:start", requestStart);
+  ipcMain.handle("daemon:stop", requestStop);
+  ipcMain.handle("daemon:restart", requestRestart);
   ipcMain.handle("daemon:get-status", () => fetchHealth());
   ipcMain.handle("daemon:probe-runtimes", () => probeLocalRuntimes());
   ipcMain.handle("daemon:focus-environment", (_e, key: unknown) => focusEnvironment(key));
@@ -1600,7 +1640,7 @@ export function setupDaemonManager(
     const active = await ensureActiveProfile();
     const logPath = active ? profileLogPath(active.name) : null;
     if (!logPath || !existsSync(logPath)) {
-      return { success: false, error: "Log file not found yet" };
+      return { success: false, error: getDaemonErrorCopy(currentLanguage()).logFileNotFound };
     }
     // shell.openPath returns "" on success, error string on failure.
     const error = await shell.openPath(logPath);
@@ -1614,7 +1654,6 @@ export function setupDaemonManager(
   void lifecycleOperations.runBackground(() => bootstrapCli());
 
   let desiredBeforeQuit = false;
-  const language = app.getPreferredSystemLanguages()[0] ?? "en";
   let hiddenQuitWindows: BrowserWindow[] = [];
   const hideQuitWindows = () => {
     hiddenQuitWindows = BrowserWindow.getAllWindows().filter((window) =>
@@ -1664,12 +1703,12 @@ export function setupDaemonManager(
       if (!healthy && !busy) {
         busy = !await daemonProcessIsConfirmedAbsent(active.name);
       }
-      if (busy && (await show(quitConfirmationOptions(language, activeRuns))).response !== 1) return false;
+      if (busy && (await show(quitConfirmationOptions(currentLanguage(), activeRuns))).response !== 1) return false;
       // Reuse the lifecycle queue: an earlier start must finish before stop.
       // Do not queue behind an unresolved CLI installation during quit.
       if (!cachedCliBinary) {
         if (!healthy && await daemonProcessIsConfirmedAbsent(active.name)) return true;
-        throw new Error("Multica CLI is not available");
+        throw new Error(getDaemonErrorCopy(currentLanguage()).cliNotAvailable);
       }
       const window = getMainWindow();
       window?.setProgressBar(2);
@@ -1677,7 +1716,7 @@ export function setupDaemonManager(
       hideQuitWindows();
       try {
         const result = await lifecycleOperations.runForeground(() => stopDaemon({ force: true }));
-        if (!result.success) throw new Error(result.error ?? "Could not stop the daemon");
+        if (!result.success) throw new Error(result.error ?? getDaemonErrorCopy(currentLanguage()).couldNotStopDaemon);
       } finally {
         if (window && !window.isDestroyed()) window.setProgressBar(-1);
       }
@@ -1690,7 +1729,7 @@ export function setupDaemonManager(
       const health = active ? await fetchProfileHealth(active) : null;
       const daemonStopped = Boolean(active && !daemonStatusAlive(health?.status)
         && await daemonProcessIsConfirmedAbsent(active.name));
-      return (await show(quitFailureOptions(language, daemonStopped))).response === 1;
+      return (await show(quitFailureOptions(currentLanguage(), daemonStopped))).response === 1;
     },
     quit: () => { stopLogTail(); app.quit(); },
   });
@@ -1705,4 +1744,11 @@ export function setupDaemonManager(
     }
     handleQuit(event);
   });
+
+  return {
+    start: requestStart,
+    stop: requestStop,
+    restart: requestRestart,
+    getStatus: fetchHealth,
+  };
 }
