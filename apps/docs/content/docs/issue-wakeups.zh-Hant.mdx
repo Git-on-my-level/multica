@@ -114,7 +114,7 @@ import { WakeupDemo } from "@/components/demos/wakeup-demo";
 
 在單條任務上，工作區成員可以關閉這條規則，或者改寫它的指令（最多 4,000 位元組），AI 代理不能改。改過之後，這條任務不再跟隨工作區預設值。
 
-工作區 owner 和 admin 在**設定 → 喚醒**裡設定預設值：是否預設開啟（預設開啟）和預設指令，預設指令留空時使用內建指令。頁面上會顯示有多少進行中的任務用了自己的設定。
+工作區 owner 和 admin 在**任務喚醒**標籤頂部的卡片裡設定預設值：是否預設開啟（預設開啟）和預設指令，預設指令留空時使用內建指令。卡片上會顯示有多少進行中的任務用了自己的設定，點開就列出這些系統規則。
 
 ## 讓 AI 代理自己安排喚醒 [#cli]
 
@@ -136,12 +136,16 @@ multica issue wakeup create OPS-56 --event comment.created \
 
 # 等任務進入審查中
 multica issue wakeup create OPS-56 --until-status in_review --instruction "檢查交付物並彙總"
+
+# 等另一個任務變更，最多等 3 天
+multica issue wakeup create OPS-56 --until-issue-change OPS-49 \
+  --expires-in 72h --on-timeout wake --instruction "依照上線進展繼續"
 ```
 
 - **時間**：`--kind at` 配 `--after 10m` 或 `--at <RFC3339 時間>`；`--kind every --every 1h` 按固定間隔，最短 1 分鐘；`--kind cron --cron "<5 段表示式>"` 配 `--timezone`，時區預設 UTC。
 - **事件**：`--event` 後面寫事件名，多個用逗號分隔，`multica issue wakeup events` 列出全部事件和過濾引數。`--mode continuous` 改成重複喚醒。
-- **條件**：`--until-status`、`--until-assignee`、`--until-label`、`--until-property`、`--until-children-done [--stage N]`、`--until-pr checks|merged|conflicts`、`--until-issue <任務> --until-issue-state done|ended|in_review|blocked`。一條喚醒只能用一個 `--until-*`，不能和 `--event` 同時用。
-- **結束方式**：CLI 不會自動給等待加期限，用 `--expires-in 72h` 或 `--expires-at <RFC3339 時間>` 設結束時間；`--on-timeout wake` 讓事件規則在超時時再喚醒一次。`--max-fires N`（1–1000）限制重複規則最多執行幾次。
+- **條件**：`--until-status`、`--until-assignee`、`--until-label`、`--until-property`、`--until-children-done [--stage N]`、`--until-pr checks|merged|conflicts`、`--until-issue <任務> --until-issue-state done|ended|in_review|blocked`，以及 `--until-issue-change <任務>`。最後一個選項會觀察另一個任務的狀態、current_state 記錄，以及目前負責人的留言；伺服器每 30 秒檢查一次，只在發現變更後喚醒。一條喚醒只能用一個 `--until-*`，不能和 `--event` 同時用。
+- **結束和限制**：CLI 不會自動給等待加期限，用 `--expires-in 72h` 或 `--expires-at <RFC3339 時間>` 設結束時間；`--on-timeout wake` 讓事件規則在超時時再喚醒一次。僅由計時器觸發的喚醒每個代理和任務兩小時最多一次；被喚醒的任務處於阻塞狀態時會延後。優先使用變更條件，並把期限作為後備。`--max-fires N`（1–1000）限制重複規則最多執行幾次。
 - **結果放在哪**：`--parent <評論 ID>` 讓喚醒後的回覆留在原來的評論串裡。
 
 管理已有規則：

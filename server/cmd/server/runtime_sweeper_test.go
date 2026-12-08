@@ -474,14 +474,25 @@ func TestSweepDispatchedStaleTask(t *testing.T) {
 
 	broadcastFailedTasks(context.Background(), queries, nil, bus, failedTasks)
 
-	// Verify DB: task should be failed
-	var status string
-	err = testPool.QueryRow(context.Background(), `SELECT status FROM agent_task_queue WHERE id = $1`, taskID).Scan(&status)
+	// Verify DB: a task that never reached StartTask must retain a causal
+	// preparation failure, not an execution-timeout record.
+	var status, failureReason, failureError string
+	var startedAt *time.Time
+	err = testPool.QueryRow(context.Background(), `
+		SELECT status, failure_reason, error, started_at
+		FROM agent_task_queue WHERE id = $1
+	`, taskID).Scan(&status, &failureReason, &failureError, &startedAt)
 	if err != nil {
 		t.Fatalf("failed to query task: %v", err)
 	}
 	if status != "failed" {
 		t.Fatalf("expected task status 'failed', got '%s'", status)
+	}
+	if startedAt != nil {
+		t.Fatalf("pre-start task gained started_at %s", startedAt.Format(time.RFC3339Nano))
+	}
+	if failureReason != "timeout" || failureError != "task preparation timed out before task start" {
+		t.Fatalf("failure = %q / %q, want preparation timeout", failureReason, failureError)
 	}
 
 	// Verify task:failed event was published WITH WorkspaceID
@@ -549,6 +560,158 @@ func TestSweepDispatchedTaskWaitsThroughReconnectGrace(t *testing.T) {
 	}
 	if status != "dispatched" {
 		t.Fatalf("task status = %q, want dispatched", status)
+	}
+}
+
+func TestSweepDispatchedRecoveryDeadlineAndDuplicate(t *testing.T) {
+	if testPool == nil {
+		t.Skip("no database connection")
+	}
+
+	t.Run("recovery before deadline", func(t *testing.T) {
+		issueID, agentID, taskID := setupSweeperTestFixture(t, "dispatched")
+		t.Cleanup(func() { cleanupSweeperFixture(t, issueID, agentID) })
+		ctx := context.Background()
+		if _, err := testPool.Exec(ctx, `
+			UPDATE agent_task_queue SET prepare_lease_expires_at = now() + interval '1 minute'
+			WHERE id = $1
+		`, taskID); err != nil {
+			t.Fatalf("set active prepare lease: %v", err)
+		}
+
+		failed, err := db.New(testPool).FailStaleTasks(ctx, db.FailStaleTasksParams{
+			DispatchTimeoutSecs:       1,
+			RunningTimeoutSecs:        9000,
+			RuntimeStaleSecs:          staleThresholdSeconds,
+			RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		})
+		if err != nil {
+			t.Fatalf("FailStaleTasks with active lease: %v", err)
+		}
+		for _, task := range failed {
+			if task.ID.Bytes == parseUUIDBytes(taskID) {
+				t.Fatal("active preparation was reaped before its lease deadline")
+			}
+		}
+
+		svc := service.NewTaskService(db.New(testPool), testPool, nil, events.New())
+		started, err := svc.StartTask(ctx, parseUUID(taskID))
+		if err != nil {
+			t.Fatalf("StartTask after recovery-before-deadline sweep: %v", err)
+		}
+		if !started.StartedAt.Valid || started.Status != "running" {
+			t.Fatalf("recovered task = status %q started_at %v, want running", started.Status, started.StartedAt)
+		}
+	})
+
+	t.Run("failure after deadline is final and duplicate safe", func(t *testing.T) {
+		issueID, agentID, taskID := setupSweeperTestFixture(t, "dispatched")
+		t.Cleanup(func() { cleanupSweeperFixture(t, issueID, agentID) })
+		ctx := context.Background()
+		params := db.FailStaleTasksParams{
+			DispatchTimeoutSecs:       1,
+			RunningTimeoutSecs:        9000,
+			RuntimeStaleSecs:          staleThresholdSeconds,
+			RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		}
+		queries := db.New(testPool)
+		failed, err := queries.FailStaleTasks(ctx, params)
+		if err != nil {
+			t.Fatalf("FailStaleTasks after deadline: %v", err)
+		}
+		var swept *db.AgentTaskQueue
+		for i := range failed {
+			if failed[i].ID.Bytes == parseUUIDBytes(taskID) {
+				swept = &failed[i]
+				break
+			}
+		}
+		if swept == nil {
+			t.Fatal("expired preparation was not reaped")
+		}
+		if swept.StartedAt.Valid || swept.Error.String != "task preparation timed out before task start" {
+			t.Fatalf("reaped preparation = started_at %v error %q", swept.StartedAt, swept.Error.String)
+		}
+
+		duplicate, err := queries.FailStaleTasks(ctx, params)
+		if err != nil {
+			t.Fatalf("duplicate FailStaleTasks: %v", err)
+		}
+		for _, task := range duplicate {
+			if task.ID.Bytes == parseUUIDBytes(taskID) {
+				t.Fatal("terminal preparation was reaped twice")
+			}
+		}
+		svc := service.NewTaskService(queries, testPool, nil, events.New())
+		if _, err := svc.StartTask(ctx, parseUUID(taskID)); err == nil {
+			t.Fatal("reaped preparation started after its causal terminal failure")
+		}
+		var status, failureError string
+		var startedAt *time.Time
+		if err := testPool.QueryRow(ctx, `
+			SELECT status, error, started_at FROM agent_task_queue WHERE id = $1
+		`, taskID).Scan(&status, &failureError, &startedAt); err != nil {
+			t.Fatalf("read terminal preparation: %v", err)
+		}
+		if status != "failed" || startedAt != nil || failureError != "task preparation timed out before task start" {
+			t.Fatalf("terminal race rewrote preparation: status=%q started_at=%v error=%q", status, startedAt, failureError)
+		}
+	})
+}
+
+func TestSweepDispatchedStartRaceHasOneWinner(t *testing.T) {
+	if testPool == nil {
+		t.Skip("no database connection")
+	}
+
+	for range 12 {
+		issueID, agentID, taskID := setupSweeperTestFixture(t, "dispatched")
+		ctx := context.Background()
+		queries := db.New(testPool)
+		svc := service.NewTaskService(queries, testPool, nil, events.New())
+		start := make(chan struct{})
+		startErr := make(chan error, 1)
+		sweepErr := make(chan error, 1)
+		go func() {
+			<-start
+			_, err := svc.StartTask(ctx, parseUUID(taskID))
+			startErr <- err
+		}()
+		go func() {
+			<-start
+			_, err := queries.FailStaleTasks(ctx, db.FailStaleTasksParams{
+				DispatchTimeoutSecs:       1,
+				RunningTimeoutSecs:        9000,
+				RuntimeStaleSecs:          staleThresholdSeconds,
+				RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+			})
+			sweepErr <- err
+		}()
+		close(start)
+		if err := <-startErr; err != nil {
+			t.Logf("StartTask lost the reaper race: %v", err)
+		}
+		if err := <-sweepErr; err != nil {
+			cleanupSweeperFixture(t, issueID, agentID)
+			t.Fatalf("concurrent FailStaleTasks: %v", err)
+		}
+
+		var status, failureError string
+		var startedAt *time.Time
+		if err := testPool.QueryRow(ctx, `
+			SELECT status, COALESCE(error, ''), started_at FROM agent_task_queue WHERE id = $1
+		`, taskID).Scan(&status, &failureError, &startedAt); err != nil {
+			cleanupSweeperFixture(t, issueID, agentID)
+			t.Fatalf("read raced task: %v", err)
+		}
+		switch {
+		case status == "running" && startedAt != nil:
+		case status == "failed" && startedAt == nil && failureError == "task preparation timed out before task start":
+		default:
+			cleanupSweeperFixture(t, issueID, agentID)
+			t.Fatalf("race produced invalid outcome: status=%q started_at=%v error=%q", status, startedAt, failureError)
+		}
+		cleanupSweeperFixture(t, issueID, agentID)
 	}
 }
 

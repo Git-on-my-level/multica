@@ -42,6 +42,10 @@ package taskfailure
 
 import "strings"
 
+// AutopilotOverloadDiagnostic is the exact provider rejection that can qualify
+// a scheduled run for recovery after the runtime confirms it produced no output.
+const AutopilotOverloadDiagnostic = "provider.rate-limit: Service temporarily overloaded"
+
 // Reason is a string-backed enum of the canonical failure_reason values
 // stored in agent_task_queue.failure_reason. Use the Reason* constants
 // rather than string literals so the compiler catches typos and a future
@@ -230,6 +234,9 @@ const (
 	// failures, DNS failures, i/o timeout. Transient.
 	ReasonAgentProviderNetwork Reason = "agent_error.provider_network"
 
+	// ReasonCodexSafetyRefusal is a terminal refusal explicitly reported by Codex.
+	ReasonCodexSafetyRefusal Reason = "agent_error.codex_safety_refusal"
+
 	// ReasonAgentProcessFailure: agent subprocess exited non-zero,
 	// crashed, or returned an unexpected signal. Runner / backend
 	// quality issue.
@@ -311,6 +318,7 @@ var allReasons = []Reason{
 	ReasonAgentProviderCapacityOrRateLimit,
 	ReasonAgentProviderServerError,
 	ReasonAgentProviderNetwork,
+	ReasonCodexSafetyRefusal,
 
 	// Agent process side: agent / runner errors.
 	ReasonAgentProcessFailure,
@@ -356,4 +364,28 @@ func AllReasons() []Reason {
 	out := make([]Reason, len(allReasons))
 	copy(out, allReasons)
 	return out
+}
+
+// CodexSafetyRefusalDiagnostic is the exact provider diagnostic for this disposition.
+const CodexSafetyRefusalDiagnostic = "This request was blocked by our safety systems. Reason: Potentially unintended activity."
+
+// CodexSafetyRefusalFlaggedDiagnostic is Codex's complete flagged-content
+// diagnostic. Match the full message so quoted provider text in prose or tool
+// output cannot arm the causal refusal fence.
+const CodexSafetyRefusalFlaggedDiagnostic = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying."
+
+// IsCodexSafetyRefusal reports whether Codex returned a complete diagnostic
+// whose payload must remain terminal until a member changes the work order.
+func IsCodexSafetyRefusal(provider, raw string) bool {
+	if provider != "codex" {
+		return false
+	}
+	normalized := strings.NewReplacer("’", "'").Replace(strings.ToLower(strings.TrimSpace(raw)))
+	for _, diagnostic := range []string{CodexSafetyRefusalDiagnostic, CodexSafetyRefusalFlaggedDiagnostic} {
+		canonical := strings.NewReplacer("’", "'").Replace(strings.ToLower(diagnostic))
+		if normalized == canonical {
+			return true
+		}
+	}
+	return false
 }

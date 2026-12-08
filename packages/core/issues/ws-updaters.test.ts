@@ -17,6 +17,7 @@ import {
   patchIssueProperties,
 } from "./ws-updaters";
 import { issueKeys } from "./queries";
+import { NO_PROJECT_SIDEBAR_SOURCE } from "./sidebar-list";
 import { labelKeys } from "../labels/queries";
 import { EMPTY_INBOX_FILTERS } from "../inbox/filters";
 import { archivedInboxFacetsOptions, archivedInboxPagesOptions } from "../inbox/queries";
@@ -367,6 +368,29 @@ describe("onIssueMetadataChanged", () => {
       qc.getQueryData<IssueTableRowsResponse>(tableRowKey)?.rows[0]?.issue
         .metadata,
     ).toEqual({ pr_number: 2 });
+  });
+
+  it("patches the additive current-state sibling from metadata events", () => {
+    qc.setQueryData<Issue>(issueKeys.detail(WS_ID, ISSUE_ID), {
+      ...baseIssue,
+      current_state: null,
+    });
+    const currentState = {
+      state: "blocked",
+      blocker: "review",
+      next_action: "wait",
+      owner: "agent-1",
+      expiry: null,
+      updated_at: "2026-11-25T12:00:00Z",
+      updated_by: { type: "agent", id: "agent-1" },
+      issue_revision: 9,
+    };
+
+    onIssueMetadataChanged(qc, WS_ID, ISSUE_ID, { pr_number: 2 }, 9, currentState);
+
+    const detail = qc.getQueryData<Issue>(issueKeys.detail(WS_ID, ISSUE_ID));
+    expect(detail?.metadata).toEqual({ pr_number: 2 });
+    expect(detail?.current_state).toEqual(currentState);
   });
 
   it("leaves untouched caches as undefined (no spurious writes)", () => {
@@ -1155,10 +1179,13 @@ describe("project gantt cache invalidation", () => {
 // only the lists it can reorder or move the issue across.
 describe("sidebar issue lists", () => {
   const PROJECT_ID = "project-1";
-  const params = { project_id: PROJECT_ID, sort_by: "updated_at", sort_direction: "desc" } as const;
-  const ownKey = issueKeys.sidebar(WS_ID, `project:${PROJECT_ID}`, params, 5);
-  const otherKey = issueKeys.sidebar(WS_ID, "project:project-9", { project_id: "project-9" }, 5);
-  const viewKey = issueKeys.sidebar(WS_ID, "view:view-1", {}, 5);
+  const sort = { field: "updated_at", direction: "desc" } as const;
+  const projectRequest = (projectId: string) => ({
+    table: { scope: { kind: "project", project_id: projectId }, filters: {}, sort },
+  }) as const;
+  const ownKey = issueKeys.sidebar(WS_ID, `project:${PROJECT_ID}`, projectRequest(PROJECT_ID), 5);
+  const otherKey = issueKeys.sidebar(WS_ID, "project:project-9", projectRequest("project-9"), 5);
+  const viewKey = issueKeys.sidebar(WS_ID, "view:view-1", { table: { scope: { kind: "workspace" }, filters: {}, sort } }, 5);
   const builtinKey = issueKeys.sidebar(
     WS_ID,
     "builtin:all_issues",
@@ -1188,6 +1215,18 @@ describe("sidebar issue lists", () => {
   it("refetches the project an issue moves into", () => {
     onIssueUpdated(qc, WS_ID, { id: ISSUE_ID, project_id: "project-9", revision: 2 }, { projectChanged: true });
     expect(invalidated(otherKey)).toBe(true);
+  });
+
+  it("refetches No project when an issue leaves its project", () => {
+    const noProjectKey = issueKeys.sidebar(
+      WS_ID,
+      NO_PROJECT_SIDEBAR_SOURCE,
+      { table: { scope: { kind: "workspace" }, filters: { include_no_project: true }, sort } },
+      5,
+    );
+    qc.setQueryData(noProjectKey, { issues: [], total: 0 });
+    onIssueUpdated(qc, WS_ID, { id: ISSUE_ID, project_id: null, revision: 2 }, { projectChanged: true });
+    expect(invalidated(noProjectKey)).toBe(true);
   });
 
   it("refetches every list when an issue is created or deleted", () => {

@@ -123,6 +123,19 @@ WHERE status = 'active'
   AND assignee_id = @squad_id
 RETURNING *;
 
+-- name: PauseAutopilotsByArchivedProject :many
+-- An archived project accepts no new issues, so an automation filing into it
+-- would fail every run. Pause it, keeping the configuration; restoring the
+-- project leaves it paused for an explicit resume.
+UPDATE autopilot
+SET status = 'paused',
+    pause_reason = 'project_archived',
+    updated_at = now()
+WHERE status = 'active'
+  AND workspace_id = @workspace_id
+  AND project_id = @project_id
+RETURNING *;
+
 -- name: UpdateAutopilotLastRunAt :exec
 UPDATE autopilot SET last_run_at = now(), updated_at = now()
 WHERE id = $1;
@@ -304,6 +317,10 @@ RETURNING *;
 -- Autopilot Run Management
 -- =====================
 
+-- name: LockAutopilotRunAdmission :one
+-- Serialize an admission decision against another run insert and rule edits.
+SELECT id FROM autopilot WHERE id = $1 FOR NO KEY UPDATE;
+
 -- name: CreateAutopilotRun :one
 -- squad_id is an attribution hook: set to the assignee squad when the
 -- parent autopilot has assignee_type='squad', NULL otherwise. The executing
@@ -318,13 +335,18 @@ RETURNING *;
 -- a second run for the same (trigger_id, planned_at) pair (MUL-3551).
 INSERT INTO autopilot_run (
     autopilot_id, trigger_id, source, status, trigger_payload, squad_id, planned_at,
-    webhook_delivery_id, quota_reservation_id, reason_code, id
-) VALUES (
-    $1, sqlc.narg('trigger_id'), $2, $3, sqlc.narg('trigger_payload'),
-    sqlc.narg('squad_id'), sqlc.narg('planned_at'),
+    webhook_delivery_id, quota_reservation_id, reason_code, id,
+    schedule_revision, recovery_of_run_id, recovery_planned_at
+)
+SELECT locked.id, sqlc.narg('trigger_id'), sqlc.arg('source'), sqlc.arg('status'),
+    sqlc.narg('trigger_payload'), sqlc.narg('squad_id'), sqlc.narg('planned_at'),
     sqlc.narg('webhook_delivery_id'), sqlc.narg('quota_reservation_id'),
-    sqlc.narg('reason_code'), COALESCE(sqlc.narg('id')::uuid, gen_random_uuid())
-) RETURNING *;
+    sqlc.narg('reason_code'), COALESCE(sqlc.narg('id')::uuid, gen_random_uuid()),
+    sqlc.narg('schedule_revision'), sqlc.narg('recovery_of_run_id'), sqlc.narg('recovery_planned_at')
+FROM (
+    SELECT ap.id FROM autopilot ap WHERE ap.id = sqlc.arg('autopilot_id') FOR NO KEY UPDATE
+) AS locked
+RETURNING autopilot_run.*;
 
 -- name: GetAutopilotRunByTriggerAndPlanned :one
 -- Idempotent lookup used by DispatchAutopilotForPlan to detect a
@@ -343,7 +365,35 @@ LIMIT 1;
 -- name: GetAutopilotRunByWebhookDelivery :one
 SELECT * FROM autopilot_run
 WHERE webhook_delivery_id = $1
+   OR id = (SELECT autopilot_run_id FROM webhook_delivery WHERE id = $1)
 LIMIT 1;
+
+-- name: ResumeFailedWebhookIssueDelivery :one
+-- Keep the original run, issue, and consumed quota. The old delivery retains
+-- its audit link to the run when the new delivery takes over dispatch.
+WITH candidate AS (
+    SELECT retry.id AS retry_id, prior.id AS prior_id,
+           linked.status = 'failed' AND linked.task_id IS NULL AND NOT EXISTS (
+               SELECT 1 FROM agent_task_queue task WHERE task.issue_id = linked.issue_id
+           ) AS reopen
+    FROM webhook_delivery retry
+    JOIN webhook_delivery prior ON prior.trigger_id = retry.trigger_id
+      AND prior.workspace_id = retry.workspace_id AND prior.dedupe_key = retry.dedupe_key
+    JOIN autopilot_run linked ON linked.webhook_delivery_id = prior.id
+    WHERE retry.id = $1 AND retry.status = 'queued' AND prior.status = 'failed'
+      AND linked.issue_id IS NOT NULL
+    ORDER BY prior.created_at DESC, prior.id DESC
+    LIMIT 1
+)
+UPDATE autopilot_run r
+SET webhook_delivery_id = candidate.retry_id,
+    status = CASE WHEN candidate.reopen THEN 'issue_created' ELSE r.status END,
+    completed_at = CASE WHEN candidate.reopen THEN NULL ELSE r.completed_at END,
+    failure_reason = CASE WHEN candidate.reopen THEN NULL ELSE r.failure_reason END,
+    reason_code = CASE WHEN candidate.reopen THEN NULL ELSE r.reason_code END
+FROM candidate
+WHERE r.webhook_delivery_id = candidate.prior_id
+RETURNING r.*;
 
 -- name: GetAutopilotRunByQuotaReservation :one
 SELECT * FROM autopilot_run
@@ -482,6 +532,7 @@ WITH updated_run AS (
             ELSE ar.reason_code
         END
     WHERE ar.id = @run_id
+      AND (NOT @require_running::boolean OR ar.status = 'running')
     RETURNING ar.*
 ), locked_reservation AS MATERIALIZED (
     SELECT qr.*
@@ -554,6 +605,45 @@ ORDER BY t.id;
 -- Task Queue (run_only mode)
 -- =====================
 
+-- name: HasNewerQueuedScheduledAutopilotTask :one
+SELECT EXISTS (
+    SELECT 1
+    FROM autopilot_run r
+    JOIN agent_task_queue t ON t.id = r.task_id AND t.autopilot_run_id = r.id
+    WHERE r.autopilot_id = @autopilot_id
+      AND r.trigger_id = @trigger_id
+      AND r.source = 'schedule'
+      AND r.status = 'running'
+      AND r.issue_id IS NULL
+      AND r.planned_at > @planned_at
+      AND t.issue_id IS NULL
+      AND t.status = 'queued'
+      AND t.started_at IS NULL
+);
+
+-- name: CancelOlderQueuedScheduledAutopilotTasks :many
+-- The admission lock serializes schedules, and this UPDATE's task predicate
+-- is rechecked if a runtime claims a candidate while we wait for its row lock.
+UPDATE agent_task_queue t
+SET status = 'cancelled',
+    completed_at = now(),
+    error = @reason,
+    prepare_lease_expires_at = NULL,
+    cancelled_by_type = 'system', cancelled_by_id = NULL, cancelled_by_name = NULL
+FROM autopilot_run r
+WHERE r.autopilot_id = @autopilot_id
+  AND r.trigger_id = @trigger_id
+  AND r.source = 'schedule'
+  AND r.status = 'running'
+  AND r.issue_id IS NULL
+  AND r.planned_at < @planned_at
+  AND t.id = r.task_id
+  AND t.autopilot_run_id = r.id
+  AND t.issue_id IS NULL
+  AND t.status = 'queued'
+  AND t.started_at IS NULL
+RETURNING t.*;
+
 -- name: CreateAutopilotTask :one
 -- Fenced against workspace teardown: lock_task_owner_rows (migration 284)
 -- locks the owners' workspace rows in the writer's own transaction and returns
@@ -570,6 +660,13 @@ ORDER BY t.id;
 -- When no version/publisher resolves on the non-manual path, the caller passes NULL
 -- accountable + originator_source='unattributed' so the row is still not a
 -- NULL-source bypass (MUL-4302 §2).
+WITH enqueue_agent AS MATERIALIZED (
+    SELECT a.id, COALESCE(a.runtime_id, sqlc.narg(runtime_id)::uuid) AS runtime_id
+    FROM agent a
+    WHERE a.id = sqlc.arg(agent_id)
+      AND lock_task_owner_rows(a.id, NULL, COALESCE(a.runtime_id, sqlc.narg(runtime_id)::uuid))
+    FOR KEY SHARE OF a
+)
 INSERT INTO agent_task_queue (
     agent_id, runtime_id, issue_id, status, priority, autopilot_run_id, trigger_summary,
     originator_user_id, accountable_user_id, rule_version_id,
@@ -577,7 +674,7 @@ INSERT INTO agent_task_queue (
     id
 )
 SELECT
-    $1, $2, NULL, 'queued', $3, $4, sqlc.narg(trigger_summary),
+    sqlc.arg(agent_id), enqueue_agent.runtime_id, NULL, 'queued', sqlc.arg(priority), sqlc.narg(autopilot_run_id), sqlc.narg(trigger_summary),
     sqlc.narg(originator_user_id),
     sqlc.narg(accountable_user_id),
     sqlc.narg(rule_version_id),
@@ -585,7 +682,7 @@ SELECT
     sqlc.narg(trigger_evidence_kind),
     sqlc.narg(trigger_evidence_ref_id),
     COALESCE(sqlc.narg('id')::uuid, gen_random_uuid())
-WHERE lock_task_owner_rows($1, NULL, $2)
+FROM enqueue_agent
 RETURNING *;
 
 -- name: GetAutopilotTaskByRun :one

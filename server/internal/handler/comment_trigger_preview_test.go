@@ -126,19 +126,6 @@ func countQueuedCommentTriggerTasks(t *testing.T, issueID, agentID string) int {
 	return n
 }
 
-func countCommentTriggerTasksWithStatus(t *testing.T, issueID, agentID, status string) int {
-	t.Helper()
-
-	var n int
-	if err := testPool.QueryRow(context.Background(), `
-		SELECT count(*) FROM agent_task_queue
-		WHERE issue_id = $1 AND agent_id = $2 AND status = $3
-	`, issueID, agentID, status).Scan(&n); err != nil {
-		t.Fatalf("count %s tasks: %v", status, err)
-	}
-	return n
-}
-
 func createCommentTriggerPreviewSquad(t *testing.T, name, leaderID string) string {
 	t.Helper()
 
@@ -465,7 +452,7 @@ func TestPreviewCommentTriggers_ExplicitMentionSuppressesAssigneeFallback(t *tes
 	}
 }
 
-func TestCreateComment_ExplicitMentionQueuesDifferentThreadsIndependently(t *testing.T) {
+func TestCreateComment_ExplicitMentionCoalescesAcrossThreads(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
 	}
@@ -474,7 +461,7 @@ func TestCreateComment_ExplicitMentionQueuesDifferentThreadsIndependently(t *tes
 	issueID := createCommentTriggerPreviewIssue(t, "explicit mention pending route", "", "")
 	content := fmt.Sprintf("[@Target](mention://agent/%s) please take this", mentionedID)
 
-	postCommentForTriggerPreviewTest(t, issueID, map[string]any{"content": content})
+	firstCommentID := postCommentForTriggerPreviewTest(t, issueID, map[string]any{"content": content})
 	if got := countQueuedCommentTriggerTasks(t, issueID, mentionedID); got != 1 {
 		t.Fatalf("initial mention queued tasks = %d, want 1", got)
 	}
@@ -485,9 +472,25 @@ func TestCreateComment_ExplicitMentionQueuesDifferentThreadsIndependently(t *tes
 		t.Fatalf("preview source = %q, want %q", preview.Agents[0].Source, commentTriggerSourceMentionAgent)
 	}
 
-	postCommentForTriggerPreviewTest(t, issueID, map[string]any{"content": content + " again"})
-	if got := countQueuedCommentTriggerTasks(t, issueID, mentionedID); got != 2 {
-		t.Fatalf("separate thread queued tasks = %d, want 2", got)
+	secondCommentID := postCommentForTriggerPreviewTest(t, issueID, map[string]any{"content": content + " again"})
+	if got := countQueuedCommentTriggerTasks(t, issueID, mentionedID); got != 1 {
+		t.Fatalf("separate thread queued tasks = %d, want 1", got)
+	}
+	var trigger string
+	var coalesced []string
+	if err := testPool.QueryRow(context.Background(), `SELECT trigger_comment_id::text, coalesced_comment_ids::text[]
+		FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND status='queued'`, issueID, mentionedID).Scan(&trigger, &coalesced); err != nil {
+		t.Fatalf("read coalesced task: %v", err)
+	}
+	if trigger != secondCommentID {
+		t.Fatalf("latest mention trigger = %s, want %s", trigger, secondCommentID)
+	}
+	foundFirst := false
+	for _, id := range coalesced {
+		foundFirst = foundFirst || id == firstCommentID
+	}
+	if !foundFirst {
+		t.Fatalf("original mention %s is not in coalesced comment ids %v", firstCommentID, coalesced)
 	}
 }
 
@@ -826,6 +829,24 @@ func TestCreateComment_NoteMentionDoesNotQueueAgent(t *testing.T) {
 
 	if got := countQueuedCommentTriggerTasks(t, issueID, agentID); got != 0 {
 		t.Fatalf("note create queued tasks = %d, want 0", got)
+	}
+}
+
+func TestCreateComment_NoWakeMentionDoesNotQueueAgent(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+
+	agentID := createHandlerTestAgent(t, "No Wake Mention Agent", nil)
+	issueID := createCommentTriggerPreviewIssue(t, "no wake mention", "", "")
+	content := fmt.Sprintf("[@Agent](mention://agent/%s) FYI, this is context only.", agentID)
+	commentID := postCommentForTriggerPreviewTest(t, issueID, map[string]any{"content": content, "no_wake": true})
+	if got := countQueuedCommentTriggerTasks(t, issueID, agentID); got != 0 {
+		t.Fatalf("no-wake mention queued tasks = %d, want 0", got)
+	}
+	var persisted int
+	if err := testPool.QueryRow(context.Background(), "SELECT count(*) FROM comment WHERE id=$1 AND issue_id=$2", commentID, issueID).Scan(&persisted); err != nil || persisted != 1 {
+		t.Fatalf("no-wake comment persisted=%d, error=%v", persisted, err)
 	}
 }
 

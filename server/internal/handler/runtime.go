@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,9 @@ type AgentRuntimeResponse struct {
 	// canUseRuntimeForAgent.
 	Visibility string   `json:"visibility"`
 	SharedWith []string `json:"shared_with"`
+	// PolicyPeerID identifies the runtime owner's operator-configured peer.
+	// Both policy members can read the grant, including the runtime owner.
+	PolicyPeerID string `json:"policy_peer_id,omitempty"`
 	// ProfileID is set when this runtime is an instance of a custom
 	// runtime_profile (MUL-3284); null for built-in runtimes.
 	ProfileID *string `json:"profile_id"`
@@ -235,9 +239,10 @@ func (h *Handler) GetRuntimeUsageByAgent(w http.ResponseWriter, r *http.Request)
 	}
 
 	// No date bucketing — tz only sets the cutoff boundary so "last 30
-	// days" means 30 of the viewer's days.
+	// days" means 30 of the viewer's days. Without a date column the client
+	// cannot trim the extra day, so the window closes here.
 	viewTZ := h.resolveViewingTZ(r)
-	since := parseSinceParamInTZ(r, 30, viewTZ)
+	since := parseExactSinceParamInTZ(r, 30, viewTZ)
 
 	rows, err := h.Queries.ListRuntimeUsageByAgent(r.Context(), db.ListRuntimeUsageByAgentParams{
 		RuntimeID: rt.ID,
@@ -348,14 +353,9 @@ func (h *Handler) GetRuntimeUsageByHour(w http.ResponseWriter, r *http.Request) 
 //
 // The cutoff yields N+1 calendar buckets (today-days … today inclusive).
 // The extra day versus a naive "-(days-1)" is deliberate headroom, not an
-// off-by-one:
-//   - Runtime detail's sliceWindow filters `date >= today-days` (closed) and
-//     its prior-window delta reaches back to today-2*days, so the today-days
-//     bucket MUST exist or the oldest bar / KPI delta silently loses data.
-//   - The workspace dashboard re-filters client-side with -(days-1); the one
-//     extra day the backend returns is trimmed there — harmless.
-//
-// Do not "tighten" this to -(days-1): it would break the runtime detail page.
+// off-by-one: date-bucketed clients (runtime detail's sliceWindow, the
+// workspace dashboard) trim to -(days-1) themselves. Responses without a date
+// column cannot be trimmed and should use parseExactSinceParamInTZ instead.
 func sinceFromDays(now time.Time, days int, loc *time.Location) time.Time {
 	local := now.In(loc)
 	startOfToday := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
@@ -373,15 +373,13 @@ func parseSinceParamInTZ(r *http.Request, defaultDays int, tzName string) pgtype
 
 // parseExactSinceParamInTZ is parseSinceParamInTZ without the extra day of
 // headroom: `days=N` yields exactly N calendar buckets (today's partial
-// bucket + N-1 prior full days), which is the window the workspace dashboard
-// actually displays.
+// bucket + N-1 prior full days), which is the window the runtime detail page
+// and workspace dashboard actually display.
 //
-// The N+1 cutoff exists so date-bucketed series can reach one bucket further
-// back than they render (runtime detail's prior-window delta needs it), and
-// the dashboard trims the surplus client-side with `-(days-1)`. A response
-// with NO date dimension cannot be trimmed that way, so an aggregate served
-// off the N+1 cutoff silently covers one more day than the chart beside it.
-// Endpoints whose rows carry no date use this variant instead.
+// Date-bucketed clients trim the surplus client-side with `-(days-1)`. A
+// response with NO date dimension cannot be trimmed that way, so an aggregate
+// served off the N+1 cutoff silently covers one more day than the chart beside
+// it. Endpoints whose rows carry no date should use this variant instead.
 func parseExactSinceParamInTZ(r *http.Request, defaultDays int, tzName string) pgtype.Timestamptz {
 	return parseDaysCutoff(r, defaultDays, tzName, 1)
 }
@@ -801,10 +799,14 @@ func (h *Handler) updateRuntimeAccessIfNoDependencies(ctx context.Context, rt db
 	}
 
 	if runtimeAccessNarrows(lockedRuntime, next) {
+		effective, err := runtimeSharesAfterPolicy(ctx, qtx, next, pgtype.UUID{})
+		if err != nil {
+			return lockedRuntime, runtimeWorkspaceAccessRevocationPlan{}, false, err
+		}
 		agents, err := qtx.ListNonOwnerAgentsByRuntime(ctx, db.ListNonOwnerAgentsByRuntimeParams{
 			RuntimeID:      lockedRuntime.ID,
 			RuntimeOwnerID: lockedRuntime.OwnerID,
-			SharedWith:     next.SharedWith,
+			SharedWith:     effective,
 		})
 		if err != nil {
 			return db.AgentRuntime{}, runtimeWorkspaceAccessRevocationPlan{}, false, fmt.Errorf("list non-owner agents: %w", err)
@@ -812,7 +814,7 @@ func (h *Handler) updateRuntimeAccessIfNoDependencies(ctx context.Context, rt db
 		tasks, err := qtx.ListNonOwnerActiveTasksByRuntime(ctx, db.ListNonOwnerActiveTasksByRuntimeParams{
 			RuntimeID:      lockedRuntime.ID,
 			RuntimeOwnerID: lockedRuntime.OwnerID,
-			SharedWith:     next.SharedWith,
+			SharedWith:     effective,
 		})
 		if err != nil {
 			return db.AgentRuntime{}, runtimeWorkspaceAccessRevocationPlan{}, false, fmt.Errorf("list non-owner tasks: %w", err)
@@ -877,6 +879,16 @@ func (h *Handler) runtimeWorkspaceAccessRevocationResponse(plan runtimeWorkspace
 // several 500ms browser poll loops, and counting them together would hide the
 // polling the metric exists to measure.
 func (h *Handler) requireRuntimeReadAccess(w http.ResponseWriter, r *http.Request, source, runtimeID string) (db.AgentRuntime, db.Member, bool) {
+	return h.requireRuntimeAccess(w, r, source, runtimeID, false)
+}
+
+// Model discovery is part of placement. Usage, local skills and machine
+// controls keep their existing access rules.
+func (h *Handler) requireRuntimeModelAccess(w http.ResponseWriter, r *http.Request, source, runtimeID string) (db.AgentRuntime, db.Member, bool) {
+	return h.requireRuntimeAccess(w, r, source, runtimeID, true)
+}
+
+func (h *Handler) requireRuntimeAccess(w http.ResponseWriter, r *http.Request, source, runtimeID string, allowPolicyPeer bool) (db.AgentRuntime, db.Member, bool) {
 	runtimeUUID, ok := parseUUIDOrBadRequest(w, runtimeID, "runtime_id")
 	if !ok {
 		return db.AgentRuntime{}, db.Member{}, false
@@ -884,15 +896,27 @@ func (h *Handler) requireRuntimeReadAccess(w http.ResponseWriter, r *http.Reques
 
 	rt, err := h.getAgentRuntime(r.Context(), source, runtimeUUID)
 	if err != nil {
+		if writeQueryCancellation(w, r, err) {
+			return db.AgentRuntime{}, db.Member{}, false
+		}
 		writeError(w, http.StatusNotFound, "runtime not found")
 		return db.AgentRuntime{}, db.Member{}, false
 	}
 
 	member, ok := h.requireWorkspaceMember(w, r, uuidToString(rt.WorkspaceID), "runtime not found")
-	if !ok || !canUseRuntimeForAgent(member, rt) {
-		if ok {
-			writeError(w, http.StatusNotFound, "runtime not found")
+	if !ok {
+		return db.AgentRuntime{}, db.Member{}, false
+	}
+	allowed := canUseRuntimeForAgent(member, rt)
+	if !allowed && allowPolicyPeer {
+		allowed, err = service.RuntimeAllowsUserWithPolicy(r.Context(), h.Queries, rt, member.UserID, false)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to check runtime access")
+			return db.AgentRuntime{}, db.Member{}, false
 		}
+	}
+	if !allowed {
+		writeError(w, http.StatusNotFound, "runtime not found")
 		return db.AgentRuntime{}, db.Member{}, false
 	}
 
@@ -946,6 +970,7 @@ func (h *Handler) runtimeLiveProfile(ctx context.Context, rt db.AgentRuntime) (d
 func profileInstanceDeleteRefusal(rt db.AgentRuntime, profile db.RuntimeProfile, blockers profileInstanceBlockers) map[string]any {
 	known := blockers.known
 	ttlDays := service.OfflineRuntimeTTLDays()
+	keepsLegacyAnchor := !profile.DaemonID.Valid && profile.CreatedBy.Valid && profile.CreatedBy == rt.OwnerID
 	name := rt.Name
 	if rt.CustomName.Valid && strings.TrimSpace(rt.CustomName.String) != "" {
 		name = rt.CustomName.String
@@ -959,6 +984,8 @@ func profileInstanceDeleteRefusal(rt db.AgentRuntime, profile db.RuntimeProfile,
 
 	parts := []string{lead}
 	switch {
+	case keepsLegacyAnchor:
+		parts = append(parts, "Edit this custom runtime and choose the machine that should keep it. Unused copies on other machines are removed when the binding is saved; move or archive their agents and finish pending tasks first. Until then, this legacy instance is kept so the machine can reconnect.")
 	case rt.Status == "online":
 		parts = append(parts, fmt.Sprintf(
 			"It is still online, so its daemon would register it again. Stop that daemon first; Multica then removes the runtime automatically after %d days offline, once no agent is bound to it and nothing is still running on it.",
@@ -1011,6 +1038,10 @@ func profileInstanceDeleteRefusal(rt db.AgentRuntime, profile db.RuntimeProfile,
 		"runtime_status":          rt.Status,
 		"last_seen_at":            timestampToPtr(rt.LastSeenAt),
 		"auto_cleanup_after_days": ttlDays,
+	}
+	if keepsLegacyAnchor {
+		resp["auto_cleanup_after_days"] = 0
+		resp["requires_machine_binding"] = true
 	}
 	if known {
 		resp["active_agent_count"] = len(blockers.agents)
@@ -1070,12 +1101,26 @@ func (h *Handler) profileInstanceRefusalBlockers(ctx context.Context, runtimeID 
 	return profileInstanceBlockers{agents: agents, undrainedTasks: tasks, known: true}
 }
 
-// canUseRuntimeForAgent checks runtime-owner consent after workspace membership.
-// Private runtimes admit their owner and SharedWith recipients; public runtimes
-// admit every workspace member. Workspace roles never override this decision.
-// An ownerless runtime cannot mint task tokens and remains unusable.
+// canUseRuntimeForAgent checks the owner's explicit grants after workspace
+// membership. Machine controls and usage use this baseline permission.
 func canUseRuntimeForAgent(member db.Member, rt db.AgentRuntime) bool {
 	return service.RuntimeAllowsUser(rt, member.UserID)
+}
+
+// requireRuntimePlacement authorizes both regular and policy grants on the
+// caller's connection. Binding callers recheck with the runtime locked.
+func requireRuntimePlacement(w http.ResponseWriter, r *http.Request, q *db.Queries, rt db.AgentRuntime, userID pgtype.UUID, lockMembership bool, denied string) bool {
+	allowed, err := service.RuntimeAllowsUserWithPolicy(r.Context(), q, rt, userID, lockMembership)
+	if err != nil {
+		if !writeRuntimeRevocationBusy(w, err) {
+			writeError(w, http.StatusInternalServerError, "failed to check runtime access")
+		}
+		return false
+	}
+	if !allowed {
+		writeError(w, http.StatusForbidden, denied)
+	}
+	return allowed
 }
 
 // canSetRuntimeVisibility reports whether a member may flip this runtime
@@ -1190,7 +1235,14 @@ func (h *Handler) RevokeRuntimeWorkspaceAccess(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	plan, err := lockRuntimeRevocationPlan(r.Context(), qtx, next)
+	effective, err := runtimeSharesAfterPolicy(r.Context(), qtx, next, pgtype.UUID{})
+	if err != nil {
+		if !writeRuntimeRevocationBusy(w, err) {
+			writeError(w, http.StatusInternalServerError, "failed to check runtime access")
+		}
+		return
+	}
+	plan, err := lockRuntimeRevocationPlan(r.Context(), qtx, next, effective)
 	if err != nil {
 		if !writeRuntimeRevocationBusy(w, err) {
 			writeError(w, http.StatusInternalServerError, "failed to lock runtime dependencies")
@@ -1205,7 +1257,7 @@ func (h *Handler) RevokeRuntimeWorkspaceAccess(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	updated, result, readyChats, err := applyRuntimeAccessRevocation(r.Context(), qtx, next)
+	updated, result, readyChats, err := applyRuntimeAccessRevocation(r.Context(), qtx, next, effective)
 	if err != nil {
 		slog.Error("revoke runtime access failed", "error", err, "runtime_id", runtimeID)
 		writeError(w, http.StatusInternalServerError, "failed to revoke runtime access")
@@ -1273,9 +1325,17 @@ func (h *Handler) ListAgentRuntimes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	policyMembers, err := h.Queries.GetPrivateRuntimePolicyMembers(r.Context(), member.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load runtime policy")
+		return
+	}
 	resp := make([]AgentRuntimeResponse, len(runtimes))
 	for i, rt := range runtimes {
 		resp[i] = runtimeToResponse(rt)
+		if slices.Contains(policyMembers, member.UserID) {
+			resp[i].PolicyPeerID = uuidToString(service.PrivateRuntimePolicyPeer(rt, policyMembers))
+		}
 	}
 
 	writeJSON(w, http.StatusOK, resp)

@@ -35,6 +35,8 @@ func (d *Daemon) gcLoop(ctx context.Context) {
 		"interval", d.cfg.GCInterval,
 		"ttl", d.cfg.GCTTL,
 		"completed_task_ttl", d.cfg.GCCompletedTaskTTL,
+		"completed_issue_task_age_basis", "initial task ownership (.task_owner mtime)",
+		"workspace_max_age", d.cfg.GCWorkspaceMaxAge,
 		"orphan_ttl", d.cfg.GCOrphanTTL,
 		"artifact_ttl", d.cfg.GCArtifactTTL,
 		"repo_ttl", d.cfg.GCRepoTTL,
@@ -64,12 +66,15 @@ func (d *Daemon) gcLoop(ctx context.Context) {
 
 // gcStats accumulates byte counts and per-pattern hit counts for one GC cycle.
 type gcStats struct {
-	cleaned         int // whole task dirs removed by a parent-lifecycle or completed-task policy
-	orphaned        int // whole task dirs removed (no meta / unreachable issue)
-	skipped         int // task dirs left untouched
-	artifactDirs    int // task dirs that had at least one artifact reclaimed
-	artifactRemoved int // count of removed artifact subdirs
-	storesReclaimed int // per-conversation Codex session stores reclaimed past their TTL
+	hermesGatewayOrphans     hermesGatewayGCStats
+	cleaned                  int // whole task dirs removed by a parent-lifecycle or completed-task policy
+	orphaned                 int // whole task dirs removed (no meta / unreachable issue)
+	skipped                  int // task dirs retained, possibly after partial cleanup
+	localDirectoriesRetained int // local-directory task roots preserved for daemon logs and output
+	codexHomesReclaimed      int // expired local-directory Codex homes removed without their linked stores
+	artifactDirs             int // task dirs that had at least one artifact reclaimed
+	artifactRemoved          int // count of removed artifact subdirs
+	storesReclaimed          int // per-conversation Codex session stores reclaimed past their TTL
 	// hermesMemoryStoresReclaimed is counted separately from storesReclaimed:
 	// the two stores hold different things on different TTLs, so folding them
 	// into one number would make either figure unreadable for an operator.
@@ -175,11 +180,22 @@ func (d *Daemon) runGC(ctx context.Context) {
 		}
 	}
 
-	if stats.cleaned > 0 || stats.orphaned > 0 || stats.artifactDirs > 0 || stats.storesReclaimed > 0 || stats.hermesMemoryStoresReclaimed > 0 || stats.hermesSessionStoresReclaimed > 0 || stats.repoCachesReclaimed > 0 || stats.taskTempDirsReclaimed > 0 || stats.taskRootIndexEntriesReclaimed > 0 {
+	if stats.hermesGatewayOrphans.found > 0 || stats.cleaned > 0 || stats.orphaned > 0 || stats.localDirectoriesRetained > 0 || stats.codexHomesReclaimed > 0 || stats.artifactDirs > 0 || stats.storesReclaimed > 0 || stats.hermesMemoryStoresReclaimed > 0 || stats.hermesSessionStoresReclaimed > 0 || stats.repoCachesReclaimed > 0 || stats.taskTempDirsReclaimed > 0 || stats.taskRootIndexEntriesReclaimed > 0 {
 		d.logger.Info("gc: cycle complete",
 			"cleaned", stats.cleaned,
 			"orphaned", stats.orphaned,
+			"hermes_gateway_orphan_roots_before", stats.hermesGatewayOrphans.found,
+			"hermes_gateway_orphan_bytes_before", stats.hermesGatewayOrphans.bytes,
+			"hermes_gateway_orphan_roots_after", stats.hermesGatewayOrphans.found-stats.hermesGatewayOrphans.removed,
+			"hermes_gateway_orphan_bytes_after", stats.hermesGatewayOrphans.bytes-stats.hermesGatewayOrphans.bytesRemoved,
+			"hermes_gateway_orphan_roots_past_ttl_after", stats.hermesGatewayOrphans.aged-stats.hermesGatewayOrphans.removed,
+			"hermes_gateway_orphan_roots_unproven", stats.hermesGatewayOrphans.unproven,
+			"hermes_gateway_orphan_roots_reclaimed", stats.hermesGatewayOrphans.removed,
+			"hermes_gateway_orphan_root_dirs_removed", stats.hermesGatewayOrphans.dirsRemoved,
+			"hermes_gateway_orphan_bytes_reclaimed", stats.hermesGatewayOrphans.bytesRemoved,
 			"skipped", stats.skipped,
+			"local_directories_retained", stats.localDirectoriesRetained,
+			"codex_homes_reclaimed", stats.codexHomesReclaimed,
 			"artifact_dirs", stats.artifactDirs,
 			"artifact_removed", stats.artifactRemoved,
 			"codex_session_stores_reclaimed", stats.storesReclaimed,
@@ -217,7 +233,17 @@ func (d *Daemon) gcWorkspace(ctx context.Context, wsDir string, stats *gcStats) 
 			continue
 		}
 		meta, metaErr := execenv.ReadGCMeta(taskDir)
+		if errors.Is(metaErr, os.ErrNotExist) && d.gcHermesGatewayOrphan(ctx, taskDir, stats) {
+			continue
+		}
+		if metaErr == nil && meta.LocalDirectory {
+			stats.localDirectoriesRetained++
+		}
 		if metaErr == nil && meta.Kind == execenv.GCKindIssue && strings.TrimSpace(meta.IssueID) != "" {
+			if removal, expired := d.issueWorkspaceLifetime(taskDir, meta); expired {
+				cleanedHere += d.applyGCActionWithChatMeta(ctx, taskDir, gcActionClean, stats, meta, removal)
+				continue
+			}
 			if workspaceID := strings.TrimSpace(meta.WorkspaceID); workspaceID != "" {
 				issueCandidatesByWorkspace[workspaceID] = append(
 					issueCandidatesByWorkspace[workspaceID],
@@ -226,8 +252,8 @@ func (d *Daemon) gcWorkspace(ctx context.Context, wsDir string, stats *gcStats) 
 				continue
 			}
 		}
-		action, chatMeta := d.taskDirGCDecision(ctx, taskDir)
-		cleanedHere += d.applyGCActionWithChatMeta(ctx, taskDir, action, stats, chatMeta)
+		action, meta, removal := d.taskDirGCDecision(ctx, taskDir)
+		cleanedHere += d.applyGCActionWithChatMeta(ctx, taskDir, action, stats, meta, removal)
 	}
 	workspaceIDs := make([]string, 0, len(issueCandidatesByWorkspace))
 	for workspaceID := range issueCandidatesByWorkspace {
@@ -303,17 +329,17 @@ func (d *Daemon) gcWorkspaceIssues(ctx context.Context, workspaceID string, cand
 		issueID := strings.TrimSpace(candidate.meta.IssueID)
 		result, ok := results[issueID]
 		if !ok || result.Err != nil {
-			// No usable answer about the parent issue this cycle, so the task
-			// data stays. The regenerable Codex cache is still fair game —
-			// see applyManagedArtifactFallback.
-			action := d.applyManagedArtifactFallback(candidate.taskDir, candidate.meta, gcActionSkip)
+			// No usable parent answer means no whole-directory deletion. Exact
+			// caches and expired local Codex homes use task completion instead.
+			action := d.applyLocalDirectoryGCOverride(candidate.taskDir, candidate.meta, gcActionSkip)
+			action = d.applyManagedArtifactFallback(candidate.taskDir, candidate.meta, action)
 			cleaned += d.applyGCAction(ctx, candidate.taskDir, action, stats)
 			continue
 		}
-		action := d.gcDecisionIssueResult(candidate.taskDir, candidate.meta, result)
-		action = d.applyLocalDirectoryGCOverride(candidate.meta, action)
+		action, removal := d.gcDecisionIssueResult(candidate.taskDir, candidate.meta, result)
+		action = d.applyLocalDirectoryGCOverride(candidate.taskDir, candidate.meta, action)
 		action = d.applyManagedArtifactFallback(candidate.taskDir, candidate.meta, action)
-		cleaned += d.applyGCAction(ctx, candidate.taskDir, action, stats)
+		cleaned += d.applyGCActionWithChatMeta(ctx, candidate.taskDir, action, stats, candidate.meta, removal)
 	}
 	return cleaned
 }
@@ -322,13 +348,17 @@ func (d *Daemon) gcWorkspaceIssues(ctx context.Context, workspaceID string, cand
 // atomically reserves the env root because a task can start while the server
 // reconciliation request is in flight.
 func (d *Daemon) applyGCAction(ctx context.Context, taskDir string, action gcAction, stats *gcStats) int {
-	return d.applyGCActionWithChatMeta(ctx, taskDir, action, stats, nil)
+	return d.applyGCActionWithChatMeta(ctx, taskDir, action, stats, nil, gcRemovalDetails{})
 }
 
-func (d *Daemon) applyGCActionWithChatMeta(ctx context.Context, taskDir string, action gcAction, stats *gcStats, chatMeta *execenv.GCMeta) int {
+func (d *Daemon) applyGCActionWithChatMeta(ctx context.Context, taskDir string, action gcAction, stats *gcStats, checkedMeta *execenv.GCMeta, removal gcRemovalDetails) int {
+	if ctx.Err() != nil {
+		stats.skipped++
+		return 0
+	}
 	if action != gcActionSkip {
 		if _, err := d.gcTaskDirOwner(taskDir); err != nil {
-			d.logger.Warn("gc: refusing to mutate unowned task directory", "dir", taskDir, "error", err)
+			d.warnUnownedTaskDir(taskDir, err)
 			stats.skipped++
 			return 0
 		}
@@ -341,43 +371,91 @@ func (d *Daemon) applyGCActionWithChatMeta(ctx context.Context, taskDir string, 
 		// Re-read provenance after taking the exclusion lock so a concurrent
 		// reset cannot change ownership between validation and mutation.
 		if _, err := d.gcTaskDirOwner(taskDir); err != nil {
-			d.logger.Warn("gc: refusing to mutate task directory after ownership changed", "dir", taskDir, "error", err)
+			d.warnUnownedTaskDir(taskDir, err)
 			stats.skipped++
 			return 0
 		}
 	}
+	var claim *execenv.EnvRootGCClaim
+	if removal.workspaceAge {
+		claim = d.lockExpiredIssueWorkspace(taskDir, checkedMeta, removal)
+		if claim == nil {
+			stats.skipped++
+			return 0
+		}
+		defer claim.Release()
+	}
+
+	bytesBefore := stats.bytesReclaimed
+	removedBefore := stats.artifactRemoved
 	switch action {
-	case gcActionClean:
-		bytes, removed := d.cleanTaskDir(taskDir)
+	case gcActionClean, gcActionOrphan:
+		bytes, removed := d.cleanTaskDirWithClaim(taskDir, claim, checkedMeta)
 		if !removed {
 			stats.skipped++
 			return 0
 		}
-		stats.cleaned++
-		stats.bytesReclaimed += bytes
-		return 1
-	case gcActionOrphan:
-		bytes, removed := d.cleanTaskDir(taskDir)
-		if !removed {
-			stats.skipped++
-			return 0
+		if action == gcActionOrphan {
+			stats.orphaned++
+		} else {
+			stats.cleaned++
 		}
-		stats.orphaned++
 		stats.bytesReclaimed += bytes
+		attrs := []any{"dir", taskDir, "bytes_reclaimed", bytes, "reason", removal.reason}
+		if removal.retention > 0 {
+			attrs = append(attrs, "retention", removal.retention)
+		}
+		if removal.age > 0 {
+			attrs = append(attrs, "age", removal.age)
+		}
+		if removal.status != "" {
+			attrs = append(attrs, "status", removal.status)
+		}
+		if checkedMeta != nil {
+			attrs = append(attrs, "kind", string(checkedMeta.Kind))
+			switch checkedMeta.Kind {
+			case execenv.GCKindIssue:
+				attrs = append(attrs, "issue", checkedMeta.IssueID)
+			case execenv.GCKindChat:
+				attrs = append(attrs, "chat_session", checkedMeta.ChatSessionID)
+			case execenv.GCKindAutopilotRun:
+				attrs = append(attrs, "autopilot_run", checkedMeta.AutopilotRunID)
+			case execenv.GCKindQuickCreate:
+				attrs = append(attrs, "task", checkedMeta.TaskID)
+			}
+		}
+		d.logger.Info("gc: removed", attrs...)
 		return 1
 	case gcActionCleanArtifacts:
 		removed, bytes, perPattern := d.cleanTaskArtifacts(ctx, taskDir, d.cfg.GCArtifactPatterns)
 		recordArtifactCleanup(stats, removed, bytes, perPattern)
 		stats.skipped++ // task dir itself preserved
 	case gcActionCleanChatArtifacts:
-		d.cleanIdleChatArtifacts(ctx, taskDir, chatMeta, stats)
+		d.cleanIdleChatArtifacts(ctx, taskDir, checkedMeta, stats)
 		stats.skipped++ // task dir itself preserved
 	case gcActionCleanManagedArtifacts:
 		removed, bytes, perPattern := d.cleanManagedTaskArtifacts(taskDir)
 		recordArtifactCleanup(stats, removed, bytes, perPattern)
 		stats.skipped++ // task dir itself preserved
+	case gcActionCleanCodexHome:
+		d.cleanLocalCodexHome(taskDir, stats)
+		// The completed-task TTL can be configured shorter than the artifact
+		// TTL. Removing the home must not accelerate other artifact cleanup.
+		meta, err := execenv.ReadGCMeta(taskDir)
+		if err == nil && d.cfg.GCArtifactTTL > 0 && !meta.CompletedAt.IsZero() && time.Since(meta.CompletedAt) > d.cfg.GCArtifactTTL {
+			removed, bytes, perPattern := d.cleanTaskArtifacts(ctx, taskDir, d.cfg.GCArtifactPatterns)
+			recordArtifactCleanup(stats, removed, bytes, perPattern)
+		}
+		stats.skipped++ // daemon logs and output are retained
 	default:
 		stats.skipped++
+	}
+	if stats.artifactRemoved > removedBefore {
+		if meta, err := execenv.ReadGCMeta(taskDir); err == nil && meta.LocalDirectory {
+			d.logger.Info("gc: local task directory retained after cache cleanup", "dir", taskDir,
+				"reason", "local directory policy preserves daemon logs and output",
+				"bytes_reclaimed", stats.bytesReclaimed-bytesBefore)
+		}
 	}
 	return 0
 }
@@ -397,6 +475,14 @@ func recordArtifactCleanup(stats *gcStats, removed int, bytes int64, perPattern 
 	}
 }
 
+type gcRemovalDetails struct {
+	reason       string
+	status       string
+	retention    time.Duration
+	age          time.Duration
+	workspaceAge bool
+}
+
 type gcAction int
 
 const (
@@ -406,17 +492,18 @@ const (
 	gcActionCleanArtifacts                 // task completed long enough ago; drop regenerable artifacts only
 	gcActionCleanManagedArtifacts          // preserve the task and drop exact daemon-managed artifacts only
 	gcActionCleanChatArtifacts             // sweep an idle chat once per completed run and artifact policy
+	gcActionCleanCodexHome                 // expire a local-directory Codex home, preserving the task logbook
 )
 
 // shouldCleanTaskDir decides whether a task directory should be removed.
 // Dispatches on meta.Kind so chat / autopilot / quick-create tasks each
 // follow the parent record that actually governs their lifecycle.
 func (d *Daemon) shouldCleanTaskDir(ctx context.Context, taskDir string) gcAction {
-	action, _ := d.taskDirGCDecision(ctx, taskDir)
+	action, _, _ := d.taskDirGCDecision(ctx, taskDir)
 	return action
 }
 
-func (d *Daemon) taskDirGCDecision(ctx context.Context, taskDir string) (gcAction, *execenv.GCMeta) {
+func (d *Daemon) taskDirGCDecision(ctx context.Context, taskDir string) (gcAction, *execenv.GCMeta, gcRemovalDetails) {
 	// A task currently running on this env root must never be reclaimed —
 	// not even on the done/cancelled or orphan-404 paths. A re-dispatched or
 	// still-running task can reuse the prior workdir of an already-done issue
@@ -424,21 +511,22 @@ func (d *Daemon) taskDirGCDecision(ctx context.Context, taskDir string) (gcActio
 	// updated_at), so the regular TTL check alone wouldn't notice the resumed
 	// activity. A directory a running environment serves from is in use too.
 	if d.isActiveEnvRoot(taskDir) || d.environments.servesFrom(taskDir) {
-		return gcActionSkip, nil
+		return gcActionSkip, nil, gcRemovalDetails{}
 	}
 
 	meta, err := execenv.ReadGCMeta(taskDir)
 	if err != nil {
 		if _, ownerErr := d.gcTaskDirOwner(taskDir); ownerErr != nil {
-			d.logger.Warn("gc: skipping directory without valid task ownership", "dir", taskDir, "error", ownerErr)
-			return gcActionSkip, nil
+			d.warnUnownedTaskDir(taskDir, ownerErr)
+			return gcActionSkip, nil, gcRemovalDetails{}
 		}
-		return d.orphanByMTime(taskDir, "no meta"), nil
+		action, removal := d.orphanByMTime(taskDir, "no meta")
+		return action, nil, removal
 	}
 
-	action := d.shouldCleanTaskDirForKind(ctx, taskDir, meta)
-	action = d.applyLocalDirectoryGCOverride(meta, action)
-	return d.applyManagedArtifactFallback(taskDir, meta, action), meta
+	action, removal := d.shouldCleanTaskDirForKind(ctx, taskDir, meta)
+	action = d.applyLocalDirectoryGCOverride(taskDir, meta, action)
+	return d.applyManagedArtifactFallback(taskDir, meta, action), meta, removal
 }
 
 // applyManagedArtifactFallback upgrades a skip into managed-artifact cleanup
@@ -481,23 +569,22 @@ func (d *Daemon) applyManagedArtifactFallback(taskDir string, meta *execenv.GCMe
 	if !hasManagedArtifact(taskDir) {
 		return action
 	}
-	d.logger.Info("gc: eligible for managed artifact cleanup",
-		"dir", filepath.Base(taskDir),
-		"kind", string(meta.Kind),
-		"completed_at", meta.CompletedAt.Format(time.RFC3339),
-	)
 	return gcActionCleanManagedArtifacts
 }
 
-func (d *Daemon) applyLocalDirectoryGCOverride(meta *execenv.GCMeta, action gcAction) gcAction {
+func (d *Daemon) applyLocalDirectoryGCOverride(taskDir string, meta *execenv.GCMeta, action gcAction) gcAction {
 	if !meta.LocalDirectory {
 		return action
+	}
+	if d.localCodexHomeEligible(taskDir, meta) {
+		return gcActionCleanCodexHome
 	}
 	// local_directory tasks keep their envRoot indefinitely so the user
 	// can inspect output/ and logs/ for forensic context. The WorkDir is
 	// the user's own path and lives outside taskDir. The envRoot contains
 	// the daemon's durable logbook plus regenerable tool caches, so keep the
-	// former while allowing narrowly scoped cleanup of the latter.
+	// former while allowing cache cleanup and, after GCCompletedTaskTTL,
+	// removal of the Codex home when its session history is stored elsewhere.
 	//
 	//   gcActionClean   → demote to artifact-pattern cleanup so envRoot
 	//                     (and especially the logbook) survives.
@@ -525,9 +612,12 @@ func (d *Daemon) applyLocalDirectoryGCOverride(meta *execenv.GCMeta, action gcAc
 // shouldCleanTaskDirForKind runs the per-Kind dispatch without applying the
 // local_directory override. Split out so shouldCleanTaskDir can intercept
 // the result.
-func (d *Daemon) shouldCleanTaskDirForKind(ctx context.Context, taskDir string, meta *execenv.GCMeta) gcAction {
+func (d *Daemon) shouldCleanTaskDirForKind(ctx context.Context, taskDir string, meta *execenv.GCMeta) (gcAction, gcRemovalDetails) {
 	switch meta.Kind {
 	case execenv.GCKindIssue:
+		if removal, expired := d.issueWorkspaceLifetime(taskDir, meta); expired {
+			return gcActionClean, removal
+		}
 		return d.gcDecisionIssue(ctx, taskDir, meta)
 	case execenv.GCKindChat:
 		return d.gcDecisionChat(ctx, taskDir, meta)
@@ -545,16 +635,15 @@ func (d *Daemon) shouldCleanTaskDirForKind(ctx context.Context, taskDir string, 
 // orphanByMTime returns gcActionOrphan if the directory is older than
 // GCOrphanTTL, gcActionSkip otherwise. Centralizes the "we have no parent
 // record signal so just look at the disk" fallback used by every kind.
-func (d *Daemon) orphanByMTime(taskDir, reason string) gcAction {
+func (d *Daemon) orphanByMTime(taskDir, reason string) (gcAction, gcRemovalDetails) {
 	info, err := os.Stat(taskDir)
 	if err != nil {
-		return gcActionSkip
+		return gcActionSkip, gcRemovalDetails{}
 	}
-	if time.Since(info.ModTime()) > d.cfg.GCOrphanTTL {
-		d.logger.Info("gc: orphan directory", "dir", taskDir, "reason", reason, "age", time.Since(info.ModTime()).Round(time.Hour))
-		return gcActionOrphan
+	if age := time.Since(info.ModTime()); age > d.cfg.GCOrphanTTL {
+		return gcActionOrphan, gcRemovalDetails{reason: reason, retention: d.cfg.GCOrphanTTL, age: age}
 	}
-	return gcActionSkip
+	return gcActionSkip, gcRemovalDetails{}
 }
 
 // isAccessNotFound detects the 404 returned by gc-check endpoints. The same
@@ -566,7 +655,7 @@ func isAccessNotFound(err error) bool {
 	return errors.As(err, &reqErr) && reqErr.StatusCode == http.StatusNotFound
 }
 
-func (d *Daemon) gcDecisionIssue(ctx context.Context, taskDir string, meta *execenv.GCMeta) gcAction {
+func (d *Daemon) gcDecisionIssue(ctx context.Context, taskDir string, meta *execenv.GCMeta) (gcAction, gcRemovalDetails) {
 	if strings.TrimSpace(meta.IssueID) == "" {
 		return d.orphanByMTime(taskDir, "empty issue id")
 	}
@@ -580,7 +669,7 @@ func (d *Daemon) gcDecisionIssue(ctx context.Context, taskDir string, meta *exec
 			// can't instantly wipe dirs whose issues are still live.
 			return d.orphanByMTime(taskDir, "issue not accessible")
 		}
-		return gcActionSkip
+		return gcActionSkip, gcRemovalDetails{}
 	}
 
 	return d.gcDecisionIssueResult(taskDir, meta, IssueGCCheckResult{
@@ -592,57 +681,31 @@ func (d *Daemon) gcDecisionIssue(ctx context.Context, taskDir string, meta *exec
 	})
 }
 
-func (d *Daemon) gcDecisionIssueResult(taskDir string, meta *execenv.GCMeta, result IssueGCCheckResult) gcAction {
+func (d *Daemon) gcDecisionIssueResult(taskDir string, meta *execenv.GCMeta, result IssueGCCheckResult) (gcAction, gcRemovalDetails) {
 	if !result.Found {
 		return d.orphanByMTime(taskDir, "issue not accessible")
 	}
 
 	terminal, recognized := issueGCLifecycle(result)
 
-	if terminal && time.Since(result.UpdatedAt) > d.cfg.GCTTL {
-		d.logger.Info("gc: eligible for cleanup",
-			"dir", filepath.Base(taskDir),
-			"kind", "issue",
-			"issue", meta.IssueID,
-			"status", result.Status,
-			"updated_at", result.UpdatedAt.Format(time.RFC3339),
-		)
-		return gcActionClean
+	if age := time.Since(result.UpdatedAt); terminal && age > d.cfg.GCTTL {
+		return gcActionClean, gcRemovalDetails{reason: "terminal issue retention expired", status: result.Status, retention: d.cfg.GCTTL, age: age}
 	}
 
-	// Operators may opt into a hard retention bound for completed issue-task
-	// environments even while the parent issue stays open. A successful parent
-	// lookup with a recognized status is intentionally required: transient
-	// network/auth failures and response drift keep data rather than turning an
-	// unavailable or malformed status into a deletion signal.
-	// The active-root guard and reservation protect concurrent reuse. User-owned
-	// local_directory envs stay on the existing artifact-only policy so a shorter
-	// completed-task TTL cannot make artifact cleanup happen early.
-	if d.cfg.GCCompletedTaskTTL > 0 &&
-		!meta.LocalDirectory &&
-		!meta.CompletedAt.IsZero() &&
-		recognized &&
-		time.Since(meta.CompletedAt) > d.cfg.GCCompletedTaskTTL {
-		d.logger.Info("gc: completed task eligible for full cleanup",
-			"dir", filepath.Base(taskDir),
-			"kind", "issue",
-			"issue", meta.IssueID,
-			"status", result.Status,
-			"completed_at", meta.CompletedAt.Format(time.RFC3339),
-			"completed_task_ttl", d.cfg.GCCompletedTaskTTL,
-		)
-		return gcActionClean
+	// A recognized parent status and a completed run are required for the
+	// normal TTL. Reuse refreshes completed_at, so the clock is the age of
+	// the physical workspace the run used.
+	if d.cfg.GCCompletedTaskTTL > 0 && recognized && !meta.LocalDirectory && !meta.CompletedAt.IsZero() {
+		if age := issueWorkspaceAge(taskDir); age > d.cfg.GCCompletedTaskTTL {
+			return gcActionClean, gcRemovalDetails{
+				reason: "completed task retention expired", status: result.Status,
+				retention: d.cfg.GCCompletedTaskTTL, age: age, workspaceAge: true,
+			}
+		}
 	}
 
 	if d.cfg.GCArtifactTTL > 0 && !meta.CompletedAt.IsZero() && time.Since(meta.CompletedAt) > d.cfg.GCArtifactTTL {
-		d.logger.Info("gc: eligible for artifact cleanup",
-			"dir", filepath.Base(taskDir),
-			"kind", "issue",
-			"issue", meta.IssueID,
-			"status", result.Status,
-			"completed_at", meta.CompletedAt.Format(time.RFC3339),
-		)
-		return gcActionCleanArtifacts
+		return gcActionCleanArtifacts, gcRemovalDetails{}
 	}
 
 	// Old metadata may not have completed_at. Keep that case conservative:
@@ -652,18 +715,63 @@ func (d *Daemon) gcDecisionIssueResult(taskDir string, meta *execenv.GCMeta, res
 	// even when activity below taskDir leaves the root directory mtime stale.
 	if d.cfg.GCArtifactTTL > 0 && meta.CompletedAt.IsZero() {
 		if age, ok := gcMetaFileAge(taskDir); ok && age > d.cfg.GCOrphanTTL {
-			d.logger.Info("gc: legacy task eligible for managed artifact cleanup",
-				"dir", filepath.Base(taskDir),
-				"kind", "issue",
-				"issue", meta.IssueID,
-				"status", result.Status,
-				"age", age.Round(time.Hour),
-			)
-			return gcActionCleanManagedArtifacts
+			return gcActionCleanManagedArtifacts, gcRemovalDetails{}
 		}
 	}
 
-	return gcActionSkip
+	return gcActionSkip, gcRemovalDetails{}
+}
+
+const gcWorkspaceMaxAgeReason = "workspace maximum lifetime exceeded"
+
+func (d *Daemon) issueWorkspaceLifetime(taskDir string, meta *execenv.GCMeta) (gcRemovalDetails, bool) {
+	if d.cfg.GCWorkspaceMaxAge <= 0 || meta.LocalDirectory || strings.TrimSpace(meta.IssueID) == "" {
+		return gcRemovalDetails{}, false
+	}
+	age := issueWorkspaceAge(taskDir)
+	if age <= d.cfg.GCWorkspaceMaxAge {
+		return gcRemovalDetails{}, false
+	}
+	return gcRemovalDetails{
+		reason: gcWorkspaceMaxAgeReason, retention: d.cfg.GCWorkspaceMaxAge, age: age, workspaceAge: true,
+	}, true
+}
+
+func issueWorkspaceAge(taskDir string) time.Duration {
+	ownedAt, err := execenv.EnvRootOwnedAt(taskDir)
+	if err != nil {
+		return 0
+	}
+	return time.Since(ownedAt)
+}
+
+// lockExpiredIssueWorkspace also checks the on-disk run lock, which protects a
+// workspace in use by a different daemon sharing this workspaces root.
+func (d *Daemon) lockExpiredIssueWorkspace(taskDir string, checked *execenv.GCMeta, removal gcRemovalDetails) *execenv.EnvRootGCClaim {
+	rel, err := filepath.Rel(d.cfg.WorkspacesRoot, taskDir)
+	if err != nil {
+		return nil
+	}
+	root, err := os.OpenRoot(d.cfg.WorkspacesRoot)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	claim, err := execenv.LockEnvRootForGC(root, rel, taskDir)
+	if err != nil || claim == nil {
+		return nil
+	}
+	info, statErr := os.Lstat(taskDir)
+	meta, metaErr := execenv.ReadGCMeta(taskDir)
+	if statErr != nil || !claim.Matches(info) || metaErr != nil ||
+		meta.Kind != execenv.GCKindIssue || meta.LocalDirectory ||
+		meta.IssueID != checked.IssueID || meta.WorkspaceID != checked.WorkspaceID ||
+		(removal.reason != gcWorkspaceMaxAgeReason && meta.CompletedAt.IsZero()) ||
+		issueWorkspaceAge(taskDir) <= removal.retention || d.environments.servesFrom(taskDir) {
+		claim.Release()
+		return nil
+	}
+	return claim
 }
 
 // issueGCLifecycle answers the only two questions GC asks about a parent issue:
@@ -716,7 +824,7 @@ func gcMetaFileAge(taskDir string) (time.Duration, bool) {
 	return time.Since(info.ModTime()), true
 }
 
-func (d *Daemon) gcDecisionChat(ctx context.Context, taskDir string, meta *execenv.GCMeta) gcAction {
+func (d *Daemon) gcDecisionChat(ctx context.Context, taskDir string, meta *execenv.GCMeta) (gcAction, gcRemovalDetails) {
 	if strings.TrimSpace(meta.ChatSessionID) == "" {
 		return d.orphanByMTime(taskDir, "empty chat session id")
 	}
@@ -733,15 +841,9 @@ func (d *Daemon) gcDecisionChat(ctx context.Context, taskDir string, meta *exece
 			// We don't gate on mtime: every chat_session_id in a meta file
 			// was written by this daemon under its current token, so there
 			// is no cross-workspace probe to defend against.
-			d.logger.Info("gc: eligible for cleanup",
-				"dir", filepath.Base(taskDir),
-				"kind", "chat",
-				"chat_session", meta.ChatSessionID,
-				"reason", "session not accessible (hard-deleted)",
-			)
-			return gcActionClean
+			return gcActionClean, gcRemovalDetails{reason: "chat session not accessible (hard-deleted)"}
 		}
-		return gcActionSkip
+		return gcActionSkip, gcRemovalDetails{}
 	}
 
 	switch status.Status {
@@ -751,26 +853,19 @@ func (d *Daemon) gcDecisionChat(ctx context.Context, taskDir string, meta *exece
 		if d.idleChatArtifactEligible(meta) {
 			matcher := newArtifactMatcher(d.cfg.GCArtifactPatterns, execenv.ManagedReclaimableArtifactSubpaths())
 			if !chatArtifactSweepRecorded(taskDir, chatArtifactSweepMarker(meta, matcher)) {
-				return gcActionCleanChatArtifacts
+				return gcActionCleanChatArtifacts, gcRemovalDetails{}
 			}
 		}
-		return gcActionSkip
+		return gcActionSkip, gcRemovalDetails{}
 	case "archived":
 		if time.Since(status.UpdatedAt) > d.cfg.GCTTL {
-			d.logger.Info("gc: eligible for cleanup",
-				"dir", filepath.Base(taskDir),
-				"kind", "chat",
-				"chat_session", meta.ChatSessionID,
-				"status", status.Status,
-				"updated_at", status.UpdatedAt.Format(time.RFC3339),
-			)
-			return gcActionClean
+			return gcActionClean, gcRemovalDetails{reason: "archived chat retention expired", status: status.Status, retention: d.cfg.GCTTL}
 		}
 	}
-	return gcActionSkip
+	return gcActionSkip, gcRemovalDetails{}
 }
 
-func (d *Daemon) gcDecisionAutopilotRun(ctx context.Context, taskDir string, meta *execenv.GCMeta) gcAction {
+func (d *Daemon) gcDecisionAutopilotRun(ctx context.Context, taskDir string, meta *execenv.GCMeta) (gcAction, gcRemovalDetails) {
 	if strings.TrimSpace(meta.AutopilotRunID) == "" {
 		return d.orphanByMTime(taskDir, "empty autopilot run id")
 	}
@@ -780,7 +875,7 @@ func (d *Daemon) gcDecisionAutopilotRun(ctx context.Context, taskDir string, met
 		if isAccessNotFound(err) {
 			return d.orphanByMTime(taskDir, "autopilot run not accessible")
 		}
-		return gcActionSkip
+		return gcActionSkip, gcRemovalDetails{}
 	}
 
 	// Terminal states per the autopilot_run CHECK constraint:
@@ -798,18 +893,11 @@ func (d *Daemon) gcDecisionAutopilotRun(ctx context.Context, taskDir string, met
 	// envRoot). So the moment the run reaches a terminal state the directory is
 	// dead weight and we reclaim it immediately, without waiting out GCTTL — the
 	// same reasoning gcDecisionQuickCreate applies to quick-create dirs. The
-	// active-env-root short-circuit in shouldCleanTaskDir still protects a run
-	// that is mid-flight, so this can't pull the rug from under live work.
+	// removal path also waits for any detached Hermes gateway to finish.
 	if isAutopilotRunTerminal(status.Status) {
-		d.logger.Info("gc: eligible for cleanup",
-			"dir", filepath.Base(taskDir),
-			"kind", "autopilot_run",
-			"autopilot_run", meta.AutopilotRunID,
-			"status", status.Status,
-		)
-		return gcActionClean
+		return gcActionClean, gcRemovalDetails{reason: "autopilot run finished", status: status.Status}
 	}
-	return gcActionSkip
+	return gcActionSkip, gcRemovalDetails{}
 }
 
 // isAutopilotRunTerminal mirrors the run.status CHECK in
@@ -825,7 +913,7 @@ func isAutopilotRunTerminal(status string) bool {
 	}
 }
 
-func (d *Daemon) gcDecisionQuickCreate(ctx context.Context, taskDir string, meta *execenv.GCMeta) gcAction {
+func (d *Daemon) gcDecisionQuickCreate(ctx context.Context, taskDir string, meta *execenv.GCMeta) (gcAction, gcRemovalDetails) {
 	if strings.TrimSpace(meta.TaskID) == "" {
 		return d.orphanByMTime(taskDir, "empty task id")
 	}
@@ -838,7 +926,7 @@ func (d *Daemon) gcDecisionQuickCreate(ctx context.Context, taskDir string, meta
 			// tokens — same reasoning as the issue path.
 			return d.orphanByMTime(taskDir, "task not accessible")
 		}
-		return gcActionSkip
+		return gcActionSkip, gcRemovalDetails{}
 	}
 
 	// Quick-create workdirs are not reused by the issue task that
@@ -848,15 +936,9 @@ func (d *Daemon) gcDecisionQuickCreate(ctx context.Context, taskDir string, meta
 	// waiting for GCTTL. If the user wants to revisit, the linked issue
 	// has the agent's output already.
 	if isAgentTaskTerminal(status.Status) {
-		d.logger.Info("gc: eligible for cleanup",
-			"dir", filepath.Base(taskDir),
-			"kind", "quick_create",
-			"task", meta.TaskID,
-			"status", status.Status,
-		)
-		return gcActionClean
+		return gcActionClean, gcRemovalDetails{reason: "quick-create task finished", status: status.Status}
 	}
-	return gcActionSkip
+	return gcActionSkip, gcRemovalDetails{}
 }
 
 // isAgentTaskTerminal reports whether a value of agent_task_queue.status
@@ -868,6 +950,12 @@ func isAgentTaskTerminal(status string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func (d *Daemon) warnUnownedTaskDir(taskDir string, err error) {
+	if _, warned := d.gcUnownedWarnings.LoadOrStore(taskDir, struct{}{}); !warned {
+		d.logger.Warn("gc: skipping directory without valid task ownership", "dir", taskDir, "error", err)
 	}
 }
 
@@ -897,13 +985,18 @@ func (d *Daemon) gcTaskDirOwner(taskDir string) (*execenv.EnvRootOwner, error) {
 	if err := execenv.ValidateEnvRootOwnerPath(d.cfg.WorkspacesRoot, taskDir, validated); err != nil {
 		return nil, err
 	}
+	d.gcUnownedWarnings.Delete(taskDir)
 	return &validated, nil
 }
 
-// cleanTaskDir removes a proven daemon-owned task directory, logs the
-// reclaimed bytes, and returns that count for the cycle summary. A failed or
+// cleanTaskDir removes a proven daemon-owned task directory and returns the
+// reclaimed bytes for the removal log and cycle summary. A failed or
 // refused removal reports removed=false.
 func (d *Daemon) cleanTaskDir(taskDir string) (bytes int64, removed bool) {
+	return d.cleanTaskDirWithClaim(taskDir, nil, nil)
+}
+
+func (d *Daemon) cleanTaskDirWithClaim(taskDir string, claim *execenv.EnvRootGCClaim, checkedMeta *execenv.GCMeta) (bytes int64, removed bool) {
 	// Measure first, prove ownership second. dirSize walks the entire tree,
 	// which on a large task directory takes long enough for the validated
 	// directory to be replaced underneath us — checking before that walk would
@@ -915,11 +1008,30 @@ func (d *Daemon) cleanTaskDir(taskDir string) (bytes int64, removed bool) {
 		d.logger.Warn("gc: refusing to remove unowned task directory", "dir", taskDir, "error", ownerErr)
 		return 0, false
 	}
-	if err := os.RemoveAll(taskDir); err != nil {
+	// Terminal autopilot runs can still have a detached Hermes gateway. Its
+	// final writes can recreate a removed root after its owner markers are gone.
+	if checkedMeta != nil && checkedMeta.Kind == execenv.GCKindAutopilotRun && execenv.HermesGatewayMayWrite(taskDir) {
+		d.logger.Debug("gc: waiting for Hermes gateway shutdown", "dir", taskDir)
+		return 0, false
+	}
+	var removeLinkErr, err error
+	if claim == nil {
+		removeLinkErr = execenv.RemoveCursorMcpAuthLink(taskDir, d.cfg.Profile)
+		err = os.RemoveAll(taskDir)
+	} else {
+		info, statErr := os.Lstat(taskDir)
+		if statErr != nil || !claim.Matches(info) {
+			return 0, false
+		}
+		removeLinkErr = claim.RemoveCursorMcpAuthLink(d.cfg.Profile)
+		err = claim.RemoveExpiredRoot()
+	}
+	if removeLinkErr != nil {
+		d.logger.Warn("gc: remove cursor mcp auth link failed", "dir", taskDir, "error", removeLinkErr)
+	}
+	if err != nil {
 		d.logger.Warn("gc: remove task dir failed", "dir", taskDir, "error", err)
 		return 0, false
-	} else {
-		d.logger.Info("gc: removed", "dir", taskDir, "bytes_reclaimed", bytes)
 	}
 	if err := execenv.RemoveRootDirRecord(d.cfg.WorkspacesRoot, taskDir, *owner); err != nil {
 		d.logger.Warn("gc: remove stable task root record failed", "dir", taskDir, "error", err)
@@ -1666,14 +1778,6 @@ func (d *Daemon) pruneWorktreeLocked(ctx context.Context, barePath string) {
 	}
 }
 
-func runGitGCCommand(barePath string, args ...string) (string, error) {
-	return runGitGCCommandContext(context.Background(), barePath, args...)
-}
-
-func runGitCommand(barePath string, timeout time.Duration, args ...string) (string, error) {
-	return runGitCommandContext(context.Background(), barePath, timeout, args...)
-}
-
 func runGitGCCommandContext(ctx context.Context, barePath string, args ...string) (string, error) {
 	return runGitCommandContext(ctx, barePath, gitCmdTimeout, args...)
 }
@@ -1754,10 +1858,6 @@ func (d *Daemon) cleanupNewRepoMaintenanceLocks(barePath string, before repoMain
 	}
 }
 
-func agentWorktreeBranches(barePath string) (map[string]struct{}, error) {
-	return agentWorktreeBranchesContext(context.Background(), barePath)
-}
-
 func agentWorktreeBranchesContext(ctx context.Context, barePath string) (map[string]struct{}, error) {
 	out, err := runGitGCCommandContext(ctx, barePath, "worktree", "list", "--porcelain")
 	if err != nil {
@@ -1778,14 +1878,10 @@ func agentWorktreeBranchesContext(ctx context.Context, barePath string) (map[str
 	return branches, nil
 }
 
-func listAgentBranches(barePath string) ([]string, error) {
-	return listAgentBranchesContext(context.Background(), barePath)
-}
-
 func listAgentBranchesContext(ctx context.Context, barePath string) ([]string, error) {
 	// Trailing slash narrows the pattern to the `agent/` namespace only. Without
 	// it, `for-each-ref` would also return a branch literally named `agent`,
-	// which `agentWorktreeBranches` ignores — that branch would then be deleted.
+	// which `agentWorktreeBranchesContext` ignores — that branch would then be deleted.
 	out, err := runGitGCCommandContext(ctx, barePath, "for-each-ref", "--format=%(refname:short)", "refs/heads/agent/")
 	if err != nil {
 		return nil, err

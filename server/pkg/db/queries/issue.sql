@@ -6,7 +6,7 @@
 -- because that is already the meaning of the `assignee_id` filter (tab 1
 -- "Assigned to me"), and the two filters must produce disjoint result sets.
 SELECT i.id, i.workspace_id, i.title, i.description, i.status, i.priority,
-       i.assignee_type, i.assignee_id, i.creator_type, i.creator_id,
+       i.assignee_type, i.assignee_id, i.creator_type, i.creator_id, i.requester_user_id,
        i.parent_issue_id, i.position, i.start_date, i.due_date, i.created_at, i.updated_at, i.last_activity_at, i.number, i.project_id, i.metadata, i.stage, i.properties,
        i.revision, i.duplicate_of_issue_id
 FROM issue i
@@ -16,6 +16,7 @@ WHERE i.workspace_id = $1
   AND (sqlc.narg('assignee_id')::uuid IS NULL OR i.assignee_id = sqlc.narg('assignee_id'))
   AND (sqlc.narg('assignee_ids')::uuid[] IS NULL OR i.assignee_id = ANY(sqlc.narg('assignee_ids')::uuid[]))
   AND (sqlc.narg('creator_id')::uuid IS NULL OR i.creator_id = sqlc.narg('creator_id'))
+  AND (sqlc.narg('created_by_user_id')::uuid IS NULL OR (i.creator_type = 'member' AND i.creator_id = sqlc.narg('created_by_user_id')) OR i.requester_user_id = sqlc.narg('created_by_user_id'))
   AND (sqlc.narg('project_id')::uuid IS NULL OR i.project_id = sqlc.narg('project_id'))
   -- MUL-8472: private projects the caller cannot see.
   AND (sqlc.narg('hidden_project_ids')::uuid[] IS NULL OR i.project_id IS NULL OR NOT (i.project_id = ANY(sqlc.narg('hidden_project_ids')::uuid[])))
@@ -389,7 +390,7 @@ WHERE id = $1 AND workspace_id = $2;
 -- name: ListIssueRefsInWorkspace :many
 -- GetIssueRefInWorkspace for a page: every original the page's duplicates
 -- point at, in one read.
-SELECT id, number, title, status FROM issue
+SELECT id, number, title, status, project_id FROM issue
 WHERE workspace_id = sqlc.arg('workspace_id')
   AND id = ANY(sqlc.arg('ids')::uuid[]);
 
@@ -412,10 +413,10 @@ INSERT INTO issue (
     workspace_id, title, description, status, priority,
     assignee_type, assignee_id, creator_type, creator_id,
     parent_issue_id, position, start_date, due_date, number, project_id,
-    origin_type, origin_id, stage, properties, last_activity_at, id
+    origin_type, origin_id, stage, properties, last_activity_at, id, requester_user_id
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-    sqlc.narg('origin_type'), sqlc.narg('origin_id'), sqlc.narg('stage'), COALESCE(sqlc.narg('properties')::jsonb, '{}'::jsonb), now(), COALESCE(sqlc.narg('id')::uuid, gen_random_uuid())
+    sqlc.narg('origin_type'), sqlc.narg('origin_id'), sqlc.narg('stage'), COALESCE(sqlc.narg('properties')::jsonb, '{}'::jsonb), now(), COALESCE(sqlc.narg('id')::uuid, gen_random_uuid()), sqlc.narg('requester_user_id')
 ) RETURNING *;
 
 -- name: LockIssueDuplicateKey :exec
@@ -480,6 +481,14 @@ LIMIT 1;
 WITH target AS (
     SELECT issue.id FROM issue WHERE issue.id = $1 AND issue.workspace_id = $2
 ),
+cleared_member_rescope_receipts AS (
+    DELETE FROM member_rescope_receipt WHERE issue_id IN (SELECT id FROM target)
+),
+cleared_member_rescope_directives AS (
+    DELETE FROM member_rescope_directive WHERE comment_id IN (
+        SELECT comment.id FROM comment JOIN target ON target.id = comment.issue_id
+    )
+),
 cleared_wakeup_receipts AS (
  DELETE FROM issue_wakeup_receipt WHERE wakeup_id IN (SELECT id FROM issue_wakeup WHERE issue_id IN (SELECT target.id FROM target))
 ),
@@ -509,6 +518,17 @@ cleared_unread AS (
 ),
 cleared_environments AS (
     DELETE FROM issue_environment WHERE issue_id IN (SELECT target.id FROM target)
+),
+cleared_environment_commands AS (
+    DELETE FROM issue_environment_command WHERE issue_id IN (SELECT target.id FROM target)
+),
+cleared_environment_configs AS (
+    DELETE FROM issue_environment_config WHERE issue_id IN (SELECT target.id FROM target)
+),
+-- task_context_receipt has no FK; the issue's tasks go by the legacy cascade,
+-- so their receipts are swept here by the issue_id copied onto each row.
+cleared_task_context_receipts AS (
+    DELETE FROM task_context_receipt WHERE issue_id IN (SELECT target.id FROM target)
 )
 DELETE FROM issue WHERE issue.id IN (SELECT target.id FROM target);
 
@@ -516,7 +536,7 @@ DELETE FROM issue WHERE issue.id IN (SELECT target.id FROM target);
 -- See ListIssues for the semantics of involves_user_id (mirrors the 4-branch
 -- filter; member-direct assignment is intentionally excluded).
 SELECT i.id, i.workspace_id, i.title, i.description, i.status, i.priority,
-       i.assignee_type, i.assignee_id, i.creator_type, i.creator_id,
+       i.assignee_type, i.assignee_id, i.creator_type, i.creator_id, i.requester_user_id,
        i.parent_issue_id, i.position, i.start_date, i.due_date, i.created_at, i.updated_at, i.last_activity_at, i.number, i.project_id, i.metadata, i.stage, i.properties,
        i.revision, i.duplicate_of_issue_id
 FROM issue i
@@ -527,6 +547,7 @@ WHERE i.workspace_id = $1
   AND (sqlc.narg('assignee_id')::uuid IS NULL OR i.assignee_id = sqlc.narg('assignee_id'))
   AND (sqlc.narg('assignee_ids')::uuid[] IS NULL OR i.assignee_id = ANY(sqlc.narg('assignee_ids')::uuid[]))
   AND (sqlc.narg('creator_id')::uuid IS NULL OR i.creator_id = sqlc.narg('creator_id'))
+  AND (sqlc.narg('created_by_user_id')::uuid IS NULL OR (i.creator_type = 'member' AND i.creator_id = sqlc.narg('created_by_user_id')) OR i.requester_user_id = sqlc.narg('created_by_user_id'))
   AND (sqlc.narg('project_id')::uuid IS NULL OR i.project_id = sqlc.narg('project_id'))
   -- MUL-8472: private projects the caller cannot see.
   AND (sqlc.narg('hidden_project_ids')::uuid[] IS NULL OR i.project_id IS NULL OR NOT (i.project_id = ANY(sqlc.narg('hidden_project_ids')::uuid[])))
@@ -631,6 +652,7 @@ WHERE i.workspace_id = $1
   AND (sqlc.narg('assignee_id')::uuid IS NULL OR i.assignee_id = sqlc.narg('assignee_id'))
   AND (sqlc.narg('assignee_ids')::uuid[] IS NULL OR i.assignee_id = ANY(sqlc.narg('assignee_ids')::uuid[]))
   AND (sqlc.narg('creator_id')::uuid IS NULL OR i.creator_id = sqlc.narg('creator_id'))
+  AND (sqlc.narg('created_by_user_id')::uuid IS NULL OR (i.creator_type = 'member' AND i.creator_id = sqlc.narg('created_by_user_id')) OR i.requester_user_id = sqlc.narg('created_by_user_id'))
   AND (sqlc.narg('project_id')::uuid IS NULL OR i.project_id = sqlc.narg('project_id'))
   -- MUL-8472: private projects the caller cannot see.
   AND (sqlc.narg('hidden_project_ids')::uuid[] IS NULL OR i.project_id IS NULL OR NOT (i.project_id = ANY(sqlc.narg('hidden_project_ids')::uuid[])))
@@ -726,6 +748,8 @@ SELECT parent_issue_id,
 FROM issue
 WHERE workspace_id = $1
   AND parent_issue_id IS NOT NULL
+  -- MUL-8472: private projects the caller cannot see.
+  AND (sqlc.narg('hidden_project_ids')::uuid[] IS NULL OR project_id IS NULL OR NOT (project_id = ANY(sqlc.narg('hidden_project_ids')::uuid[])))
 GROUP BY parent_issue_id;
 
 -- SearchIssues: moved to handler (dynamic SQL for multi-word search support).
@@ -746,16 +770,63 @@ WHERE id = sqlc.arg('id') AND workspace_id = sqlc.arg('workspace_id')
 RETURNING id, workspace_id, metadata, revision;
 
 -- name: DeleteIssueMetadataKey :one
--- Atomically removes a single key from the issue's metadata JSONB.
--- Deleting a missing key is a no-op (returns no rows).
+-- Atomically removes a single key from the issue's metadata JSONB, optionally
+-- only when its current value is JSONB-equal to expected_value. The locked
+-- snapshot lets the caller return the exact current value on a mismatch
+-- without mutating the row or racing a follow-up read. A missing key is a
+-- no-op; a missing issue returns no rows.
+WITH expected AS (
+    SELECT sqlc.narg('expected_value')::jsonb AS value
+), current_issue AS MATERIALIZED (
+    SELECT source.id, source.workspace_id, source.metadata, source.revision, source.updated_at, source.last_activity_at
+    FROM issue AS source
+    WHERE source.id = sqlc.arg('id') AND source.workspace_id = sqlc.arg('workspace_id')
+    FOR UPDATE
+), deleted AS (
+    UPDATE issue AS issue_row SET
+        metadata = current_issue.metadata - sqlc.arg('key')::text,
+        revision = current_issue.revision + 1,
+        last_activity_at = GREATEST(COALESCE(current_issue.last_activity_at, current_issue.updated_at), now()),
+        updated_at = now()
+    FROM current_issue, expected
+    WHERE issue_row.id = current_issue.id
+      AND current_issue.metadata ? sqlc.arg('key')::text
+      AND (expected.value IS NULL OR current_issue.metadata -> sqlc.arg('key')::text = expected.value)
+    RETURNING issue_row.id, issue_row.workspace_id, issue_row.metadata, issue_row.revision
+)
+SELECT current_issue.id,
+       current_issue.workspace_id,
+       (CASE WHEN deleted.id IS NOT NULL THEN deleted.metadata ELSE current_issue.metadata END)::jsonb AS metadata,
+       (CASE WHEN deleted.id IS NOT NULL THEN deleted.revision ELSE current_issue.revision END)::bigint AS revision,
+       (deleted.id IS NOT NULL)::boolean AS deleted,
+       (current_issue.metadata ? sqlc.arg('key')::text)::boolean AS key_exists,
+       (expected.value IS NOT NULL
+           AND current_issue.metadata ? sqlc.arg('key')::text
+           AND current_issue.metadata -> sqlc.arg('key')::text IS DISTINCT FROM expected.value)::boolean AS conflict,
+       (current_issue.metadata -> sqlc.arg('key')::text)::jsonb AS current_value
+FROM current_issue CROSS JOIN expected
+LEFT JOIN deleted ON TRUE;
+
+-- name: SetIssueCurrentState :one
+-- Replaces the complete reserved current_state record atomically. The handler
+-- validates every user field and supplies updated_by; the database stamps the
+-- commit time and revision in the same write so provenance cannot lag the
+-- metadata revision under concurrent issue updates.
 UPDATE issue SET
-    metadata = metadata - sqlc.arg('key')::text,
+    metadata = jsonb_set(
+        metadata,
+        '{current_state}',
+        sqlc.arg('current_state')::jsonb || jsonb_build_object(
+            'updated_at', now(),
+            'issue_revision', revision + 1
+        ),
+        true
+    ),
     revision = revision + 1,
     last_activity_at = GREATEST(COALESCE(last_activity_at, updated_at), now()),
     updated_at = now()
 WHERE id = sqlc.arg('id') AND workspace_id = sqlc.arg('workspace_id')
-  AND metadata ? sqlc.arg('key')::text
-RETURNING id, workspace_id, metadata, revision;
+RETURNING metadata, revision, updated_at;
 
 -- name: MarkIssueFirstExecuted :one
 -- Flips first_executed_at from NULL to now() atomically. Returns the row if
@@ -767,14 +838,13 @@ SET first_executed_at = now()
 WHERE id = $1 AND first_executed_at IS NULL
 RETURNING id, workspace_id, creator_type, creator_id, first_executed_at;
 
--- name: CountIssuesUpTo :one
--- Bounded count for issue-limit admission and display. Callers pass only the
--- threshold needed for their decision, avoiding a full scan in an oversized
--- workspace.
-SELECT COUNT(*)::bigint
-FROM (
-    SELECT 1
-    FROM issue
-    WHERE workspace_id = $1
-    LIMIT sqlc.arg('limit')::bigint
-) bounded_issues;
+-- name: ResolveIssueRequester :one
+SELECT t.originator_user_id FROM agent_task_queue t
+JOIN agent a ON a.id = t.agent_id
+WHERE t.id = sqlc.arg(origin_id)::uuid
+  AND a.id = sqlc.arg(creator_id)::uuid
+  AND a.workspace_id = sqlc.arg(workspace_id)::uuid
+  AND t.originator_user_id IS NOT NULL
+  AND t.originator_source = 'direct_human'
+  AND (sqlc.arg(origin_type)::text = 'quick_create'
+       OR (sqlc.arg(origin_type)::text = 'agent_create' AND t.trigger_evidence_kind = 'chat'));

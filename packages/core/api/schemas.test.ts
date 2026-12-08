@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   AgentTaskSchema,
+  IssueSchema,
+  IssueCurrentStateResponseSchema,
   AppConfigSchema,
   WecomInstallationSchema,
   ListWecomInstallationsResponseSchema,
@@ -341,6 +343,33 @@ describe("IssueSchema (via ListIssuesResponseSchema)", () => {
     });
   });
 
+  it("keeps metadata primitive-only and reads the additive current-state sibling", () => {
+    const currentState = {
+      state: "blocked",
+      blocker: "waiting for review",
+      next_action: "check the PR",
+      owner: "agent-1",
+      expiry: null,
+      updated_at: "2026-11-25T12:00:00Z",
+      updated_by: { type: "agent", id: "agent-1" },
+      issue_revision: 8,
+    };
+    const newPayload = {
+      ...baseIssue,
+      metadata: { pipeline_status: "waiting" },
+      current_state: currentState,
+    };
+    const parsed = IssueSchema.parse(newPayload);
+    expect(parsed.metadata).toEqual({ pipeline_status: "waiting" });
+    expect(parsed.current_state).toEqual(currentState);
+
+    // Models an installed pre-feature IssueSchema: it has the old primitive
+    // metadata contract and ignores the additive top-level field.
+    const legacyParsed = IssueSchema.omit({ current_state: true }).parse(newPayload);
+    expect(legacyParsed.metadata).toEqual({ pipeline_status: "waiting" });
+    expect(IssueCurrentStateResponseSchema.parse({ current_state: currentState }).current_state).toEqual(currentState);
+  });
+
   it("defaults metadata to {} when the server omits it (older backend)", () => {
     const { metadata: _omit, ...issueWithoutMetadata } = baseIssue;
     const payload = { issues: [issueWithoutMetadata], total: 1 };
@@ -348,12 +377,17 @@ describe("IssueSchema (via ListIssuesResponseSchema)", () => {
     expect(parsed.issues[0]?.metadata).toEqual({});
   });
 
-  it("rejects metadata with non-primitive values (nested object)", () => {
-    const payload = {
-      issues: [{ ...baseIssue, metadata: { nested: { x: 1 } } }],
-      total: 1,
-    };
-    expect(ListIssuesResponseSchema.safeParse(payload).success).toBe(false);
+  it("drops malformed additive current state without invalidating the issue", () => {
+    const payload = { issues: [{ ...baseIssue, current_state: { state: "blocked" } }], total: 1 };
+    const parsed = ListIssuesResponseSchema.parse(payload);
+    expect(parsed.issues[0]?.id).toBe(baseIssue.id);
+    expect(parsed.issues[0]?.current_state).toBeUndefined();
+  });
+
+  it("does not accept malformed current state on the typed endpoint", () => {
+    expect(IssueCurrentStateResponseSchema.safeParse({
+      current_state: { state: "blocked", blocker: "missing provenance" },
+    }).success).toBe(false);
   });
 
   it("accepts a numeric stage", () => {
@@ -875,6 +909,13 @@ describe("ChatPendingTaskSchema", () => {
       status: "running",
     });
     expect(parsed.queued_tasks).toBeUndefined();
+    expect(parsed.can_supplement).toBeUndefined();
+  });
+
+  it("accepts explicit steering capability and ignores malformed values", () => {
+    expect(ChatPendingTaskSchema.parse({ can_supplement: true }).can_supplement).toBe(true);
+    expect(ChatPendingTaskSchema.parse({ can_supplement: false }).can_supplement).toBe(false);
+    expect(ChatPendingTaskSchema.parse({ can_supplement: "yes" }).can_supplement).toBeUndefined();
   });
 
   it("parses queued task summaries", () => {
@@ -930,6 +971,14 @@ describe("SendChatMessageResponseSchema", () => {
 
   it("ignores a malformed additive queue position without losing the accepted send", () => {
     expect(SendChatMessageResponseSchema.parse({ ...base, queued: "no" }).queued).toBeUndefined();
+  });
+
+  it("preserves steering acceptance and tolerates older or malformed metadata", () => {
+    expect(SendChatMessageResponseSchema.parse({ ...base, steered: true }).steered).toBe(true);
+    expect(SendChatMessageResponseSchema.parse({ ...base, steered: true, message_task_id: "root-task" }).message_task_id).toBe("root-task");
+    expect(SendChatMessageResponseSchema.parse(base).steered).toBeUndefined();
+    expect(SendChatMessageResponseSchema.parse({ ...base, steered: "yes", message_created_at: 42, message_task_id: 42 }))
+      .toMatchObject({ ...base, steered: undefined, message_created_at: undefined, message_task_id: undefined });
   });
 });
 
@@ -1571,6 +1620,16 @@ describe("InboxItemListSchema", () => {
     ).toHaveLength(1);
   });
 
+  it("keeps the row when the issue identifier is unusable", () => {
+    const parsed = parseWithFallback(
+      [row({ issue_identifier: 7 }), row({ id: "inbox-2", issue_identifier: "MUL-7" })],
+      InboxItemListSchema,
+      EMPTY_INBOX_ITEMS,
+      ENDPOINT,
+    );
+    expect(parsed.map((item) => item.issue_identifier)).toEqual([null, "MUL-7"]);
+  });
+
   it("returns the empty fallback when an issue projection is wrong-typed", () => {
     expect(
       parseWithFallback(
@@ -1695,6 +1754,27 @@ describe("AutopilotRunSchema", () => {
     const parsed = parseWithFallback(baseRun, AutopilotRunSchema, FALLBACK_AUTOPILOT_RUN, ENDPOINT);
     expect(parsed.status).toBe("issue_created");
     expect(parsed.reason_code).toBeUndefined();
+  });
+
+  it("preserves recovery identity and ignores malformed optional recovery fields", () => {
+    const planned_at = "2026-07-14T00:00:00Z";
+    const recovery = parseWithFallback(
+      { ...baseRun, source: "schedule", planned_at, recovery_of_run_id: "original" },
+      AutopilotRunSchema,
+      FALLBACK_AUTOPILOT_RUN,
+      ENDPOINT,
+    );
+    expect(recovery.planned_at).toBe(planned_at);
+    expect(recovery.recovery_of_run_id).toBe("original");
+    const malformed = parseWithFallback(
+      { ...baseRun, planned_at: true, recovery_of_run_id: 42 },
+      AutopilotRunSchema,
+      FALLBACK_AUTOPILOT_RUN,
+      ENDPOINT,
+    );
+    expect(malformed.id).toBe(baseRun.id);
+    expect(malformed.planned_at).toBeUndefined();
+    expect(malformed.recovery_of_run_id).toBeUndefined();
   });
 
   it("degrades a malformed response to a non-success fallback (never a false success)", () => {
@@ -2072,6 +2152,11 @@ describe("SidebarProjectPrefsDocSchema", () => {
 // dialog, the "ask your operator" state, the revoked-vs-active badge), so a
 // malformed response must degrade to the safe state rather than a broken one.
 describe("WeCom installation schemas", () => {
+  it("accepts the bot display name while remaining compatible with older servers", () => {
+    expect(WecomInstallationSchema.parse({ id: "i1", bot_name: "Support Bot" }).bot_name).toBe("Support Bot");
+    expect(WecomInstallationSchema.parse({ id: "i1" }).bot_name).toBeUndefined();
+    expect(WecomInstallationSchema.safeParse({ id: "i1", bot_name: 42 }).success).toBe(false);
+  });
   it("parses a well-formed installation", () => {
     const parsed = WecomInstallationSchema.parse({
       id: "i1",
@@ -2516,5 +2601,15 @@ describe("task usage credits", () => {
     });
     expect(parsed.usage).toHaveLength(1);
     expect(parsed.usage?.[0]?.credits_micros).toBeUndefined();
+  });
+});
+
+
+describe("Issue requester compatibility", () => {
+  it("preserves known null versus unknown legacy or malformed values", () => {
+    expect(IssueSchema.parse(baseIssue).requester_id).toBeUndefined();
+    expect(IssueSchema.parse({ ...baseIssue, requester_id: null }).requester_id).toBeNull();
+    expect(IssueSchema.parse({ ...baseIssue, requester_id: "member" }).requester_id).toBe("member");
+    expect(IssueSchema.parse({ ...baseIssue, requester_id: 42 }).requester_id).toBeUndefined();
   });
 });

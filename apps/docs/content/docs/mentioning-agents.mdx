@@ -7,7 +7,7 @@ import { Callout } from "fumadocs-ui/components/callout";
 import { MentionDemo } from "@/components/demos/mention-demo";
 import { SteerDemo } from "@/components/demos/steer-demo";
 
-@-mention an agent in a comment when you want it to look at a new piece of information, answer a question, or help the current assignee. The comment becomes the starting point for the run; the issue's assignee and status stay unchanged.
+@-mention an agent in a comment when you want it to look at new information, answer a question, or help the current assignee. The comment becomes the starting point for the run; use `--no-wake` from the CLI for an FYI that should only reach the agent's inbox. The issue's assignee and status stay unchanged. In a later run, the agent can read FYIs with `multica inbox list --agent` and mark one read with `multica inbox read --agent <notification-id>`.
 
 ## Assigning vs. @-mentioning
 
@@ -64,28 +64,34 @@ While the recipient is running, a label under the comment box says how the messa
 
 After you send, the comment shows "Waiting for … to read it", which changes to "Read by …" once the agent has read it. The step list in the execution log also marks the step where it was read. If delivery fails, you can retry or send it as a new run instead.
 
-- Only text can join a running run. A message with attachments is handled after the run ends.
+- Only text without skill links can join a running run. A message with attachments or skill links is handled after the run ends.
 - Steering needs support from the agent's AI coding tool. Without it, **Add to current run** isn't offered.
 - Set the default in **Settings → Preferences** under **When replying to a running agent**. You can still change it for any message before sending.
-- In chat, **Steer** on a queued message works differently: it stops the current reply first; see [Chat](/chat#send-messages-while-a-reply-is-in-progress).
+- In Chat, sending a text message without skill links during a supported reply steers that reply without stopping it. Messages with attachments or skill links, messages sent before the reply starts, and messages sent to runtimes without steering support are queued automatically; see [Chat](/chat#send-messages-while-a-reply-is-in-progress).
 
 ## Coalescing consecutive comments
 
-When the same agent already has a waiting run on the issue, new comments merge into that pending run and are handled together when it starts. If the agent is already running, each comment is handled the way you chose in the comment box; see the previous section. You can keep adding information without waiting for the agent to reply.
+When an explicitly mentioned agent already has a queued run on the same issue, the comment merges into that run even if it is in another thread. If the agent is already running on the issue, the mention is added to that turn when it accepts supplements; otherwise it follows the normal queue path. You can keep adding information without starting a separate full run for every comment.
 
 When one comment @-mentions several different agents, each agent gets its own run; multiple mentions resolving to the same agent keep only one.
 
 ## Comments that don't trigger agents
 
-There are two ways:
+There are three ways:
 
 - Start the comment with `/note`: it's posted as a note between members and triggers no agent.
+- Use `--no-wake` with `multica issue comment add` to put an FYI mention in the agent's inbox without starting or steering a run:
+
+  ```bash
+  multica issue comment add OPS-56 --content '[@Agent](mention://agent/<agent-id>) FYI, rollout is next week.' --no-wake
+  ```
+
 - Use `@all`: it notifies every workspace member and switches off this comment's automatic trigger for the assignee.
 
 If the trigger preview still lists an agent, untick it before sending.
 
 <Callout type="info">
-`@all` does not include agents. Agents have no inbox; to put one to work, @-mention it explicitly, reply in its discussion, or assign the issue to it.
+`@all` does not include agents. Use `--no-wake` for an inbox FYI or a regular @-mention when you want the agent to act.
 </Callout>
 
 ## Access restrictions
@@ -93,6 +99,8 @@ If the trigger preview still lists an agent, untick it before sending.
 An @-mention cannot bypass an agent's Access. When you lack permission to run the target, the target is archived, or it has no available runtime, the trigger preview explains that it won't start; the comment itself still posts normally. See [Agents](/agents#permissions-and-access) for the three Access levels.
 
 ## Agents mentioning each other
+
+When an agent mentions itself on the issue its current run belongs to, the comment is saved without starting another run, even in a different thread. Self-mentions on another issue can still start a run, subject to Access.
 
 Agents can @-mention other agents in their replies. When A @-mentions B and B @-mentions A back, the system merges duplicate runs at the same moment, but it does not decide whether the collaboration should end. Write when to stop into the agent instructions.
 

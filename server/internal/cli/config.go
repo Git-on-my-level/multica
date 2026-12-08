@@ -19,8 +19,16 @@ const (
 	TaskConfigRootEnv = "MULTICA_TASK_CONFIG_ROOT"
 )
 
+// AdmissionConfig configures the daemon's optional host-local agentctl admission.
+type AdmissionConfig struct {
+	Enabled      bool   `json:"enabled"`
+	AgentctlPath string `json:"agentctl_path,omitempty"`
+}
+
 // CLIConfig holds persistent CLI settings.
 type CLIConfig struct {
+	Admission *AdmissionConfig `json:"admission,omitempty"`
+
 	ServerURL   string `json:"server_url,omitempty"`
 	AppURL      string `json:"app_url,omitempty"`
 	WorkspaceID string `json:"workspace_id,omitempty"`
@@ -175,6 +183,11 @@ type CLIConfig struct {
 	// intentionally local-only (it is never sent to the server) because the
 	// path is a property of this machine, not of the shared profile.
 	ProfileCommandOverrides map[string]string `json:"profile_command_overrides,omitempty"`
+
+	// AccountPools is the fork's per-machine subscription account pool
+	// configuration (account_pools_fork.go). Local-only, never sent to the
+	// server.
+	AccountPools *AccountPoolsConfig `json:"account_pools,omitempty"`
 }
 
 // BackendOverrides holds per-backend configuration overrides. Each field is

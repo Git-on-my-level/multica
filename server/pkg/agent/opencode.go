@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
 // opencodeTerminateGraceNanos optionally overrides, in nanoseconds, how long a
@@ -150,6 +152,8 @@ func (b *opencodeBackend) Execute(ctx context.Context, prompt string, opts ExecO
 	// as the fallback.
 	if useACP, reason := opencodeUsesACP(b.cfg, opts); useACP {
 		return b.executeACP(ctx, execPath, prompt, opts)
+	} else if opts.RequireSameSession {
+		return nil, fmt.Errorf("OpenCode recovery requires ACP to verify the original session: %s", reason)
 	} else {
 		b.cfg.Logger.Info("opencode: using the run transport", "reason", reason)
 	}
@@ -343,18 +347,20 @@ func (b *opencodeBackend) Execute(ctx context.Context, prompt string, opts ExecO
 		_ = stdout.Close()
 	}()
 
+	processDone := openCodeRecordProcessStart(opts)
 	go func() {
 		defer cancel()
 		defer close(msgCh)
 		defer close(resCh)
 
 		startTime := time.Now()
-		scanResult := run.processEvents(stdout, msgCh)
+		scanResult := run.processEventsWithAttempts(stdout, msgCh, opts.OpenCodeAttempt)
 
 		// Wait for process exit, then release the cancellation handler.
 		exitErr := cmd.Wait()
 		close(procDone)
 		releaseProcessGroup(cmd)
+		processDone()
 		duration := time.Since(startTime)
 
 		// Wait closes the process pipes, so a prompt write still blocked when
@@ -417,22 +423,32 @@ func (b *opencodeBackend) Execute(ctx context.Context, prompt string, opts ExecO
 			DurationMs: duration.Milliseconds(),
 			SessionID:  scanResult.sessionID,
 			Usage:      usage,
+			AutopilotOverloadWithoutOutput: opts.ObserveAutopilotOverload && scanResult.overloadWithoutOutput &&
+				writeErr == nil && scanResult.status == "failed" && scanResult.errMsg == taskfailure.AutopilotOverloadDiagnostic,
 		}
 	}()
 
 	return &Session{Messages: msgCh, Result: resCh}, nil
 }
 
+func openCodeRecordProcessStart(opts ExecOptions) func() {
+	if opts.OpenCodeProcessStarted != nil {
+		return opts.OpenCodeProcessStarted()
+	}
+	return func() {}
+}
+
 // ── Event handlers ──
 
 // eventResult holds the accumulated state from processing the event stream.
 type eventResult struct {
-	status           string
-	errMsg           string
-	output           string
-	sessionID        string
-	usage            TokenUsage // accumulated token usage across all steps
-	noTerminalSignal bool       // guard fired: the stream ended without evidence the run actually finished
+	overloadWithoutOutput bool
+	status                string
+	errMsg                string
+	output                string
+	sessionID             string
+	usage                 TokenUsage // accumulated token usage across all steps
+	noTerminalSignal      bool       // guard fired: the stream ended without evidence the run actually finished
 	// sawTerminalSignal is positive evidence that the run actually finished: a
 	// step_finish closed the last step with no continuation pending and with
 	// something to show for it. It is NOT the negation of noTerminalSignal — a
@@ -446,6 +462,10 @@ type eventResult struct {
 // processEvents reads JSON lines from r, dispatches events to ch, and returns
 // the accumulated result. This is the core scanner loop, extracted for testability.
 func (b *opencodeBackend) processEvents(r io.Reader, ch chan<- Message) eventResult {
+	return b.processEventsWithAttempts(r, ch, nil)
+}
+
+func (b *opencodeBackend) processEventsWithAttempts(r io.Reader, ch chan<- Message, observeAttempt func(bool)) eventResult {
 	var output strings.Builder
 	var sessionID string
 	var usage TokenUsage
@@ -495,6 +515,8 @@ func (b *opencodeBackend) processEvents(r io.Reader, ch chan<- Message) eventRes
 	// terminal signal. See the EOF check below for why.
 	exitIsTerminal := opencodeUsesV2Contract(b.cfg)
 
+	otherOutput := false
+
 	scanner := newAgentStreamScanner(r)
 
 	for scanner.Scan() {
@@ -505,7 +527,20 @@ func (b *opencodeBackend) processEvents(r io.Reader, ch chan<- Message) eventRes
 
 		var event opencodeEvent
 		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			otherOutput = true
 			continue
+		}
+
+		if observeAttempt != nil {
+			switch event.Type {
+			case "step_start":
+				observeAttempt(false)
+			case "retry", "error":
+				if event.Error != nil && (string(event.Error.Status) == "429" ||
+					event.Error.Data != nil && string(event.Error.Data.StatusCode) == "429") {
+					observeAttempt(true)
+				}
+			}
 		}
 
 		if event.SessionID != "" {
@@ -513,6 +548,24 @@ func (b *opencodeBackend) processEvents(r io.Reader, ch chan<- Message) eventRes
 			// Publish it for the cancellation handler, which needs a session id
 			// to interrupt a 2.x run server-side. No-op when b has no tracker.
 			b.session.set(event.SessionID)
+		}
+
+		switch event.Type {
+		case "step_start":
+		case "step_finish":
+			// The CLI only emits tool_use after the tool finishes. A step
+			// that requested a tool is already ambiguous at this boundary.
+			tokens := event.Part.Tokens
+			if event.Part.Reason == "tool-calls" || (tokens != nil && (tokens.Output > 0 || tokens.Reasoning > 0)) {
+				otherOutput = true
+			}
+		case "error":
+			if event.Error == nil || event.Error.Message() != taskfailure.AutopilotOverloadDiagnostic {
+				otherOutput = true
+			}
+		default:
+			// Includes tool calls that may have been dropped by trySend.
+			otherOutput = true
 		}
 
 		switch event.Type {
@@ -575,6 +628,7 @@ func (b *opencodeBackend) processEvents(r io.Reader, ch chan<- Message) eventRes
 
 	// Check for scanner errors (e.g. broken pipe, read errors).
 	if scanErr := scanner.Err(); scanErr != nil {
+		otherOutput = true
 		b.cfg.Logger.Warn("opencode stdout scanner error", "error", scanErr)
 		if finalStatus == "completed" {
 			finalStatus = "failed"
@@ -623,12 +677,13 @@ func (b *opencodeBackend) processEvents(r io.Reader, ch chan<- Message) eventRes
 	}
 
 	return eventResult{
-		status:           finalStatus,
-		errMsg:           finalError,
-		output:           output.String(),
-		sessionID:        sessionID,
-		usage:            usage,
-		noTerminalSignal: noTerminalSignal,
+		overloadWithoutOutput: finalError == taskfailure.AutopilotOverloadDiagnostic && !otherOutput,
+		status:                finalStatus,
+		errMsg:                finalError,
+		output:                output.String(),
+		sessionID:             sessionID,
+		usage:                 usage,
+		noTerminalSignal:      noTerminalSignal,
 		// On 2.x a step_finish proves only that an intermediate step closed —
 		// the final one routinely never reports — so the stream never carries
 		// positive proof of completion there, and a failed prompt write must
@@ -896,8 +951,9 @@ type opencodeToolState struct {
 // `{"type": "provider.invalid-output", "message": …}`. Both are decoded so a
 // 2.x failure surfaces its real cause instead of "unknown opencode error".
 type opencodeError struct {
-	Name string           `json:"name,omitempty"`
-	Data *opencodeErrData `json:"data,omitempty"`
+	Status json.RawMessage  `json:"status,omitempty"`
+	Name   string           `json:"name,omitempty"`
+	Data   *opencodeErrData `json:"data,omitempty"`
 	// 2.x shape.
 	Type string `json:"type,omitempty"`
 	Msg  string `json:"message,omitempty"`
@@ -921,5 +977,6 @@ func (e *opencodeError) Message() string {
 }
 
 type opencodeErrData struct {
-	Message string `json:"message,omitempty"`
+	StatusCode json.RawMessage `json:"statusCode,omitempty"`
+	Message    string          `json:"message,omitempty"`
 }

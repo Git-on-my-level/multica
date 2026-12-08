@@ -130,7 +130,7 @@ The parent's assignee is already woken by this rule, so do not add a "Sub-issues
 
 On a single issue, any workspace member can turn this rule off or rewrite its instruction (up to 4,000 bytes); agents cannot change it. Once changed, that issue no longer follows the workspace default.
 
-Workspace owners and admins set the defaults in **Settings → Wakeups**: whether the rule is on by default (it is) and the default instruction. With no default instruction, the built-in one is used. The page also shows how many open issues use their own setting.
+Workspace owners and admins set the defaults on the card at the top of the **Issue wakeups** tab: whether the rule is on by default (it is) and the default instruction. With no default instruction, the built-in one is used. The card also shows how many open issues use their own setting; click it to list the system rules.
 
 ## Let agents schedule their own wakeups [#cli]
 
@@ -152,12 +152,16 @@ multica issue wakeup create OPS-56 --event comment.created \
 
 # Wait until the issue is in review
 multica issue wakeup create OPS-56 --until-status in_review --instruction "Check the deliverables and summarize"
+
+# Wait for another issue to change, with a 3-day deadline fallback
+multica issue wakeup create OPS-56 --until-issue-change OPS-49 \
+  --expires-in 72h --on-timeout wake --instruction "Continue from the rollout update"
 ```
 
 - **Time**: `--kind at` with `--after 10m` or `--at <RFC3339 time>`; `--kind every --every 1h` for a fixed interval of at least 1 minute; `--kind cron --cron "<5-field expression>"` with `--timezone` (UTC by default).
 - **Events**: list event names after `--event`, separated by commas. `multica issue wakeup events` lists every event and filter. `--mode continuous` makes the rule repeat.
-- **Conditions**: `--until-status`, `--until-assignee`, `--until-label`, `--until-property`, `--until-children-done [--stage N]`, `--until-pr checks|merged|conflicts`, and `--until-issue <issue> --until-issue-state done|ended|in_review|blocked`. Use one `--until-*` per wakeup, and not together with `--event`.
-- **Endings**: the CLI does not add a deadline for you. Use `--expires-in 72h` or `--expires-at <RFC3339 time>`; `--on-timeout wake` makes an event rule wake the agent once more at the deadline. `--max-fires N` (1–1000) caps how many runs a repeating rule starts.
+- **Conditions**: `--until-status`, `--until-assignee`, `--until-label`, `--until-property`, `--until-children-done [--stage N]`, `--until-pr checks|merged|conflicts`, `--until-issue <issue> --until-issue-state done|ended|in_review|blocked`, and `--until-issue-change <issue>`. The last option watches another issue's status, current-state record, and comments from its current assignee; the server checks every 30 seconds and wakes only after a change. Use one `--until-*` per wakeup, and not together with `--event`.
+- **Endings and limits**: the CLI does not add a deadline for you. Use `--expires-in 72h` or `--expires-at <RFC3339 time>`; `--on-timeout wake` makes an event rule wake the agent once more at the deadline. Timer-only wakeups are limited to one per agent and issue every two hours, and are deferred while the issue being woken is blocked. Prefer a change condition with a deadline as fallback over repeated timers. `--max-fires N` (1–1000) caps how many runs a repeating rule starts.
 - **Where results go**: `--parent <comment-id>` keeps the woken run's reply in the original thread.
 
 To manage existing rules:

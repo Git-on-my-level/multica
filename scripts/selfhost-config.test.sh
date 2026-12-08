@@ -260,6 +260,10 @@ process.stdin.on("end", () => {
   for (const service of ["backend", "frontend"]) {
     console.log(service + "=" + config.services[service].ports[0].published);
   }
+  if (config.services.backend.build) {
+    console.log("backend_commit=" + config.services.backend.build.args.COMMIT);
+  }
+  console.log("postgres_password=" + config.services.postgres.environment.POSTGRES_PASSWORD);
 });
 ' >>"$STUB_PUBLISHED_RECORD"
   ;;
@@ -557,5 +561,73 @@ for shadowed_alias in BACKEND_PORT API_PORT SERVER_PORT; do
     "${shadowed_alias}=9600" '' >/dev/null
   require_consistent "env-file ${shadowed_alias} over the same shell variable" 9700
 done
+
+# ---------------------------------------------------------------------------
+# First run without an env file (regression for #10522)
+#
+# The recipe writes .env, including a random POSTGRES_PASSWORD, and then starts
+# Compose. Compose must receive that generated password. A database initialised
+# with any other value stops authenticating the backend the next time the
+# containers are recreated from the env file. run_recipe always seeds .env, so
+# this path needs its own driver.
+# ---------------------------------------------------------------------------
+
+# Args: <target> [worktree]. With `worktree`, a .env.worktree is present, the
+# way a contributor checkout looks after `make worktree-env`. The recipe still
+# writes .env and Compose still reads .env, so its password must win there too.
+run_first_recipe() {
+  local target=$1 layout=${2:-}
+
+  rm -f "$recipe_dir/.env" "$recipe_dir/.env.worktree"
+  if [ "$layout" = "worktree" ]; then
+    printf 'POSTGRES_PASSWORD=worktree-password\n' >"$recipe_dir/.env.worktree"
+  fi
+  : >"$record"
+  : >"$curl_log"
+
+  (
+    cd "$recipe_dir" || exit 1
+    env PATH="$stub_dir:$PATH" \
+      REAL_DOCKER="$real_docker" \
+      STUB_PUBLISHED_RECORD="$record" \
+      STUB_CURL_LOG="$curl_log" \
+      make "$target"
+  )
+}
+
+for first_run_target in selfhost selfhost-build; do
+  for first_run_layout in "" worktree; do
+    run_first_recipe "$first_run_target" "$first_run_layout" >/dev/null
+    generated_password="$(sed -n 's/^POSTGRES_PASSWORD=//p' "$recipe_dir/.env")"
+    received_password="$(grep '^postgres_password=' "$record" | tail -n 1 | cut -d= -f2- || true)"
+
+    if [ -z "$generated_password" ] || [ "$received_password" != "$generated_password" ]; then
+      echo "[$first_run_target first run${first_run_layout:+ with .env.$first_run_layout}] Compose did not receive the POSTGRES_PASSWORD written to .env"
+      echo "  written to .env: ${generated_password:-<none>}"
+      echo "  received by Compose: ${received_password:-<none>}"
+      exit 1
+    fi
+  done
+done
+rm -f "$recipe_dir/.env.worktree"
+
+snapshot_commit=0123456789abcdef0123456789abcdef01234567
+run_recipe selfhost-build '' '' "BUILD_COMMIT=$snapshot_commit" >/dev/null
+require_env "$(cat "$record")" "backend_commit=$snapshot_commit"
+run_recipe selfhost-build '' '' '' >/dev/null
+require_env "$(cat "$record")" 'backend_commit=unknown'
+
+git -C "$recipe_dir" init -q
+printf '.env\n' >"$recipe_dir/.gitignore"
+git -C "$recipe_dir" add .
+git -C "$recipe_dir" -c user.name='Test' -c user.email='test@example.test' \
+  -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -qm 'Test source'
+checkout_commit="$(git -C "$recipe_dir" rev-parse HEAD)"
+run_recipe selfhost-build '' '' '' >/dev/null
+require_env "$(cat "$record")" "backend_commit=$checkout_commit"
+
+printf '\n# Local change\n' >>"$recipe_dir/Makefile"
+run_recipe selfhost-build '' "BUILD_COMMIT=$checkout_commit" '' >/dev/null
+require_env "$(cat "$record")" 'backend_commit=unknown'
 
 echo "self-host env derivation ok"

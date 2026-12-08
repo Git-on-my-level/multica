@@ -24,6 +24,19 @@ type Backend interface {
 
 // ExecOptions configures a single execution.
 type ExecOptions struct {
+	// ObserveAutopilotOverload asks supporting backends to attest that the
+	// exact overload ended the turn before any agent output or tool work.
+	ObserveAutopilotOverload bool
+
+	// OpenCodeAttempt reports the run transport's step starts and structured
+	// HTTP 429 retry/error events. True identifies a throttled attempt.
+	OpenCodeAttempt func(throttled bool)
+	// OpenCodeProcessStarted registers a started run or ACP process. Its
+	// returned callback runs after that process has completed cleanup.
+	OpenCodeProcessStarted func() func()
+
+	// SkillInvocation is set only for validated member-authored skill selections.
+	SkillInvocation *SkillInvocation
 	// EnableTaskSupplement installs provider hooks only for runs whose daemon/server
 	// capability handshake enabled additional messages.
 	EnableTaskSupplement bool
@@ -77,6 +90,8 @@ type ExecOptions struct {
 	// HandshakeTimeout; when both are zero Codex uses separate built-in defaults.
 	ThreadHandshakeTimeout time.Duration
 	ResumeSessionID        string // if non-empty, resume a previous agent session
+	RequireSameSession     bool   // Never create a new conversation for a pinned retry.
+	RequireCursorResume    bool   // Cursor recovery must use ResumeSessionID without CLI overrides.
 	// ResumeExpected records that this task intended to continue a prior
 	// conversation, independent of ResumeSessionID (which a fallback retry may
 	// clear). When it is true but the backend ends up on a fresh thread — the
@@ -172,6 +187,15 @@ type ExecOptions struct {
 	// can trip its idle watchdog. Take the snapshot and report on your own
 	// goroutine.
 	OnUsage func(map[string]TokenUsage)
+	// OnRateLimits optionally receives the account's subscription rate-limit
+	// snapshot each time the agent CLI reports a change (Claude Code's
+	// rate_limit_event, Codex's account/rateLimits/updated). Every call carries
+	// the full merged view, so the latest call supersedes earlier ones.
+	// Backends whose CLI reports no rate limits never call it.
+	//
+	// Like OnUsage it runs on the backend's protocol reader goroutine and MUST
+	// NOT block.
+	OnRateLimits func(RateLimitSnapshot)
 	// piMcpExtensionPath is set by piBackend.Execute after it writes the
 	// temporary MCP extension. The daemon does not fill it.
 	piMcpExtensionPath string
@@ -305,6 +329,10 @@ type Result struct {
 	DurationMs int64
 	SessionID  string
 	Usage      map[string]TokenUsage // keyed by model name
+	// AutopilotOverloadWithoutOutput is positive evidence from a backend's
+	// source stream, before the best-effort Messages channel. Leave false
+	// if the backend cannot confirm it observed the whole turn.
+	AutopilotOverloadWithoutOutput bool
 	// ResumeRejected is positive evidence that this run's requested resume
 	// was permanently refused — the transcript is gone, the session belongs to
 	// another provider account, OR the session still exists but its history
@@ -341,15 +369,10 @@ type Result struct {
 	// requested session from future lookups. Backends must not set this together
 	// with ResumeRejected; the latter means the session is permanently unusable.
 	ResumeRejectedTransient bool
-	// codexInitializeRetrySafe is provider-internal evidence that an
-	// initialize timeout happened before semantic activity and after the
-	// process tree was reaped. It is intentionally not part of the public
-	// result contract.
-	codexInitializeRetrySafe bool
 	// codexStartupRefreshRetrySafe is provider-internal evidence that the
 	// first turn produced no semantic progress because Codex could not load
 	// its model catalog, and that the process tree was reaped afterwards.
-	// Like codexInitializeRetrySafe it is not part of the public contract.
+	// It is not part of the public contract.
 	codexStartupRefreshRetrySafe bool
 }
 
@@ -433,6 +456,8 @@ var SupportedTypes = []string{
 	"grok",
 	"qwen",
 	"qwenpaw",
+	"droid",
+	"amp",
 	"mcode",
 	"muse",
 	"dim",
@@ -477,6 +502,8 @@ var resumeRejectionUndetectable = map[string]bool{
 	"deveco":      true,
 	"opencode":    true,
 	"codearts":    true,
+	"droid":       true,
+	"amp":         true,
 }
 
 // ResumeRejectionUndetectable reports whether agentType is a backend that
@@ -546,6 +573,10 @@ func New(agentType string, cfg Config) (Backend, error) {
 		return &qwenBackend{cfg: cfg}, nil
 	case "qwenpaw":
 		return &qwenpawBackend{cfg: cfg}, nil
+	case "droid":
+		return &droidBackend{cfg: cfg}, nil
+	case "amp":
+		return &ampBackend{cfg: cfg}, nil
 	case "mcode":
 		return &mcodeBackend{cfg: cfg}, nil
 	case "muse":
@@ -604,6 +635,8 @@ var launchHeaders = map[string]string{
 	"grok":        "grok agent stdio",
 	"qwen":        "qwen -p (stream-json)",
 	"qwenpaw":     "qwenpaw acp",
+	"droid":       "droid exec (stream-json)",
+	"amp":         "amp --execute (stream-json)",
 	"dim":         "dim acp",
 	"mcode":       "mcode acp",
 	"omp":         "omp acp",

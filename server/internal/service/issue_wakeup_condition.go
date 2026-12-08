@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
@@ -27,12 +28,14 @@ const (
 	conditionDiagnosticPrefix = "Condition pending: "
 )
 
+var errWakeupConditionHidden = errors.New("wakeup condition issue is not visible")
+
 // WakeupCondition is a structured predicate the platform evaluates itself, so
 // a rule only wakes its agent when the predicate becomes true. It compares
 // stored facts (a field value, sub-issue status, a linked pull request's
 // state); it does not interpret business meaning.
 type WakeupCondition struct {
-	// issue_field | children_done | pull_request | other_issue | merge_return
+	// issue_field | children_done | pull_request | other_issue | other_issue_changes | merge_return
 	Type string `json:"type"`
 	// issue_field: status | assignee | label | property
 	Field        string          `json:"field,omitempty"`
@@ -68,7 +71,7 @@ var (
 )
 
 func conditionDiagnostic(err error) bool {
-	return errors.Is(err, errMergeReturnCustody) || errors.Is(err, errPRSnapshotsUnavailable) || errors.Is(err, errPRNotLinked) || errors.Is(err, errPRSnapshotPending) || errors.Is(err, errPRConflictsUnsupported)
+	return errors.Is(err, errMergeReturnCustody) || errors.Is(err, errPRSnapshotsUnavailable) || errors.Is(err, errPRNotLinked) || errors.Is(err, errPRSnapshotPending) || errors.Is(err, errPRConflictsUnsupported) || errors.Is(err, errWakeupConditionHidden)
 }
 
 func badCondition(msg string) error {
@@ -217,11 +220,64 @@ func validateCondition(ctx context.Context, tx pgx.Tx, issue db.Issue, raw json.
 			return nil, nil, err
 		}
 		out = WakeupCondition{Type: c.Type, IssueID: util.UUIDToString(id), State: c.State, Identifier: identifier}
+	case "other_issue_changes":
+		id, err := uuidArg(c.IssueID, "issue_id")
+		if err != nil {
+			return nil, nil, err
+		}
+		if id == issue.ID {
+			return nil, nil, badCondition("watch another issue, not this one")
+		}
+		var identifier string
+		err = tx.QueryRow(ctx, "SELECT ws.issue_prefix||'-'||i.number FROM issue i JOIN workspace ws ON ws.id=i.workspace_id WHERE i.workspace_id=$1 AND i.id=$2", ws, id).Scan(&identifier)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, badCondition("unknown issue")
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		out = WakeupCondition{Type: c.Type, IssueID: util.UUIDToString(id), Identifier: identifier}
 	default:
-		return nil, nil, badCondition("type must be issue_field, children_done, pull_request, other_issue or merge_return")
+		return nil, nil, badCondition("type must be issue_field, children_done, pull_request, other_issue, other_issue_changes or merge_return")
 	}
 	normalized, _ := json.Marshal(out)
 	return normalized, events, nil
+}
+
+// checkWakeupConditionAccess ensures a run can only observe another issue's
+// private state when both the wakeup creator and the target agent's owner can
+// see that project. Read only project_id here; the condition evaluator reads
+// the actual state later, after this check has passed.
+func checkWakeupConditionAccess(ctx context.Context, rows interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, q *db.Queries, workspaceID, requesterID, agentOwnerID pgtype.UUID, raw []byte) error {
+	var c WakeupCondition
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil // Let validateCondition return the input error on save.
+	}
+	if c.Type != "other_issue_changes" {
+		return nil
+	}
+	issueID, err := util.ParseUUID(c.IssueID)
+	if err != nil {
+		return nil // Let validateCondition return the input error on save.
+	}
+	var projectID pgtype.UUID
+	err = rows.QueryRow(ctx, "SELECT project_id FROM issue WHERE workspace_id=$1 AND id=$2", workspaceID, issueID).Scan(&projectID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errWakeupConditionHidden
+	}
+	if err != nil {
+		return err
+	}
+	hidden, err := projectaccess.ForPrincipals(ctx, q, workspaceID, requesterID, agentOwnerID)
+	if err != nil {
+		return fmt.Errorf("resolve wakeup condition project access: %w", err)
+	}
+	if !hidden.CanSeeProject(projectID) {
+		return errWakeupConditionHidden
+	}
+	return nil
 }
 
 // evaluateCondition reports whether the predicate holds, a fingerprint of the
@@ -429,6 +485,40 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 			met = status == "blocked"
 		}
 		return met, "issue:" + status, map[string]any{"issue_id": c.IssueID, "status": status}, nil
+	case "other_issue_changes":
+		var status string
+		var currentState []byte
+		var commentID pgtype.UUID
+		err := tx.QueryRow(ctx, `SELECT i.status, COALESCE(i.metadata->'current_state', 'null'::jsonb),
+			(SELECT c.id FROM comment c
+			 WHERE c.issue_id=i.id AND c.created_at>$3
+			   AND c.author_type=CASE WHEN i.assignee_type='squad' THEN 'agent' ELSE i.assignee_type END
+			   AND c.author_id=CASE WHEN i.assignee_type='squad' THEN s.leader_id ELSE i.assignee_id END
+			 ORDER BY c.created_at DESC, c.id DESC LIMIT 1)
+			FROM issue i LEFT JOIN squad s ON i.assignee_type='squad' AND s.id=i.assignee_id
+			WHERE i.id=$1 AND i.workspace_id=$2`, c.IssueID, w.WorkspaceID, w.CreatedAt).Scan(&status, &currentState, &commentID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, "", map[string]any{"issue_id": c.IssueID, "deleted": true}, nil
+		}
+		if err != nil {
+			return false, "", nil, err
+		}
+		comment := ""
+		if commentID.Valid {
+			comment = util.UUIDToString(commentID)
+		}
+		fingerprint, err := json.Marshal(struct {
+			Status       string          `json:"status"`
+			CurrentState json.RawMessage `json:"current_state"`
+			CommentID    string          `json:"assignee_comment_id"`
+		}{Status: status, CurrentState: currentState, CommentID: comment})
+		if err != nil {
+			return false, "", nil, err
+		}
+		return true, "issue_changes:" + string(fingerprint), map[string]any{
+			"issue_id": c.IssueID, "status": status,
+			"current_state": json.RawMessage(currentState), "assignee_comment_id": comment,
+		}, nil
 	}
 	return false, "", nil, fmt.Errorf("unknown condition type %q", c.Type)
 }
@@ -490,11 +580,33 @@ func (s *IssueWakeupService) pollCondition(ctx context.Context, tx pgx.Tx, q *db
 	if !hinted && w.NextFireAt.Valid && w.NextFireAt.Time.After(now) {
 		return w.NextFireAt, nil
 	}
-	met, fingerprint, observed, err := s.evaluateCondition(ctx, tx, q, w)
-	if err != nil && !conditionDiagnostic(err) {
+	var c WakeupCondition
+	if err := json.Unmarshal(w.Condition, &c); err != nil {
 		return w.NextFireAt, err
 	}
-	if err = saveConditionDiagnostic(ctx, q, w, err); err != nil {
+	var met bool
+	var fingerprint string
+	var observed map[string]any
+	var diagnostic error
+	if c.Type == "other_issue_changes" {
+		agent, err := q.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{ID: w.AgentID, WorkspaceID: w.WorkspaceID})
+		if err != nil {
+			return w.NextFireAt, err
+		}
+		if err := checkWakeupConditionAccess(ctx, tx, q, w.WorkspaceID, w.CreatedBy, agent.OwnerID, w.Condition); err != nil {
+			if !errors.Is(err, errWakeupConditionHidden) {
+				return w.NextFireAt, err
+			}
+			diagnostic = errWakeupConditionHidden
+		}
+	}
+	if diagnostic == nil {
+		met, fingerprint, observed, diagnostic = s.evaluateCondition(ctx, tx, q, w)
+	}
+	if diagnostic != nil && !conditionDiagnostic(diagnostic) {
+		return w.NextFireAt, diagnostic
+	}
+	if err := saveConditionDiagnostic(ctx, q, w, diagnostic); err != nil {
 		return w.NextFireAt, err
 	}
 	// condition_state dedups a satisfied predicate; each new satisfaction
@@ -551,7 +663,7 @@ func conditionNewlyMet(previous, current string) bool {
 func conditionFiresOnChange(raw []byte) bool {
 	var c WakeupCondition
 	_ = json.Unmarshal(raw, &c)
-	return c.Type == "pull_request" && c.Event == "checks_finished"
+	return (c.Type == "pull_request" && c.Event == "checks_finished") || c.Type == "other_issue_changes"
 }
 
 // baselineCondition records which facts already satisfy a new or re-enabled

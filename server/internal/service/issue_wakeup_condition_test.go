@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -92,6 +94,81 @@ func TestWakeupConditionFieldValueWakesOnceWhenItHolds(t *testing.T) {
 	}
 	if n := f.Count(t, "SELECT count(*) FROM activity_log WHERE issue_id=$1 AND action='wakeup_created'", issue); n != 1 {
 		t.Fatalf("created timeline entries = %d, want 1", n)
+	}
+}
+
+func TestWakeupOtherIssueChangesChecksProjectAccessOnSaveAndPoll(t *testing.T) {
+	ctx := context.Background()
+	f, s, issue, agent := conditionFixture(t)
+	project := f.Project(t, "Watched issue project")
+	watched := f.Issue(t, "Watched issue", testutil.Cols{"project_id": project})
+	cond := condition(t, map[string]any{"type": "other_issue_changes", "issue_id": watched})
+
+	f.Exec(t, "UPDATE project SET visibility='private' WHERE id=$1", project)
+	if _, err := s.Create(ctx, issue, parseTestUUID(t, f.UserID), pgtype.UUID{}, WakeupInput{
+		AgentID: agent, Kind: "event", Instruction: "Check the other issue", Condition: cond,
+	}); !errors.Is(err, ErrWakeupInput) {
+		t.Fatalf("create against a private watched issue: err=%v, want invalid wakeup", err)
+	}
+
+	f.Exec(t, "UPDATE project SET visibility='workspace' WHERE id=$1", project)
+	w := wakeCreate(t, f, s, issue, WakeupInput{AgentID: agent, Kind: "event", Instruction: "Check the other issue", Condition: cond})
+	f.Exec(t, "UPDATE project SET visibility='private' WHERE id=$1", project)
+	tx, err := f.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := s.pollCondition(ctx, tx, f.q.WithTx(tx), w, time.Now().Add(2*conditionPollInterval)); err != nil {
+		t.Fatalf("poll after access was removed: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var lastError string
+	if err := f.Pool.QueryRow(ctx, "SELECT last_error FROM issue_wakeup WHERE id=$1", w.ID).Scan(&lastError); err != nil {
+		t.Fatal(err)
+	}
+	if want := conditionDiagnosticPrefix + errWakeupConditionHidden.Error(); lastError != want {
+		t.Fatalf("visibility diagnostic = %q, want %q", lastError, want)
+	}
+}
+
+func TestWakeupOtherIssueChangesRequiresBothPrincipalsForPrivateProjects(t *testing.T) {
+	f, agentCreator := newPrincipalFixture(t)
+	agentOwner := f.member(t, fmt.Sprintf("condition-agent-owner-%d", time.Now().UnixNano()))
+	agent := f.privateAgentOwnedBy(t, agentCreator, "wake condition access")
+	f.Exec(t, "UPDATE agent_runtime SET owner_id=$2 WHERE id=(SELECT runtime_id FROM agent WHERE id=$1)", agent, agentOwner)
+	f.Exec(t, "UPDATE agent SET owner_id=$2 WHERE id=$1", agent, agentOwner)
+	invocableByWorkspace(t, f, agent)
+
+	project := f.Project(t, "Private watched issue", testutil.Cols{"visibility": "private"})
+	watched := f.Issue(t, "Private watched issue", testutil.Cols{"project_id": project})
+	condition := condition(t, map[string]any{"type": "other_issue_changes", "issue_id": watched})
+	workspaceID := parseTestUUID(t, f.WorkspaceID)
+	requesterID := parseTestUUID(t, f.UserID)
+	agentOwnerID := parseTestUUID(t, agentOwner)
+	addProjectMember := func(userID string) {
+		t.Helper()
+		f.InsertNoID(t, "project_member", testutil.Cols{"workspace_id": f.WorkspaceID, "project_id": project, "user_id": userID}, "project_id = $1 AND user_id = $2", project, userID)
+	}
+	access := func() error {
+		t.Helper()
+		return checkWakeupConditionAccess(context.Background(), f.Pool, f.q, workspaceID, requesterID, agentOwnerID, condition)
+	}
+
+	addProjectMember(f.UserID)
+	if err := access(); !errors.Is(err, errWakeupConditionHidden) {
+		t.Fatalf("condition visible only to requester: err=%v, want denied because agent owner cannot see it", err)
+	}
+	addProjectMember(agentOwner)
+	f.Exec(t, "DELETE FROM project_member WHERE project_id=$1 AND user_id=$2", project, f.UserID)
+	if err := access(); !errors.Is(err, errWakeupConditionHidden) {
+		t.Fatalf("condition visible only to agent owner: err=%v, want denied because requester cannot see it", err)
+	}
+	addProjectMember(f.UserID)
+	if err := access(); err != nil {
+		t.Fatalf("condition visible to both principals: %v", err)
 	}
 }
 
@@ -194,6 +271,57 @@ func TestWakeupConditionOtherIssueBlocked(t *testing.T) {
 	}
 	if !strings.Contains(task.HandoffNote.String, other) || !strings.Contains(task.HandoffNote.String, `"status":"blocked"`) {
 		t.Fatalf("blocked observation missing from the run: %s", task.HandoffNote.String)
+	}
+}
+
+func TestWakeupConditionOtherIssueChangesWaitsForNewStatusStateOrAssigneeComment(t *testing.T) {
+	f, s, issue, agent := conditionFixture(t)
+	ctx := context.Background()
+	workspace := parseTestUUID(t, f.WorkspaceID)
+	other := f.Issue(t, "Watched issue", testutil.Cols{"status": "in_progress", "assignee_type": "agent", "assignee_id": agent})
+	// Existing assignee comments are part of the baseline, not a new event.
+	f.Comment(t, other, "before registration", testutil.Cols{"author_type": "agent", "author_id": agent})
+	w := wakeCreate(t, f, s, issue, WakeupInput{AgentID: agent, Kind: "event", Mode: "continuous", Instruction: "Continue when this issue changes",
+		Condition: condition(t, map[string]any{"type": "other_issue_changes", "issue_id": other})})
+	tick := func() db.IssueWakeup {
+		t.Helper()
+		f.Exec(t, "UPDATE issue_wakeup SET next_fire_at=now()-interval '1 second' WHERE id=$1", w.ID)
+		if err := s.TickWorkspaces(ctx, workspace); err != nil {
+			t.Fatal(err)
+		}
+		got, err := f.q.LocklessWakeup(ctx, w.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	finishRun := func() {
+		t.Helper()
+		f.Exec(t, "UPDATE agent_task_queue SET status='completed',completed_at=now() WHERE context->>'wakeup_id'=$1 AND status='queued'", util.UUIDToString(w.ID))
+	}
+	if got := tick(); got.FireCount != 0 || wakeRuns(t, f, w.ID) != 0 {
+		t.Fatalf("unchanged watched issue fired: fire_count=%d", got.FireCount)
+	}
+	// Status changes are detected from the watched issue's current value.
+	wakeSetStatus(t, f, parseTestUUID(t, other), "in_review")
+	if got := tick(); got.FireCount != 1 || wakeRuns(t, f, w.ID) != 1 {
+		t.Fatalf("status change: fire_count=%d runs=%d", got.FireCount, wakeRuns(t, f, w.ID))
+	}
+	finishRun()
+	if got := tick(); got.FireCount != 1 || wakeRuns(t, f, w.ID) != 1 {
+		t.Fatalf("unchanged status re-fired: fire_count=%d", got.FireCount)
+	}
+	// The reserved current_state record is watched independently of status.
+	f.Exec(t, "UPDATE issue SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{current_state}', $2::jsonb, true) WHERE id=$1", other, `{"state":"blocked","next_action":"review"}`)
+	if got := tick(); got.FireCount != 2 || wakeRuns(t, f, w.ID) != 2 {
+		t.Fatalf("current-state change: fire_count=%d runs=%d", got.FireCount, wakeRuns(t, f, w.ID))
+	}
+	finishRun()
+	// Only a comment authored by the watched issue's current assignee counts.
+	f.Comment(t, other, "assignee update", testutil.Cols{"author_type": "agent", "author_id": agent})
+	got := tick()
+	if got.FireCount != 3 || wakeRuns(t, f, w.ID) != 3 {
+		t.Fatalf("assignee comment: fire_count=%d runs=%d", got.FireCount, wakeRuns(t, f, w.ID))
 	}
 }
 

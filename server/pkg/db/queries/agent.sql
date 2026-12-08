@@ -34,6 +34,15 @@ SELECT * FROM agent
 WHERE id = $1
 FOR UPDATE;
 
+-- name: LockAgentForTaskEnqueue :one
+-- Retry INSERTs resolve their route in a subsequent statement, so lock before
+-- that statement takes its snapshot. The workspace fence keeps the lock order
+-- compatible with teardown. UpdateAgent waits for this lock before sweeping
+-- queued/deferred rows; claims still enforce the current binding.
+SELECT a.id FROM agent a
+WHERE a.id = $1 AND lock_task_owner_rows(a.id, NULL, NULL)
+FOR KEY SHARE OF a;
+
 -- name: GetAgentInWorkspace :one
 SELECT * FROM agent
 WHERE id = $1 AND workspace_id = $2 AND kind = 'user';
@@ -339,6 +348,15 @@ LIMIT @page_limit;
 -- Workflow handoffs pass their original step and source revision explicitly.
 -- A fire_at value admits a durable deferred task outside the pending slot;
 -- existing callers omit it and continue to insert queued tasks.
+-- Lock the selected agent tuple so a rebind that commits during the owner-fence
+-- wait refreshes the runtime used by INSERT. Materialize that locked route once.
+WITH enqueue_agent AS MATERIALIZED (
+    SELECT a.id, COALESCE(a.runtime_id, sqlc.narg(runtime_id)::uuid) AS runtime_id
+    FROM agent a
+    WHERE a.id = sqlc.arg(agent_id)
+      AND lock_task_owner_rows(a.id, sqlc.narg(issue_id), COALESCE(a.runtime_id, sqlc.narg(runtime_id)::uuid))
+    FOR KEY SHARE OF a
+)
 INSERT INTO agent_task_queue (
     agent_id, runtime_id, issue_id, status, priority, trigger_comment_id,
     coalesced_comment_ids, trigger_summary, force_fresh_session, is_leader_task, handoff_note,
@@ -347,9 +365,9 @@ INSERT INTO agent_task_queue (
     workflow_step, fire_at, id
 )
 SELECT
-    $1, $2, $3,
+    sqlc.arg(agent_id), enqueue_agent.runtime_id, sqlc.narg(issue_id),
     CASE WHEN sqlc.narg(fire_at)::timestamptz IS NULL THEN 'queued' ELSE 'deferred' END,
-    $4, sqlc.narg(trigger_comment_id),
+    sqlc.arg(priority), sqlc.narg(trigger_comment_id),
     COALESCE(sqlc.narg(coalesced_comment_ids)::uuid[], '{}'),
     sqlc.narg(trigger_summary),
     COALESCE(sqlc.narg('force_fresh_session')::boolean, FALSE),
@@ -380,10 +398,10 @@ SELECT
     sqlc.narg(trigger_evidence_kind),
     sqlc.narg(trigger_evidence_ref_id),
     -- The issue's status as this task is queued: the workflow step it works on (MUL-7420).
-    COALESCE(sqlc.narg(workflow_step)::text, (SELECT i.status FROM issue i WHERE i.id = $3)),
+    COALESCE(sqlc.narg(workflow_step)::text, (SELECT i.status FROM issue i WHERE i.id = sqlc.narg(issue_id))),
     sqlc.narg(fire_at),
     COALESCE(sqlc.narg('id')::uuid, gen_random_uuid())
-WHERE lock_task_owner_rows($1, $3, $2)
+FROM enqueue_agent
 RETURNING *;
 
 -- name: CreateDeferredChannelIssueTask :one
@@ -394,6 +412,13 @@ RETURNING *;
 -- Channel /issue media resolves after issue creation. Persist the assigned
 -- issue task up front for crash safety, but keep it inert until attachment
 -- binding settles or the fire_at fallback is promoted by the normal sweeper.
+WITH enqueue_agent AS MATERIALIZED (
+    SELECT a.id, COALESCE(a.runtime_id, sqlc.narg(runtime_id)::uuid) AS runtime_id
+    FROM agent a
+    WHERE a.id = sqlc.arg(agent_id)
+      AND lock_task_owner_rows(a.id, sqlc.narg(issue_id), COALESCE(a.runtime_id, sqlc.narg(runtime_id)::uuid))
+    FOR KEY SHARE OF a
+)
 INSERT INTO agent_task_queue (
     agent_id, runtime_id, issue_id, status, priority, trigger_comment_id,
     coalesced_comment_ids, trigger_summary, force_fresh_session, is_leader_task, handoff_note,
@@ -403,7 +428,7 @@ INSERT INTO agent_task_queue (
     workflow_step, id
 )
 SELECT
-    $1, $2, $3, 'deferred', $4, sqlc.narg(trigger_comment_id),
+    sqlc.arg(agent_id), enqueue_agent.runtime_id, sqlc.narg(issue_id), 'deferred', sqlc.arg(priority), sqlc.narg(trigger_comment_id),
     COALESCE(sqlc.narg(coalesced_comment_ids)::uuid[], '{}'),
     sqlc.narg(trigger_summary),
     COALESCE(sqlc.narg('force_fresh_session')::boolean, FALSE),
@@ -426,9 +451,9 @@ SELECT
     sqlc.narg(trigger_evidence_ref_id),
     @fire_at,
     -- The issue's status as this task is queued: the workflow step it works on (MUL-7420).
-    (SELECT i.status FROM issue i WHERE i.id = $3),
+    (SELECT i.status FROM issue i WHERE i.id = sqlc.narg(issue_id)),
     COALESCE(sqlc.narg('id')::uuid, gen_random_uuid())
-WHERE lock_task_owner_rows($1, $3, $2)
+FROM enqueue_agent
 RETURNING *;
 
 -- name: PromoteDeferredChannelIssueTask :one
@@ -463,6 +488,13 @@ WHERE id = @id
 -- The requester who opened the quick-create modal is a direct_human originator
 -- and accountable; attribution provenance is stamped so this path is not a
 -- NULL-source enqueue bypass (MUL-4302 §2).
+WITH enqueue_agent AS MATERIALIZED (
+    SELECT a.id, COALESCE(a.runtime_id, sqlc.narg(runtime_id)::uuid) AS runtime_id
+    FROM agent a
+    WHERE a.id = sqlc.arg(agent_id)
+      AND lock_task_owner_rows(a.id, NULL, COALESCE(a.runtime_id, sqlc.narg(runtime_id)::uuid))
+    FOR KEY SHARE OF a
+)
 INSERT INTO agent_task_queue (
     agent_id, runtime_id, issue_id, status, priority, context, originator_user_id,
     accountable_user_id, runtime_mcp_overlay, runtime_connected_apps,
@@ -470,7 +502,7 @@ INSERT INTO agent_task_queue (
     id
 )
 SELECT
-    $1, $2, NULL, 'queued', $3, $4,
+    sqlc.arg(agent_id), enqueue_agent.runtime_id, NULL, 'queued', sqlc.arg(priority), sqlc.narg(context),
     sqlc.narg(originator_user_id),
     sqlc.narg(accountable_user_id),
     sqlc.narg(runtime_mcp_overlay),
@@ -479,7 +511,7 @@ SELECT
     sqlc.narg(trigger_evidence_kind),
     sqlc.narg(trigger_evidence_ref_id),
     COALESCE(sqlc.narg('id')::uuid, gen_random_uuid())
-WHERE lock_task_owner_rows($1, NULL, $2)
+FROM enqueue_agent
 RETURNING *;
 
 -- name: LinkTaskToIssue :exec
@@ -503,6 +535,15 @@ WHERE id = $1 AND issue_id IS NULL
 -- Preserve a NULL chat_input_task_id for legacy/channel parents rather than
 -- promoting untagged history to the task-owned input path.
 --
+-- An ordinary retry is stamped with the agent's current runtime, as an enqueue is.
+-- Claims fence on agent.runtime_id = task.runtime_id, so a retry stamped with a
+-- runtime the agent moved off while the parent ran would be claimable by neither
+-- daemon (#10717); UpdateAgent re-stamps only rows queued at switch time. An
+-- unbound agent keeps the parent's runtime. A retry that moves leaves the
+-- parent's session behind: it belongs to the runtime that recorded it, and an
+-- attempt that ends before reporting its own would file it under the new one,
+-- where the next claim would be told to resume it.
+--
 -- Keep work_dir for every retry, but clear resume context for unsafe sessions.
 -- Keep failure predicates aligned with resumeUnsafeFailureReason and resume lookups.
 -- Composio uses the agent owner's connection; originator remains audit provenance.
@@ -514,6 +555,10 @@ WHERE id = $1 AND issue_id IS NULL
 -- Chat retry priority keeps older input ahead of newer turns. A non-NULL fire_at
 -- defers dispatch until promotion. max_attempts optionally persists the effective
 -- ceiling; it does not re-enable tasks whose retry budget was disabled.
+-- unstarted_handoff is reserved for the atomic launcher-claim fence: no work
+-- attempt was consumed. It can move the preserved input to an eligible peer,
+-- or keep it deferred on the original health-gated runtime without losing it
+-- to a newer pending task. All ordinary retry callers leave it NULL.
 INSERT INTO agent_task_queue (
     agent_id, runtime_id, issue_id, chat_session_id, autopilot_run_id,
     status, priority, trigger_comment_id, coalesced_comment_ids, trigger_summary, context,
@@ -526,14 +571,32 @@ INSERT INTO agent_task_queue (
     channel_context_revision, handoff_note, workflow_step, id
 )
 SELECT
-    p.agent_id, p.runtime_id, p.issue_id, p.chat_session_id, p.autopilot_run_id,
+    COALESCE(sqlc.narg(target_agent_id)::uuid, p.agent_id),
+    COALESCE(sqlc.narg(target_runtime_id)::uuid,
+             CASE WHEN NOT COALESCE(sqlc.narg(unstarted_handoff)::boolean, false) THEN a.runtime_id END,
+             p.runtime_id),
+    p.issue_id, p.chat_session_id, p.autopilot_run_id,
     CASE WHEN sqlc.narg(fire_at)::timestamptz IS NOT NULL THEN 'deferred' ELSE 'queued' END,
     CASE WHEN p.chat_session_id IS NOT NULL THEN GREATEST(p.priority, 3) ELSE p.priority END,
-    p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary, p.context,
-    CASE WHEN p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity' THEN NULL ELSE p.session_id END,
+    p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary,
+    CASE WHEN COALESCE(sqlc.narg(require_same_session)::boolean, false)
+         THEN COALESCE(p.context, '{}'::jsonb) || jsonb_build_object('same_session_retry', jsonb_build_object(
+             'runtime_id', p.runtime_id, 'session_id', p.session_id))
+         WHEN sqlc.narg(required_resume_session_id)::text IS NULL THEN p.context
+         ELSE COALESCE(p.context, '{}'::jsonb) || jsonb_build_object('cursor_recovery', jsonb_build_object(
+             'runtime_id', p.runtime_id, 'session_id', p.session_id))
+    END,
+    CASE WHEN p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity'
+              OR COALESCE(sqlc.narg(target_runtime_id)::uuid,
+                          CASE WHEN NOT COALESCE(sqlc.narg(unstarted_handoff)::boolean, false) THEN a.runtime_id END,
+                          p.runtime_id) IS DISTINCT FROM p.runtime_id THEN NULL
+         ELSE p.session_id END,
     p.work_dir,
-    p.attempt + 1, COALESCE(sqlc.narg(max_attempts)::int, p.max_attempts), p.id,
-    p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity',
+    p.attempt + CASE WHEN COALESCE(sqlc.narg(unstarted_handoff)::boolean, false) THEN 0 ELSE 1 END,
+    COALESCE(sqlc.narg(max_attempts)::int, p.max_attempts), p.id,
+    CASE WHEN COALESCE(sqlc.narg(unstarted_handoff)::boolean, false)
+         THEN p.force_fresh_session OR sqlc.narg(target_agent_id)::uuid IS NOT NULL
+         ELSE p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity' END,
     p.is_leader_task,
     p.squad_id,
     p.originator_user_id,
@@ -546,14 +609,49 @@ SELECT
     p.channel_context_revision,
     -- Carried for a wakeup's prompt and a workflow handoff's brief (MUL-7420);
     -- rows from before workflow_step existed may hold a retired assignment note.
-    CASE WHEN p.context->>'wakeup_id' IS NOT NULL OR p.workflow_step IS NOT NULL THEN p.handoff_note END,
+    CASE WHEN COALESCE(sqlc.narg(unstarted_handoff)::boolean, false) OR p.context->>'wakeup_id' IS NOT NULL OR p.workflow_step IS NOT NULL THEN p.handoff_note END,
     -- A retry continues its parent's work, so it keeps the parent's step (MUL-7420).
     p.workflow_step,
     -- Named new_task_id, not id: $1 above is the PARENT task's id.
     COALESCE(sqlc.narg('new_task_id')::uuid, gen_random_uuid())
 FROM agent_task_queue p
+LEFT JOIN agent a ON a.id = p.agent_id
 WHERE p.id = $1
-  AND lock_task_owner_rows(p.agent_id, p.issue_id, p.runtime_id)
+  -- A Cursor recovery is safe only on the parent session and runtime.
+  -- The agent enqueue lock serializes this insert with runtime rebinding.
+  AND (sqlc.narg(required_resume_session_id)::text IS NULL OR (
+      p.status = 'failed'
+      AND p.failure_reason = 'agent_error.provider_network'
+      AND p.session_id = sqlc.narg(required_resume_session_id)::text
+      AND p.runtime_id = sqlc.narg(required_resume_runtime_id)::uuid
+      AND COALESCE(jsonb_typeof(p.context), 'object') = 'object'
+      AND p.retired_session_id IS DISTINCT FROM p.session_id
+      AND a.runtime_id = p.runtime_id
+  ))
+  -- Require support in the original runtime's registration at insert time. A
+  -- deferred retry cannot rely on a future upgrade. Claims check the live daemon.
+  AND (NOT COALESCE(sqlc.narg(require_same_session)::boolean, false) OR (
+      p.status = 'failed'
+      AND NULLIF(btrim(p.session_id), '') IS NOT NULL
+      AND NOT p.session_rollout_missing
+      AND p.retired_session_id IS DISTINCT FROM p.session_id
+      AND a.runtime_id = p.runtime_id
+      AND EXISTS (
+          SELECT 1 FROM agent_runtime r
+          WHERE r.id = p.runtime_id
+            AND r.metadata @> '{"capabilities":["same-session-retry-v1"]}'::jsonb
+      )
+      AND sqlc.narg(target_agent_id)::uuid IS NULL
+      AND sqlc.narg(target_runtime_id)::uuid IS NULL
+      AND COALESCE(jsonb_typeof(p.context), 'object') = 'object'
+  ))
+  AND lock_task_owner_rows(
+      COALESCE(sqlc.narg(target_agent_id)::uuid, p.agent_id),
+      p.issue_id,
+      COALESCE(sqlc.narg(target_runtime_id)::uuid,
+               CASE WHEN NOT COALESCE(sqlc.narg(unstarted_handoff)::boolean, false) THEN a.runtime_id END,
+               p.runtime_id)
+  )
 ON CONFLICT (issue_id, agent_id, (COALESCE(comment_thread_id, '00000000-0000-0000-0000-000000000000'::uuid))) WHERE status IN ('queued', 'dispatched')
        OR (status = 'deferred' AND context->>'channel_issue_media_pending' = 'true')
 DO NOTHING
@@ -573,7 +671,8 @@ UPDATE agent_task_queue SET workflow_step = @workflow_step WHERE id = @id;
 --
 -- The caller locks and transfers the pending issue_source_context in the same
 -- transaction. lock_task_owner_rows provides the usual workspace-teardown
--- fence; a deleted workspace therefore yields pgx.ErrNoRows and no task.
+-- fence; a deleted workspace therefore yields pgx.ErrNoRows and no task. Like
+-- CreateRetryTask, the run is stamped with the agent's current runtime (#10717).
 INSERT INTO agent_task_queue (
     agent_id, runtime_id, status, priority, context,
     force_fresh_session, is_leader_task, squad_id,
@@ -582,18 +681,19 @@ INSERT INTO agent_task_queue (
     originator_source, rerun_of_task_id, id
 )
 SELECT
-    p.agent_id, p.runtime_id, 'queued', p.priority, p.context,
+    p.agent_id, COALESCE(a.runtime_id, p.runtime_id), 'queued', p.priority, p.context,
     TRUE, p.is_leader_task, p.squad_id,
     sqlc.arg(actor_user_id), sqlc.arg(actor_user_id),
     sqlc.narg(runtime_mcp_overlay), sqlc.narg(runtime_connected_apps),
     'direct_human', p.id, sqlc.arg(new_task_id)
 FROM agent_task_queue p
+LEFT JOIN agent a ON a.id = p.agent_id
 WHERE p.id = sqlc.arg(source_task_id)
   AND p.status = 'failed'
   AND p.issue_id IS NULL
   AND p.chat_session_id IS NULL
   AND p.autopilot_run_id IS NULL
-  AND lock_task_owner_rows(p.agent_id, p.issue_id, p.runtime_id)
+  AND lock_task_owner_rows(p.agent_id, p.issue_id, COALESCE(a.runtime_id, p.runtime_id))
 RETURNING *;
 
 -- name: DeleteUnstartedQuickCreateRetryTask :execrows
@@ -671,7 +771,10 @@ WITH fence AS MATERIALIZED (
 ),
 reassigned AS (
     UPDATE agent_task_queue
-    SET runtime_id = @new_runtime_id
+    SET runtime_id = @new_runtime_id,
+        -- Preserve the retry marker for terminal claim settlement, but never
+        -- expose the old runtime's session as history on the replacement.
+        session_id = CASE WHEN context ? 'same_session_retry' THEN NULL ELSE session_id END
     WHERE agent_id = @agent_id
       AND status IN ('queued', 'deferred')
       AND runtime_id IS DISTINCT FROM @new_runtime_id
@@ -755,6 +858,17 @@ FROM agent_task_queue
 WHERE parent_task_id = $1
   AND status <> 'cancelled';
 
+-- name: HasRuntimeRetryForParent :one
+-- A cancelled or completed recovery still consumes recovery.
+-- Call while holding LockRuntimeRetryParent.
+SELECT EXISTS (SELECT 1 FROM agent_task_queue WHERE parent_task_id = $1);
+
+-- name: LockRuntimeRetryParent :exec
+-- Serialize deferred recovery creation without taking a task-row lock ahead
+-- of CreateRetryTask's workspace/owner fence (the teardown lock order).
+-- Keep the existing advisory-lock key so offline recovery serializes across upgrades.
+SELECT pg_advisory_xact_lock(hashtextextended(sqlc.arg('task_id')::uuid::text || ':runtime_offline_retry', 0));
+
 -- name: GetAgentTaskInWorkspace :one
 -- Loads a task only when its owning agent lives in the given workspace.
 -- agent_id is NOT NULL on every task row (and ON DELETE CASCADE, so the agent
@@ -778,15 +892,30 @@ WHERE atq.id = $1 AND a.workspace_id = $2;
 -- "any other quick-create-shaped task" (all four FKs NULL) for the same agent —
 -- otherwise a user mashing the create button could fire concurrent quick-creates
 -- whose completion lookup would race over "most recent issue by this agent".
+WITH codex_config AS MATERIALIZED (
+    SELECT c.configuration,
+           a.codex_model_admission_rejection = jsonb_build_array(c.runtime_id, c.configuration) AS rejected
+    FROM codex_model_admission_config c
+    JOIN agent a ON a.id = c.agent_id
+    WHERE c.agent_id = @agent_id AND c.runtime_id = @runtime_id
+)
 UPDATE agent_task_queue
 SET status = 'dispatched',
     dispatched_at = now(),
+    context = COALESCE(
+        (SELECT COALESCE(context, '{}'::jsonb) || jsonb_build_object('codex_model_admission', configuration)
+         FROM codex_config),
+        context - 'codex_model_admission'
+    ),
     prepare_lease_expires_at = now() + make_interval(secs => @prepare_lease_secs::double precision)
 WHERE id = (
     SELECT atq.id FROM agent_task_queue atq
     WHERE atq.agent_id = @agent_id
       AND atq.runtime_id = @runtime_id
       AND atq.status = 'queued'
+      AND (@ignore_codex_model_rejection::boolean OR NOT EXISTS (
+          SELECT 1 FROM codex_config WHERE rejected
+      ))
       AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
       AND EXISTS (
           SELECT 1
@@ -804,6 +933,7 @@ WHERE id = (
                 OR r.visibility = 'private'
             )
             AND r.status = 'online'
+          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
             AND COALESCE(r.last_seen_at, r.updated_at) >=
                 now() - make_interval(secs => @runtime_stale_secs::double precision)
       )
@@ -823,6 +953,18 @@ WHERE id = (
                 AND active.autopilot_run_id IS NULL
               )
             )
+      )
+      -- A shutdown retry retains the interrupted chat turn's place through
+      -- promotion and claim, even when a follow-up has higher priority.
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_task_queue recovery
+          JOIN agent_task_queue interrupted ON interrupted.id = recovery.parent_task_id
+          WHERE recovery.agent_id = atq.agent_id
+            AND recovery.chat_session_id = atq.chat_session_id
+            AND recovery.status IN ('deferred', 'queued')
+            AND recovery.id <> atq.id
+            AND interrupted.failure_reason = 'runtime_recovery'
+            AND recovery.context ? 'same_session_retry'
       )
     ORDER BY atq.priority DESC, atq.created_at ASC, atq.id ASC
     LIMIT 1
@@ -877,17 +1019,29 @@ WHERE id = @task_id
 -- queue so another poll can retry immediately instead of waiting for stale
 -- dispatch recovery. The dispatched_at CAS prevents an old handler from
 -- rolling back a newer reclaim.
-UPDATE agent_task_queue
+-- An undelivered claim follows the current binding when returned to the queue.
+-- Lock the agent before the task, as the binding transaction does.
+WITH enqueue_agent AS MATERIALIZED (
+    SELECT a.id, a.runtime_id FROM agent a
+    WHERE a.id = (SELECT agent_id FROM agent_task_queue WHERE id = @task_id)
+      AND lock_task_owner_rows(a.id, NULL, NULL)
+    FOR KEY SHARE OF a
+)
+UPDATE agent_task_queue AS task
 SET status = 'queued',
+    runtime_id = COALESCE(enqueue_agent.runtime_id, task.runtime_id),
     dispatched_at = NULL,
     prepare_lease_expires_at = NULL,
     delivered_comment_ids = '{}'
-WHERE id = @task_id
-  AND runtime_id = @runtime_id
-  AND status = 'dispatched'
-  AND started_at IS NULL
-  AND dispatched_at = @dispatched_at
-RETURNING *;
+FROM enqueue_agent
+WHERE task.id = @task_id
+  AND task.agent_id = enqueue_agent.id
+  AND task.runtime_id = @runtime_id
+  AND task.status = 'dispatched'
+  AND task.started_at IS NULL
+  AND task.dispatched_at = @dispatched_at
+  AND lock_task_owner_rows(task.agent_id, task.issue_id, COALESCE(enqueue_agent.runtime_id, task.runtime_id))
+RETURNING task.*;
 
 -- name: ReclaimStaleDispatchedTaskForRuntime :one
 -- Re-delivers a task whose previous claim likely succeeded server-side but
@@ -901,6 +1055,7 @@ SET dispatched_at = now(),
 WHERE id = (
     SELECT atq.id FROM agent_task_queue atq
     WHERE atq.runtime_id = $1
+      AND (sqlc.narg(admission_agent_id)::uuid IS NULL OR atq.agent_id = sqlc.narg(admission_agent_id)::uuid)
       AND atq.status = 'dispatched'
       AND atq.started_at IS NULL
       AND atq.dispatched_at < now() - make_interval(secs => @claim_recovery_secs::double precision)
@@ -913,6 +1068,7 @@ WHERE id = (
           JOIN agent_runtime r ON r.id = atq.runtime_id
           WHERE a.id = atq.agent_id
             AND a.runtime_id = atq.runtime_id
+            AND (sqlc.narg(admission_model)::text IS NULL OR COALESCE(a.model, '') = sqlc.narg(admission_model)::text)
             AND (
                 r.visibility = 'public'
                 OR (
@@ -922,10 +1078,13 @@ WHERE id = (
                         OR a.owner_id IS NULL
                         OR r.owner_id = a.owner_id
                         OR a.owner_id = ANY(r.shared_with)
+                        OR (r.workspace_id = a.workspace_id
+                            AND ARRAY[r.owner_id, a.owner_id] <@ private_runtime_policy_members(r.workspace_id))
                     )
                 )
             )
             AND r.status = 'online'
+          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
             AND COALESCE(r.last_seen_at, r.updated_at) >=
                 now() - make_interval(secs => @runtime_stale_secs::double precision)
       )
@@ -961,6 +1120,15 @@ WITH candidates AS MATERIALIZED (
           WHERE a.id = atq.agent_id
             AND a.runtime_id = atq.runtime_id
             AND (
+                NOT @admission_restricted::boolean
+                OR atq.runtime_id = ANY(@unrestricted_runtime_ids::uuid[])
+                OR (
+                    atq.runtime_id::text = (@admission_reclaims::jsonb -> atq.id::text ->> 'runtime_id')
+                    AND atq.agent_id::text = (@admission_reclaims::jsonb -> atq.id::text ->> 'agent_id')
+                    AND COALESCE(a.model, '') = (@admission_reclaims::jsonb -> atq.id::text ->> 'model')
+                )
+            )
+            AND (
                 r.visibility = 'public'
                 OR (
                     r.visibility = 'private'
@@ -969,10 +1137,13 @@ WITH candidates AS MATERIALIZED (
                         OR a.owner_id IS NULL
                         OR r.owner_id = a.owner_id
                         OR a.owner_id = ANY(r.shared_with)
+                        OR (r.workspace_id = a.workspace_id
+                            AND ARRAY[r.owner_id, a.owner_id] <@ private_runtime_policy_members(r.workspace_id))
                     )
                 )
             )
             AND r.status = 'online'
+          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
             AND COALESCE(r.last_seen_at, r.updated_at) >=
                 now() - make_interval(secs => @runtime_stale_secs::double precision)
       )
@@ -1081,7 +1252,10 @@ WITH retired_sessions AS (
       )
 ), latest_per_session AS (
     SELECT DISTINCT ON (t.session_id)
-        t.session_id, t.work_dir, t.runtime_id, t.status, t.failure_reason, t.error,
+        t.session_id, t.work_dir, t.runtime_id, t.status, t.failure_reason,
+        -- Counts in the adapter summary are not upstream HTTP statuses.
+        -- Keep this pattern aligned with taskfailure.WithoutCodebuddyProtocolSummary.
+        regexp_replace(COALESCE(t.error, ''), '^\[codebuddy protocol: exit_code=-?[0-9]+ stdout_bytes=[0-9]+ stderr_bytes=[0-9]+ event_count=[0-9]+ invalid_event_count=[0-9]+ assistant_event_count=[0-9]+ tool_use_count=[0-9]+ saw_result=(true|false) result_is_error=(true|false) result_bytes=[0-9]+ last_assistant_bytes=[0-9]+ scanner_error=(true|false)\]$', '', 'gn') AS error,
         t.started_at, t.issue_snapshot,
         COALESCE(t.completed_at, t.started_at, t.dispatched_at, t.created_at) AS terminal_at
     FROM agent_task_queue t
@@ -1108,7 +1282,7 @@ WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
     status IN ('completed', 'cancelled')
     OR (
       status = 'failed'
-      AND COALESCE(failure_reason, '') NOT IN ('iteration_limit', 'agent_fallback_message', 'api_invalid_request', 'codex_semantic_inactivity', 'agent_error.context_overflow', 'codex_resume_oversized', 'opencode_clock_skew')
+      AND COALESCE(failure_reason, '') NOT IN ('iteration_limit', 'agent_fallback_message', 'api_invalid_request', 'codex_semantic_inactivity', 'agent_error.context_overflow', 'codex_resume_oversized', 'opencode_clock_skew', 'agent_error.codex_safety_refusal')
       AND NOT (COALESCE(error, '') ILIKE '%400%' AND COALESCE(error, '') ILIKE '%invalid_request_error%')
       AND NOT (COALESCE(error, '') ILIKE '%image dimensions exceed max allowed size%' AND COALESCE(error, '') ILIKE '%image.source.base64.data%')
       -- A provider credential-resolution failure ("Could not resolve
@@ -1209,8 +1383,17 @@ SET status = 'failed',
     branch_name = COALESCE(sqlc.narg('branch_name'), branch_name),
     session_rollout_missing = sqlc.arg('session_rollout_missing'),
     retired_session_id = COALESCE(sqlc.narg('retired_session_id'), retired_session_id),
+    autopilot_overload_without_output = sqlc.arg('autopilot_overload_without_output')::boolean
+        AND autopilot_run_id IS NOT NULL,
     prepare_lease_expires_at = NULL
-WHERE id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory')
+WHERE agent_task_queue.id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory')
+  AND (sqlc.narg(launcher_claim_at)::timestamptz IS NULL OR (
+      status = 'dispatched' AND started_at IS NULL AND dispatched_at = sqlc.narg(launcher_claim_at)
+      AND COALESCE(session_id, '') = '' AND COALESCE(work_dir, '') = ''
+      AND COALESCE(branch_name, '') = '' AND COALESCE(durable_work_dir, '') = ''
+      AND (result IS NULL OR result = '{}'::jsonb)
+      AND NOT EXISTS (SELECT 1 FROM task_message m WHERE m.task_id = agent_task_queue.id)
+  ))
 RETURNING *;
 
 -- name: UpdateAgentTaskSession :exec
@@ -1236,21 +1419,36 @@ WHERE id = $1
     OR (status = 'cancelled' AND session_id IS NULL)
   );
 
+-- name: ListOrphanedChatTasksForRuntime :many
+SELECT * FROM agent_task_queue
+WHERE runtime_id = $1 AND chat_session_id IS NOT NULL
+  AND status IN ('dispatched', 'running', 'waiting_local_directory')
+ORDER BY id;
+
 -- name: RecoverOrphanedTasksForRuntime :many
 -- Called by the daemon at startup. Atomically fails any dispatched/running/
 -- waiting_local_directory task that the prior incarnation of this runtime
 -- owned but did not finalize. Returns the failed rows so callers can hand
 -- them to the auto-retry path. waiting_local_directory rows are included
 -- because the daemon holding the path lock is the same process that just
--- died — without us, the row would sit waiting forever.
+-- died — without us, the row would sit waiting forever. The NULL chat session
+-- selects the non-chat batch. For chat, the caller already holds the session
+-- lock and recovers only the task observed in its startup snapshot.
 UPDATE agent_task_queue
 SET status = 'failed',
     completed_at = now(),
-    error = 'daemon restarted while task was in flight',
+    error = CASE
+        WHEN status = 'running' OR started_at IS NOT NULL
+          OR EXISTS (SELECT 1 FROM task_message m WHERE m.task_id = agent_task_queue.id)
+        THEN 'daemon restarted while task was in flight'
+        ELSE 'daemon restarted before task launch'
+    END,
     failure_reason = 'runtime_recovery',
     wait_reason = NULL,
     prepare_lease_expires_at = NULL
-WHERE runtime_id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory')
+WHERE runtime_id = @runtime_id AND status IN ('dispatched', 'running', 'waiting_local_directory')
+  AND chat_session_id IS NOT DISTINCT FROM sqlc.narg('chat_session_id')::uuid
+  AND (sqlc.narg('task_id')::uuid IS NULL OR id = sqlc.narg('task_id')::uuid)
 RETURNING *;
 
 -- name: FailStaleTasks :many
@@ -1287,7 +1485,11 @@ RETURNING *;
 -- "stuck". If the daemon dies, RecoverOrphanedTasksForRuntime reclaims
 -- those rows at restart.
 UPDATE agent_task_queue
-SET status = 'failed', completed_at = now(), error = 'task timed out',
+SET status = 'failed', completed_at = now(),
+    error = CASE
+        WHEN status = 'dispatched' THEN 'task preparation timed out before task start'
+        ELSE 'task timed out'
+    END,
     failure_reason = 'timeout',
     prepare_lease_expires_at = NULL
 WHERE (
@@ -1392,7 +1594,7 @@ WHERE t.id = v.id
 RETURNING t.*;
 
 -- name: FailExpiredRuntimeReconnectRetries :many
--- A runtime_offline retry waits in deferred until its runtime returns healthy.
+-- A runtime_offline or runtime_recovery retry waits in deferred until its runtime returns healthy.
 -- Give that recovery state a bounded exit: after one full reconnect grace,
 -- fail it with a non-retryable reason so issues, agents, and runtime GC can
 -- converge. A runtime that is healthy when this query runs wins the race and
@@ -1405,7 +1607,7 @@ WITH victims AS (
     JOIN agent_task_queue parent ON parent.id = retry.parent_task_id
     WHERE retry.status = 'deferred'
       AND retry.fire_at < now() - make_interval(secs => @reconnect_grace_secs::double precision)
-      AND parent.failure_reason = 'runtime_offline'
+      AND parent.failure_reason IN ('runtime_offline', 'runtime_recovery')
       AND NOT EXISTS (
           SELECT 1 FROM agent_runtime runtime
           WHERE runtime.id = retry.runtime_id
@@ -1431,7 +1633,7 @@ WHERE retry.id = victims.id
   AND EXISTS (
       SELECT 1 FROM agent_task_queue parent
       WHERE parent.id = retry.parent_task_id
-        AND parent.failure_reason = 'runtime_offline'
+        AND parent.failure_reason IN ('runtime_offline', 'runtime_recovery')
   )
   AND NOT EXISTS (
       SELECT 1 FROM agent_runtime runtime
@@ -1822,6 +2024,11 @@ SET coalesced_comment_ids = (
         FROM unnest(array_append(coalesced_comment_ids, trigger_comment_id)) AS e
         WHERE e IS NOT NULL AND e <> @new_trigger_comment_id::uuid
     ),
+    is_leader_task = CASE WHEN sqlc.narg('new_leader_squad_id')::uuid IS NOT NULL
+        THEN TRUE ELSE is_leader_task END,
+    squad_id = COALESCE(sqlc.narg('new_leader_squad_id')::uuid, squad_id),
+    comment_thread_id = CASE WHEN @issue_wide::bool
+        THEN comment_thread_root_id(@new_trigger_comment_id::uuid) ELSE comment_thread_id END,
     trigger_comment_id = @new_trigger_comment_id::uuid,
     trigger_summary = COALESCE(sqlc.narg('new_trigger_summary'), trigger_summary),
     -- Re-attribution is ATOMIC (MUL-4302): folding a newly-arrived comment moves the
@@ -1844,7 +2051,44 @@ WHERE id = (
     SELECT t.id FROM agent_task_queue t
     WHERE t.context->>'wakeup_id' IS NULL AND t.issue_id = @issue_id
       AND t.agent_id = @agent_id
-      AND t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@new_trigger_comment_id::uuid)
+      -- An unclaimed generic turn can become a leader turn. Never overwrite
+      -- a worker obligation or a different squad's leader context.
+      AND (
+          sqlc.narg('new_leader_squad_id')::uuid IS NULL
+          OR (t.is_leader_task AND t.squad_id = sqlc.narg('new_leader_squad_id')::uuid)
+          OR (NOT t.is_leader_task AND t.squad_id IS NULL)
+      )
+      AND (@issue_wide::bool OR t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@new_trigger_comment_id::uuid))
+      -- A claim returned to the queue after delivery failure must keep its
+      -- original member directive until that same admitted attempt settles.
+      AND NOT EXISTS (
+          SELECT 1 FROM member_rescope_receipt r
+          WHERE r.issue_id = t.issue_id AND r.agent_id = t.agent_id
+            AND r.admitted_task_id = t.id
+      )
+      -- A queued member-authored re-scope owns its one permitted attempt.
+      -- Ordinary comments must not replace it while the receipt is armed.
+      AND NOT (
+          EXISTS (
+              SELECT 1 FROM member_rescope_directive d
+              JOIN comment c ON c.id = d.comment_id
+              WHERE d.comment_id = t.trigger_comment_id
+                AND c.deleted_at IS NULL
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM member_rescope_directive d
+              JOIN comment c ON c.id = d.comment_id
+              WHERE d.comment_id = @new_trigger_comment_id::uuid
+                AND c.deleted_at IS NULL
+          )
+          AND COALESCE((
+              SELECT r.admitted_task_id IS NULL
+              FROM member_rescope_receipt r
+              WHERE r.issue_id = t.issue_id AND r.agent_id = t.agent_id
+              ORDER BY r.armed_at DESC, r.refusal_task_id DESC
+              LIMIT 1
+          ), false)
+      )
       AND (
           t.status = 'queued'
           OR (t.status = 'deferred' AND t.context->>'channel_issue_media_pending' = 'true')
@@ -1858,8 +2102,9 @@ WHERE id = (
           COALESCE(sqlc.narg('head_sha')::text, '') = ''
           OR t.context->>'head_sha' = sqlc.narg('head_sha')::text
       )
-    ORDER BY t.created_at DESC
+    ORDER BY (t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@new_trigger_comment_id::uuid)) DESC, t.created_at DESC
     LIMIT 1
+    FOR UPDATE OF t
 )
 RETURNING *;
 
@@ -2279,6 +2524,7 @@ WITH due AS (
         SELECT 1 FROM agent_runtime r
         WHERE r.id = t.runtime_id
           AND r.status = 'online'
+          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
           AND COALESCE(r.last_seen_at, r.updated_at) >=
               now() - make_interval(secs => @runtime_stale_secs::double precision)
       )
@@ -2345,6 +2591,7 @@ WHERE t.runtime_id = ANY(@runtime_ids::uuid[])
     SELECT 1 FROM agent_runtime r
     WHERE r.id = t.runtime_id
       AND r.status = 'online'
+          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
       AND COALESCE(r.last_seen_at, r.updated_at) >=
           now() - make_interval(secs => @runtime_stale_secs::double precision)
   )
@@ -2382,6 +2629,7 @@ WITH due AS (
         SELECT 1 FROM agent_runtime r
         WHERE r.id = t.runtime_id
           AND r.status = 'online'
+          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
           AND COALESCE(r.last_seen_at, r.updated_at) >=
               now() - make_interval(secs => @runtime_stale_secs::double precision)
       )
@@ -2617,8 +2865,8 @@ WHERE a.workspace_id = $1
           )
           OR (
             @mine_relation::text IN ('created', 'any')
-            AND i.creator_type = 'member'
-            AND i.creator_id = @member_id::uuid
+            AND ((i.creator_type = 'member' AND i.creator_id = @member_id::uuid)
+                 OR i.requester_user_id = @member_id::uuid)
           )
           OR (
             @mine_relation::text IN ('involved', 'any')
@@ -2769,3 +3017,31 @@ RETURNING *;
 
 -- name: GetCommentThreadRootID :one
 SELECT comment_thread_root_id(@comment_id::uuid)::uuid AS id;
+
+
+-- name: ListOpenCodeAdmissionCandidates :many
+-- One candidate per agent, in the batch claim's recovery-first, priority/FIFO
+-- order. An exact stale dispatch ID lets a permit cover at most one delivery.
+SELECT candidate.runtime_id, candidate.agent_id, candidate.model, candidate.reclaim_due,
+       candidate.reclaim_task_id, candidate.promote_due
+FROM (
+    SELECT DISTINCT ON (t.agent_id) t.runtime_id, t.agent_id, a.model, t.priority,
+        CASE WHEN t.status = 'dispatched' THEN t.dispatched_at ELSE t.created_at END AS order_at,
+        (t.status = 'dispatched')::boolean AS reclaim_due,
+        CASE WHEN t.status = 'dispatched' THEN t.id ELSE NULL END::uuid AS reclaim_task_id,
+        bool_or(t.status = 'deferred') OVER (PARTITION BY t.agent_id)::boolean AS promote_due
+    FROM agent_task_queue t
+    JOIN agent a ON a.id = t.agent_id AND a.runtime_id = t.runtime_id
+    JOIN agent_runtime r ON r.id = t.runtime_id AND r.workspace_id = a.workspace_id
+    WHERE t.runtime_id = ANY(@runtime_ids::uuid[])
+      AND (sqlc.narg(agent_id)::uuid IS NULL OR t.agent_id = sqlc.narg(agent_id)::uuid)
+      AND (
+          t.status = 'queued'
+          OR (t.status = 'deferred' AND t.fire_at <= now())
+          OR (t.status = 'dispatched' AND t.started_at IS NULL
+              AND t.dispatched_at < now() - make_interval(secs => @claim_recovery_secs::double precision)
+              AND (t.prepare_lease_expires_at IS NULL OR t.prepare_lease_expires_at < now()))
+      )
+    ORDER BY t.agent_id, reclaim_due DESC, t.priority DESC, order_at ASC, t.id
+) candidate
+ORDER BY candidate.reclaim_due DESC, candidate.priority DESC, candidate.order_at ASC, candidate.agent_id;

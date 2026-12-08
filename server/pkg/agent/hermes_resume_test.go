@@ -12,10 +12,48 @@ import (
 	"time"
 )
 
+func TestHermesGatewayDeadlinePreservesExistingSession(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fixture")
+	}
+	fakePath := filepath.Join(t.TempDir(), "hermes")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+ id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+ case "$line" in
+  *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":true}}}}\n' "$id" ;;
+  *'"method":"session/resume"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Internal error","data":{"details":"Gateway starting: deadline"}}}\n' "$id" ;;
+  *'"method":"session/new"'*|*'"method":"session/prompt"'*) exit 97 ;;
+ esac
+done
+`
+	writeTestExecutable(t, fakePath, []byte(script))
+	backend, err := New("hermes", Config{ExecutablePath: fakePath, Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session, err := backend.Execute(ctx, "continue", ExecOptions{ResumeSessionID: "ses_existing", Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range session.Messages {
+	}
+	result := <-session.Result
+	if result.Status != "failed" || result.SessionID != "ses_existing" || result.ResumeRejected {
+		t.Fatalf("result = %+v", result)
+	}
+	const want = `hermes session/resume failed: session/resume: Internal error (code=-32603, data={"details":"Gateway starting: deadline"})`
+	if result.Error != want {
+		t.Fatalf("error = %q", result.Error)
+	}
+}
+
 func TestResolveHermesResumedSessionIDPrefersTopLevelID(t *testing.T) {
 	t.Parallel()
 
-	id, landed := resolveHermesResumedSessionID("ses_old", json.RawMessage(`{"sessionId":"ses_old"}`))
+	id, landed := resolveHermesResumedSessionID("ses_old", json.RawMessage(`{"sessionId":"ses_old"}`), true)
 	if id != "ses_old" || !landed {
 		t.Fatalf("got (%q, %v), want (ses_old, true)", id, landed)
 	}
@@ -36,7 +74,7 @@ func TestResolveHermesResumedSessionIDReadsProvenanceMeta(t *testing.T) {
 		"models":{"currentModelId":"openai:gpt-5"}
 	}`)
 
-	id, landed := resolveHermesResumedSessionID("ses_old", response)
+	id, landed := resolveHermesResumedSessionID("ses_old", response, true)
 	if id != "ses_new" {
 		t.Fatalf("session id = %q, want ses_new (the session hermes silently rebound to)", id)
 	}
@@ -50,7 +88,7 @@ func TestResolveHermesResumedSessionIDProvenanceMatchingIsALanding(t *testing.T)
 
 	response := json.RawMessage(`{"_meta":{"hermes":{"sessionProvenance":{"acpSessionId":"ses_old"}}}}`)
 
-	id, landed := resolveHermesResumedSessionID("ses_old", response)
+	id, landed := resolveHermesResumedSessionID("ses_old", response, true)
 	if id != "ses_old" || !landed {
 		t.Fatalf("got (%q, %v), want (ses_old, true)", id, landed)
 	}
@@ -70,10 +108,16 @@ func TestResolveHermesResumedSessionIDSilentResponseKeepsRequested(t *testing.T)
 	// only has to cover a store that DOES hold history and a runtime that will
 	// not say which session it used.
 	for _, response := range []string{`{}`, `{"models":{}}`, `not json`} {
-		id, landed := resolveHermesResumedSessionID("ses_old", json.RawMessage(response))
+		id, landed := resolveHermesResumedSessionID("ses_old", json.RawMessage(response), false)
 		if id != "ses_old" || !landed {
 			t.Fatalf("response %q: got (%q, %v), want (ses_old, true)", response, id, landed)
 		}
+	}
+}
+
+func TestResolveHermesResumedSessionIDRequiresConfirmationForPinnedRetry(t *testing.T) {
+	if _, landed := resolveHermesResumedSessionID("ses_old", json.RawMessage(`{}`), true); landed {
+		t.Fatal("a silent resume response cannot confirm the pinned session")
 	}
 }
 

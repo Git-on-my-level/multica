@@ -77,10 +77,11 @@ type APIClient struct {
 const TaskTokenPrefix = "mat_"
 
 type HTTPError struct {
-	Method     string
-	Path       string
-	StatusCode int
-	Body       string
+	Method               string
+	Path                 string
+	StatusCode           int
+	Body                 string
+	ConflictCurrentValue json.RawMessage
 	// TaskScoped records that the failing request actually carried a
 	// task-scoped `mat_` token. It changes nothing about the request; it only
 	// lets FormatError tell a 401 worth signing in again for from one where
@@ -98,23 +99,118 @@ func (e *HTTPError) Error() string {
 // longer parses as JSON. Only --debug prints the raw body.
 const maxErrorBodyBytes = 64 << 10
 
+// PostgreSQL can render a compact JSONB numeric exponent as up to 131072
+// integer digits. This bounds reading the conflict value while allowing that
+// expansion; the rest of the snapshot is skipped by the streaming decoder.
+const maxMetadataConflictCurrentValueBytes = 256 << 10
+
+type cappedBuffer struct {
+	bytes.Buffer
+	limit int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	remaining := b.limit - b.Len()
+	if remaining <= 0 {
+		return n, nil
+	}
+	if len(p) > remaining {
+		p = p[:remaining]
+	}
+	_, err := b.Buffer.Write(p)
+	return n, err
+}
+
 // newHTTPError builds a *HTTPError from an error response (status >= 400),
 // reading a capped slice of the body. Every Multica API helper funnels its
 // >= 400 responses through this so the top-level FormatError / ExitCodeFor can
 // classify the failure via errors.As(err, **HTTPError) regardless of which
 // HTTP verb the command used.
 func newHTTPError(method, path string, resp *http.Response) *HTTPError {
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	return newHTTPErrorWithLimit(method, path, resp, maxErrorBodyBytes)
+}
+
+func newMetadataConflictHTTPError(method, path string, resp *http.Response) *HTTPError {
+	var diagnostic cappedBuffer
+	diagnostic.limit = maxErrorBodyBytes
+	decoder := json.NewDecoder(io.TeeReader(io.LimitReader(resp.Body, maxMetadataConflictCurrentValueBytes), &diagnostic))
+	var currentValue json.RawMessage
+	if token, err := decoder.Token(); err == nil && token == json.Delim('{') {
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				break
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				break
+			}
+			if key == "current_value" {
+				_ = decoder.Decode(&currentValue)
+				break
+			}
+			if err := skipJSONValue(decoder); err != nil {
+				break
+			}
+		}
+	}
+	return &HTTPError{
+		Method:               method,
+		Path:                 path,
+		StatusCode:           resp.StatusCode,
+		Body:                 strings.TrimSpace(diagnostic.String()),
+		ConflictCurrentValue: currentValue,
+		TaskScoped:           RequestUsedTaskToken(resp),
+	}
+}
+
+func skipJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		for decoder.More() {
+			if _, err := decoder.Token(); err != nil {
+				return err
+			}
+			if err := skipJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	case '[':
+		for decoder.More() {
+			if err := skipJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+}
+
+func newHTTPErrorWithLimit(method, path string, resp *http.Response, limit int) *HTTPError {
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, int64(limit)))
 	return &HTTPError{
 		Method:     method,
 		Path:       path,
 		StatusCode: resp.StatusCode,
 		Body:       strings.TrimSpace(string(data)),
-		TaskScoped: requestUsedTaskToken(resp),
+		TaskScoped: RequestUsedTaskToken(resp),
 	}
 }
 
-// requestUsedTaskToken reports whether the request that produced resp actually
+// RequestUsedTaskToken reports whether the request that produced resp actually
 // sent a task token.
 //
 // Reading the client's own Token field would be wrong twice over. DownloadFile
@@ -124,7 +220,7 @@ func newHTTPError(method, path string, resp *http.Response) *HTTPError {
 // across a cross-host redirect, so the request that was sent is not always the
 // one the caller built. resp.Request is the request that actually went out,
 // after redirects, which is the only thing this claim can honestly rest on.
-func requestUsedTaskToken(resp *http.Response) bool {
+func RequestUsedTaskToken(resp *http.Response) bool {
 	if resp == nil || resp.Request == nil {
 		return false
 	}
@@ -201,7 +297,7 @@ func NewAPIClient(baseURL, workspaceID, token string) *APIClient {
 		BaseURL:     strings.TrimRight(baseURL, "/"),
 		WorkspaceID: workspaceID,
 		Token:       token,
-		HTTPClient:  &http.Client{Timeout: httpTimeout()},
+		HTTPClient:  &http.Client{Timeout: httpTimeout(), Transport: newCLITransport()},
 	}
 }
 
@@ -323,6 +419,17 @@ func (c *APIClient) DeleteJSON(ctx context.Context, path string) error {
 
 // DeleteJSONResponse performs a DELETE request and optionally decodes the JSON response.
 func (c *APIClient) DeleteJSONResponse(ctx context.Context, path string, out any) error {
+	return c.deleteJSON(ctx, path, out, nil)
+}
+
+// DeleteJSONWithConflict lets callers consume a structured 409 in full before
+// deciding whether a follow-up request is safe. Other HTTP errors use the
+// usual bounded diagnostic body.
+func (c *APIClient) DeleteJSONWithConflict(ctx context.Context, path string, onConflict func(io.Reader) error) error {
+	return c.deleteJSON(ctx, path, nil, onConflict)
+}
+
+func (c *APIClient) deleteJSON(ctx context.Context, path string, out any, onConflict func(io.Reader) error) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.BaseURL+path, nil)
 	if err != nil {
 		return err
@@ -336,6 +443,9 @@ func (c *APIClient) DeleteJSONResponse(ctx context.Context, path string, out any
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusConflict && onConflict != nil {
+		return onConflict(resp.Body)
+	}
 	if resp.StatusCode >= 400 {
 		return newHTTPError(http.MethodDelete, path, resp)
 	}
@@ -347,6 +457,12 @@ func (c *APIClient) DeleteJSONResponse(ctx context.Context, path string, out any
 
 // DeleteJSONWithBody performs a DELETE request with a JSON body.
 func (c *APIClient) DeleteJSONWithBody(ctx context.Context, path string, body any) error {
+	return c.DeleteJSONWithBodyResponse(ctx, path, body, nil)
+}
+
+// DeleteJSONWithBodyResponse performs a DELETE request with a JSON body and
+// optionally decodes the successful JSON response.
+func (c *APIClient) DeleteJSONWithBodyResponse(ctx context.Context, path string, body any, out any) error {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -366,7 +482,53 @@ func (c *APIClient) DeleteJSONWithBody(ctx context.Context, path string, body an
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
+		if resp.StatusCode == http.StatusConflict {
+			return newMetadataConflictHTTPError(http.MethodDelete, path, resp)
+		}
 		return newHTTPError(http.MethodDelete, path, resp)
+	}
+	if out != nil {
+		return wrapBodyRead(req, json.NewDecoder(resp.Body).Decode(out))
+	}
+	return nil
+}
+
+// PostJSONWithBodyResponse performs an opt-in POST mutation without following
+// redirects and accepts only an acknowledged HTTP 200 JSON response.
+func (c *APIClient) PostJSONWithBodyResponse(ctx context.Context, path string, body any, out any) error {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.setHeaders(req)
+
+	httpClient := *c.HTTPClient
+	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := httpClient.Do(req)
+	err = wrapTransport(req, err)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusConflict {
+		return newMetadataConflictHTTPError(http.MethodPost, path, resp)
+	}
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 400 {
+			return newHTTPError(http.MethodPost, path, resp)
+		}
+		return fmt.Errorf("%s %s returned unexpected HTTP status %d; want 200", http.MethodPost, path, resp.StatusCode)
+	}
+	if out != nil {
+		return wrapBodyRead(req, json.NewDecoder(resp.Body).Decode(out))
 	}
 	return nil
 }
@@ -816,30 +978,4 @@ func (c *APIClient) DownloadFile(ctx context.Context, downloadURL string) ([]byt
 	const maxDownloadSize = 100 << 20 // 100 MB
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadSize))
 	return data, wrapBodyRead(req, err)
-}
-
-// HealthCheck hits the /health endpoint and returns the response body.
-func (c *APIClient) HealthCheck(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/health", nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := c.HTTPClient.Do(req)
-	err = wrapTransport(req, err)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode >= 400 {
-		return "", &HTTPError{
-			Method:     http.MethodGet,
-			Path:       "/health",
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(data)),
-			TaskScoped: requestUsedTaskToken(resp),
-		}
-	}
-	return strings.TrimSpace(string(data)), nil
 }

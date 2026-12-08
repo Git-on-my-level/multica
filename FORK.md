@@ -5,6 +5,10 @@ This is a fork-only operational contract. Preserve it when merging upstream.
 ## What this fork deliberately carries
 
 - Native OMP runtime/provider support.
+- Subscription account pools: one daemon runs Claude Code / Codex under
+  several local subscription logins. It uses fresh capacity facts to drain
+  the account that resets first, falls back to local run snapshots, and
+  fails over on a spent plan window (CLI_AND_DAEMON.md).
 - Fork install, update, and repository URLs (`install-fork`), without an
   upstream Homebrew tap.
 - Desktop updater feed defaults to `Git-on-my-level/multica` (baked into
@@ -40,6 +44,7 @@ Current isolated overlays:
 | Host-scoped runtime profiles | `server/internal/handler/daemon_profile_fork.go` + one guard in the `DaemonRegister` failed-profile loop; `packages/views/runtimes/components/pending-runtime-fork.ts` + one filter in `runtime-detail-page.tsx` |
 | Host-local Devin ACP | `server/pkg/agent/devin.go` + BuiltinRuntimes `devin` (`devin acp`; no cloud Devin; no root `--permission-mode`) |
 | ZCode (Z.ai) ACP family | `server/pkg/agent/zcode.go` + probe for `zcode-acp-server`; migration `9018` (port of upstream #6987, which numbers it 469) |
+| Subscription account pools | `server/internal/daemon/account_pool_fork.go` (+ hooks in `runTask`), `server/internal/daemon/account_pool_facts_fork.go` (`drain_before_reset` and `soonest_reset` fallback), `server/internal/cli/account_pools_fork.go`, `multica runtime accounts` (`cmd_runtime_accounts_fork.go`), `account`/`accounts` on rate-limit snapshots and the runtime Limits section |
 
 The durable workspace event stream is **retired** (ruling R24, 2026-11-16), not
 paused: `multica event list|watch` returns nothing after the 2026-09-13 capture
@@ -127,3 +132,33 @@ MULTICA_GITHUB_BRANCH=main
 Use `scripts/install-fork.sh` for the curl entrypoint; it skips upstream
 Homebrew and persists the fork repository for `multica update`. Fork GHCR
 namespaces are lowercase (`ghcr.io/git-on-my-level/...`).
+
+## Verify a Multica server activation
+
+Release reads serving identity from the production API for `multica-01` after
+the authorized activation. Set `MULTICA_API_BASE_URL` to the HTTPS base URL
+members normally reach. Use the current task token or a member token in
+`MULTICA_TOKEN`.
+
+```bash
+printf 'Authorization: Bearer %s\n' "$MULTICA_TOKEN" |
+  curl --fail --silent --show-error --max-time 15 --header @- "${MULTICA_API_BASE_URL%/}/api/version"
+```
+
+1. Compare the returned full `commit` to the expected deployed SHA. Check that
+   `started_at` agrees with the activation window. `built_at`, when present, is
+   the build timestamp in UTC.
+2. Once both checks pass, post `SERVING: multica-01 <commit> <UTC> ro-prod` on
+   the activation issue. Use the response commit and the UTC time of the read
+   (`date -u +%Y-%m-%dT%H:%M:%SZ`). Release can collect this evidence with its
+   existing API credential.
+3. If the route is unavailable, the SHA is missing or mismatched, or the start
+   time falls outside the activation window, report the observed result on the
+   issue and withhold the serving receipt.
+
+The route uses standard member and agent task authentication and requires no
+workspace header or admin scope. For a source snapshot, pass the full revision
+as `BUILD_COMMIT` to `make selfhost-build` or as the `COMMIT` build argument
+when building the backend image directly. The release workflow supplies
+`COMMIT` automatically, and `make selfhost-build` defaults to the full
+revision of a clean checkout. The revision is omitted for a dirty checkout.

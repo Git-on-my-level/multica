@@ -92,7 +92,7 @@ func TestHTTPErrorKind(t *testing.T) {
 func TestFormatErrorAllKinds(t *testing.T) {
 	withLang(t, "") // default English
 	allKinds := []ErrorKind{
-		KindNetworkTimeout, KindNetworkDNS, KindNetworkRefused, KindNetworkTLS, KindNetworkOffline, KindNetworkTLSHandshakeTimeout,
+		KindNetworkTimeout, KindNetworkDNS, KindNetworkRefused, KindNetworkTLS, KindNetworkOffline, KindNetworkTLSHandshakeTimeout, KindNetworkIncompleteResponse,
 		KindAuthRequired, KindTaskTokenRejected, KindForbidden, KindNotFound, KindConflict,
 		KindValidation, KindTooLarge, KindRateLimited, KindServerError, KindUnknown,
 	}
@@ -347,7 +347,7 @@ func TestExitCodeFor(t *testing.T) {
 		{"not found 404", &HTTPError{StatusCode: 404}, ExitNotFound},
 		{"validation 400", &HTTPError{StatusCode: 400}, ExitValidation},
 		{"validation 422", &HTTPError{StatusCode: 422}, ExitValidation},
-		{"conflict 409", &HTTPError{StatusCode: 409}, ExitGeneric},
+		{"conflict 409 remains command-specific", &HTTPError{StatusCode: 409}, ExitGeneric},
 		{"too large 413", &HTTPError{StatusCode: 413}, ExitGeneric},
 		{"rate limited 429", &HTTPError{StatusCode: 429}, ExitGeneric},
 		{"server 500", &HTTPError{StatusCode: 500}, ExitGeneric},
@@ -454,6 +454,7 @@ func TestErrorKindString(t *testing.T) {
 		KindNetworkTLS:                 "network_tls",
 		KindNetworkOffline:             "network_offline",
 		KindNetworkTLSHandshakeTimeout: "network_tls_handshake_timeout",
+		KindNetworkIncompleteResponse:  "network_incomplete_response",
 		KindAuthRequired:               "auth_required",
 		KindTaskTokenRejected:          "task_token_rejected",
 		KindForbidden:                  "forbidden",

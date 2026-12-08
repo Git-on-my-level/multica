@@ -32,10 +32,9 @@ var providerHTTP5xxRe = regexp.MustCompile(`(^|[^0-9a-z])5[0-9][0-9]([^0-9a-z]|$
 // errors. That pollutes failure observability: a genuine process crash gets
 // filed under a provider bucket, masking the real cause on failure dashboards.
 // (A misfire here still can't cause a spurious retry: the auth / quota /
-// capacity buckets these regexes guard are all non-retryable. The only
-// agent_error.* reason on internal/service/task.go's retryableReasons
-// allowlist is provider_network — MUL-4910 — and these regexes never route
-// into it.) The 5xx bucket was already anchored for exactly this reason
+// capacity buckets these regexes guard cannot cause a retry on their own.
+// Capacity retries additionally require an explicit transient witness.)
+// The 5xx bucket was already anchored for exactly this reason
 // (MUL-1949); these codes were not. #9146 widened every boundary from
 // digits-only to alphanumerics because hex workspace IDs put these digit runs
 // between letters ("...c429f4b...").
@@ -44,6 +43,70 @@ var (
 	httpQuotaCodeRe    = regexp.MustCompile(`(^|[^0-9a-z])402([^0-9a-z]|$)`)
 	httpCapacityCodeRe = regexp.MustCompile(`(^|[^0-9a-z])(429|529)([^0-9a-z]|$)`)
 )
+
+// Share these signals with the per-minute rule so config/auth/quota exclusions use
+// the same witnesses as the ordinary classifier branches.
+func isMissingConfig(lower string) bool {
+	return strings.Contains(lower, "missing environment variable") ||
+		strings.Contains(lower, "missing") && strings.Contains(lower, "api_key") ||
+		strings.Contains(lower, "api key") && strings.Contains(lower, "required") ||
+		strings.Contains(lower, providerUnconfiguredPhrase) ||
+		strings.Contains(lower, "no provider configured")
+}
+
+func isProviderAuthOrAccess(lower string) bool {
+	return httpAuthCodeRe.MatchString(lower) ||
+		containsAny(lower,
+			"unauthorized",
+			"login required",
+			"not logged in",
+			"please login again",
+			"refresh token",
+			"invalid api key",
+			"access token",
+			"subscription access",
+			"does not have access",
+			"you may not have access",
+		)
+}
+
+func isProviderQuotaLimit(lower string) bool {
+	return httpQuotaCodeRe.MatchString(lower) ||
+		containsAny(lower,
+			"insufficient_balance",
+			"balance is too low",
+			"monthly usage limit",
+			"usage limit",
+			"you've hit your limit",
+			// Curly apostrophe variant: providers and copy-pasted error
+			// strings sometimes use U+2019 instead of ASCII '. SQL ILIKE
+			// would not match the curly form either, so this is a small
+			// in-flight improvement on top of the SQL classifier.
+			"you\u2019ve hit your limit",
+			// Claude Code's subscription windows: "You've hit your session
+			// limit \u00b7 resets 2pm (UTC)" and "You've hit your weekly limit
+			// \u00b7 resets <date>". Matched without the apostrophe so both
+			// quote forms land here.
+			"hit your session limit",
+			"hit your weekly limit",
+			"credits",
+			"quota",
+		)
+}
+
+// PerMinuteRateLimit identifies the explicit transient uncached-input throttle.
+// A generic 429 or quota limit is not enough evidence to retry a provider call.
+func PerMinuteRateLimit(raw string) bool {
+	return perMinuteRateLimitRe.MatchString(strings.ToLower(raw))
+}
+
+var perMinuteRateLimitRe = regexp.MustCompile(`rate limit exceeded\. please slow down your requests\. limit: [0-9]+ uncached input tokens/minute\.`)
+
+// SelectedModelAtCapacity matches the complete transient Codex failure, not
+// incidental mentions or errors combined with a different failure.
+func SelectedModelAtCapacity(raw string) bool {
+	return strings.EqualFold(strings.TrimSpace(raw), "Selected model is at capacity. Please try a different model.")
+}
 
 // concurrentRequestLimitWitness is emitted by Anthropic-compatible providers
 // that use HTTP 403 for a transient concurrency rejection. Claude Code may
@@ -71,7 +134,9 @@ func isUsageLimit403(lower string) bool {
 // when the two diverge, this Go classifier is wrong and should be
 // updated to match. Keeping them in lock-step is required so that
 // in-flight rows and historically backfilled rows share the same
-// taxonomy.
+// taxonomy. The explicit transient-capacity rules are deliberate live-classifier
+// exceptions to this agreement; do not mirror it into the historical backfill SQL.
+// Historical rows retain their existing classification and are outside its scope.
 //
 // Matching is case-insensitive substring against the lowercased input.
 // More-specific rules come before more-generic ones (e.g.
@@ -86,7 +151,7 @@ func isUsageLimit403(lower string) bool {
 // failure_reason today and lets per-backend structured upgrades land
 // independently.
 func Classify(rawError string) Reason {
-	trimmed := strings.TrimSpace(rawError)
+	trimmed := strings.TrimSpace(WithoutCodebuddyProtocolSummary(rawError))
 	if trimmed == "" {
 		// SQL maps NULL/empty to a separate bucket ("empty_error"),
 		// but that bucket is not part of the canonical taxonomy. In-flight
@@ -115,6 +180,26 @@ func Classify(rawError string) Reason {
 	}
 
 	switch {
+	case SelectedModelAtCapacity(lower):
+		return ReasonAgentProviderCapacityOrRateLimit
+
+	case PerMinuteRateLimit(lower):
+		// Separate the throttle witness so a token count like 401 cannot be
+		// mistaken for an auth status. Signals outside the witness still win.
+		diagnostic := perMinuteRateLimitRe.ReplaceAllString(lower, " ")
+		switch {
+		case isMissingConfig(diagnostic):
+			return ReasonAgentMissingConfig
+		case isUsageLimit403(diagnostic):
+			return ReasonAgentProviderQuotaLimit
+		case isProviderAuthOrAccess(diagnostic):
+			return ReasonAgentProviderAuthOrAccess
+		case isProviderQuotaLimit(diagnostic):
+			return ReasonAgentProviderQuotaLimit
+		default:
+			return ReasonAgentProviderCapacityOrRateLimit
+		}
+
 	// A concurrent-request rejection can contain both "access token" and HTTP
 	// 403. Its specific semantic witness must beat the broader context and auth
 	// rules below; this classification does not itself make the reason retryable.
@@ -151,63 +236,30 @@ func Classify(rawError string) Reason {
 	//    "missing API key" partly overlaps with "invalid api key"
 	//    wording but is structurally a config error, not an auth
 	//    rejection.
-	case strings.Contains(lower, "missing environment variable"),
-		strings.Contains(lower, "missing") && strings.Contains(lower, "api_key"),
-		strings.Contains(lower, "api key") && strings.Contains(lower, "required"),
-		strings.Contains(lower, providerUnconfiguredPhrase),
-		strings.Contains(lower, "no provider configured"):
+	case isMissingConfig(lower):
 		return ReasonAgentMissingConfig
 
 	// 3. Auth / access. 401 / 403 / "Not logged in" / invalid token
 	//    / lacks access to the model. Status codes use an alphanumeric
 	//    boundary so "4030" / "1401ms" / a hex ID containing "401"
 	//    don't spuriously land here.
-	case httpAuthCodeRe.MatchString(lower),
-		containsAny(lower,
-			"unauthorized",
-			"login required",
-			"not logged in",
-			"please login again",
-			"refresh token",
-			"invalid api key",
-			"access token",
-			"subscription access",
-			"does not have access",
-			"you may not have access",
-		):
+	case isProviderAuthOrAccess(lower):
 		return ReasonAgentProviderAuthOrAccess
 
 	// 4. Quota / billing. 402 / insufficient balance / monthly usage
 	//    limit / credits exhausted.
-	case httpQuotaCodeRe.MatchString(lower),
-		containsAny(lower,
-			"insufficient_balance",
-			"balance is too low",
-			"monthly usage limit",
-			"usage limit",
-			"you've hit your limit",
-			// Curly apostrophe variant: providers and copy-pasted error
-			// strings sometimes use U+2019 instead of ASCII '. SQL ILIKE
-			// would not match the curly form either, so this is a small
-			// in-flight improvement on top of the SQL classifier.
-			"you\u2019ve hit your limit",
-			// Claude Code's subscription windows: "You've hit your session
-			// limit \u00b7 resets 2pm (UTC)" and "You've hit your weekly limit
-			// \u00b7 resets <date>". Matched without the apostrophe so both
-			// quote forms land here.
-			"hit your session limit",
-			"hit your weekly limit",
-			"credits",
-			"quota",
-		):
+	case isProviderQuotaLimit(lower):
 		return ReasonAgentProviderQuotaLimit
 
-	// 5. Capacity / rate limit. 429 / 529 / overloaded / rate limit.
+	// 5. Capacity / rate limit. 429 / 529 / overloaded / rate limit, and
+	//    Kiro's throttling message, which carries none of those words and
+	//    would otherwise reach rule 6 through its "Internal error" wrapper.
 	case httpCapacityCodeRe.MatchString(lower),
 		containsAny(lower,
 			"rate limit",
 			"overloaded",
 			"no capacity available",
+			kiroThrottledWitness,
 		):
 		return ReasonAgentProviderCapacityOrRateLimit
 
@@ -502,7 +554,7 @@ func isCursorProviderNetworkError(lower string) bool {
 	if stderr, wrapped := cursorProviderStderr(lower); wrapped {
 		lower = stderr
 	}
-	if strings.HasPrefix(lower, "error: [unavailable] connect etimedout ") {
+	if CursorTransientNetworkError(lower) || strings.HasPrefix(lower, "error: [unavailable] connect etimedout ") {
 		return true
 	}
 	// Node may append a stack trace. Match the exact first-line message, not
@@ -577,6 +629,17 @@ const (
 	kiroResponseStreamErrorPhrase = "encountered an error in the response stream"
 	kiroDispatchFailurePhrase     = "dispatch failure"
 )
+
+// kiroThrottledWitness is Kiro CLI's fixed message for a throttled request
+// (GH #10652), surfaced through the same -32603 response-stream wrapper:
+//
+//	kiro session/prompt failed: session/prompt: Internal error (code=-32603,
+//	data=Encountered an error in the response stream: The request was
+//	throttled by the service (request_id: ...))
+//
+// The whole phrase is matched rather than a bare "throttled", which also
+// appears in unrelated text such as log or heartbeat descriptions.
+const kiroThrottledWitness = "request was throttled by the service"
 
 func isKiroDispatchFailure(lower string) bool {
 	return strings.Contains(lower, kiroResponseStreamErrorPhrase) &&
@@ -666,6 +729,10 @@ var legacyUsageLimit403Reasons = map[string]bool{
 // can be deleted once no daemon old enough to produce its wire shape is still
 // reporting.
 func NormalizeDaemonReason(reason, rawError string) Reason {
+	rawError = WithoutCodebuddyProtocolSummary(rawError)
+	if isAgentSideReason(reason) && IsCodexSafetyRefusal("codex", rawError) {
+		return ReasonCodexSafetyRefusal
+	}
 	if legacyConcurrentRequestLimitReasons[reason] &&
 		strings.Contains(strings.ToLower(rawError), concurrentRequestLimitWitness) {
 		return ReasonAgentProviderCapacityOrRateLimit
@@ -712,6 +779,14 @@ func NormalizeDaemonReason(reason, rawError string) Reason {
 		Classify(rawError) == ReasonAgentProviderNetwork {
 		return ReasonAgentProviderNetwork
 	}
+	// GH #10652: a daemon predating kiroThrottledWitness files Kiro's
+	// throttling under the same wrapper buckets. Neither bucket is retryable,
+	// so this only corrects the label; Classify must still agree.
+	if legacyKiroDispatchFailureReasons[reason] &&
+		strings.Contains(lowerError, kiroThrottledWitness) &&
+		Classify(rawError) == ReasonAgentProviderCapacityOrRateLimit {
+		return ReasonAgentProviderCapacityOrRateLimit
+	}
 	if legacyOpencodeStreamEndedReasons[reason] &&
 		(strings.HasPrefix(lowerError, opencodeStreamEndedPrefix) ||
 			strings.HasPrefix(lowerError, codeartsStreamEndedPrefix)) {
@@ -737,6 +812,19 @@ func NormalizeDaemonReason(reason, rawError string) Reason {
 	// one names a specific cause inside this same phase and says strictly more.
 	if isAgentSideReason(reason) && hasAnyPrefix(lowerError, legacyEnvironmentPrepareWitnesses...) {
 		return ReasonEnvironmentPrepareFailed
+	}
+	switch Reason(reason) {
+	case ReasonAgentContextOverflow, ReasonAgentUnknown, ReasonAgentProviderCapacityOrRateLimit, Reason("agent_error"):
+		if PerMinuteRateLimit(rawError) {
+			return Classify(rawError)
+		}
+	}
+
+	if SelectedModelAtCapacity(rawError) {
+		switch Reason(reason) {
+		case ReasonAgentModelNotFoundOrUnavailable, ReasonAgentUnknown, ReasonAgentProviderCapacityOrRateLimit, Reason("agent_error"):
+			return ReasonAgentProviderCapacityOrRateLimit
+		}
 	}
 	return Reason(reason)
 }

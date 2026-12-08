@@ -30,6 +30,14 @@ func computeNextRun(cronExpr, timezone string) (time.Time, error) {
 	return service.ComputeNextRun(cronExpr, timezone)
 }
 
+// nextRunTimestamp maps a computed next run onto the nullable next_run_at
+// column. A cron that parses but never fires ("0 0 30 2 *") is saveable, and
+// the cron library reports "no next occurrence" as the zero time: that is
+// stored as NULL, not as a next run in year 0001.
+func nextRunTimestamp(t time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: t, Valid: !t.IsZero()}
+}
+
 // ── Response types ──────────────────────────────────────────────────────────
 
 type AutopilotResponse struct {
@@ -174,10 +182,12 @@ type AutopilotRunResponse struct {
 	// non-success run (skipped/failed), persisted at the decision source. The UI
 	// localizes it instead of echoing the raw English reason (which may name a
 	// private assignee agent). Additive: nil for legacy/success-path runs.
-	ReasonCode     *string `json:"reason_code,omitempty"`
-	TriggerPayload any     `json:"trigger_payload"`
-	Result         any     `json:"result"`
-	CreatedAt      string  `json:"created_at"`
+	ReasonCode      *string `json:"reason_code,omitempty"`
+	TriggerPayload  any     `json:"trigger_payload"`
+	Result          any     `json:"result"`
+	CreatedAt       string  `json:"created_at"`
+	PlannedAt       *string `json:"planned_at,omitempty"`
+	RecoveryOfRunID *string `json:"recovery_of_run_id,omitempty"`
 }
 
 // ── Converters ──────────────────────────────────────────────────────────────
@@ -325,21 +335,28 @@ func runToResponse(r db.AutopilotRun) AutopilotRunResponse {
 	if r.Result != nil {
 		json.Unmarshal(r.Result, &result)
 	}
+	plannedAt := r.PlannedAt
+	if r.RecoveryOfRunID.Valid {
+		plannedAt = r.RecoveryPlannedAt
+	}
+
 	return AutopilotRunResponse{
-		ID:             uuidToString(r.ID),
-		AutopilotID:    uuidToString(r.AutopilotID),
-		TriggerID:      uuidToPtr(r.TriggerID),
-		Source:         r.Source,
-		Status:         r.Status,
-		IssueID:        uuidToPtr(r.IssueID),
-		TaskID:         uuidToPtr(r.TaskID),
-		TriggeredAt:    timestampToString(r.TriggeredAt),
-		CompletedAt:    timestampToPtr(r.CompletedAt),
-		FailureReason:  textToPtr(r.FailureReason),
-		ReasonCode:     textToPtr(r.ReasonCode),
-		TriggerPayload: payload,
-		Result:         result,
-		CreatedAt:      timestampToString(r.CreatedAt),
+		ID:              uuidToString(r.ID),
+		AutopilotID:     uuidToString(r.AutopilotID),
+		TriggerID:       uuidToPtr(r.TriggerID),
+		Source:          r.Source,
+		Status:          r.Status,
+		IssueID:         uuidToPtr(r.IssueID),
+		TaskID:          uuidToPtr(r.TaskID),
+		PlannedAt:       timestampToPtr(plannedAt),
+		RecoveryOfRunID: uuidToPtr(r.RecoveryOfRunID),
+		TriggeredAt:     timestampToString(r.TriggeredAt),
+		CompletedAt:     timestampToPtr(r.CompletedAt),
+		FailureReason:   textToPtr(r.FailureReason),
+		ReasonCode:      textToPtr(r.ReasonCode),
+		TriggerPayload:  payload,
+		Result:          result,
+		CreatedAt:       timestampToString(r.CreatedAt),
 	}
 }
 
@@ -451,6 +468,21 @@ func (h *Handler) ListAutopilots(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list autopilots")
 		return
+	}
+	// Autopilots on private projects the caller cannot see are left out
+	// (MUL-8472), as loadAutopilotInWorkspace answers them like missing ones.
+	hidden, ok := h.requestHiddenProjects(w, r, workspaceID)
+	if !ok {
+		return
+	}
+	if !hidden.Empty() {
+		visible := autopilots[:0:0]
+		for _, row := range autopilots {
+			if hidden.CanSeeProject(row.Autopilot.ProjectID) {
+				visible = append(visible, row)
+			}
+		}
+		autopilots = visible
 	}
 
 	// Resolve the acting caller's write access for per-row can_write. The
@@ -609,6 +641,12 @@ func (h *Handler) loadAutopilotInWorkspace(w http.ResponseWriter, r *http.Reques
 	})
 	if err != nil {
 		writeError(w, http.StatusNotFound, "autopilot not found")
+		return db.Autopilot{}, false
+	}
+	// An autopilot on a private project (MUL-8472) is part of that project:
+	// its prompt, runs and triggers answer like a missing autopilot to anyone
+	// who cannot see the project.
+	if !h.requireProjectVisible(w, r, workspaceID, autopilot.ProjectID, http.StatusNotFound, "autopilot not found") {
 		return db.Autopilot{}, false
 	}
 	return autopilot, true
@@ -866,6 +904,10 @@ func (h *Handler) CreateAutopilot(w http.ResponseWriter, r *http.Request) {
 	}
 	projectID, ok := h.parseAutopilotProjectID(w, r, req.ProjectID, wsUUID)
 	if !ok {
+		return
+	}
+	if h.projectIsArchived(r.Context(), h.Queries, projectID, wsUUID) {
+		writeProjectArchived(w)
 		return
 	}
 
@@ -1180,6 +1222,15 @@ func (h *Handler) UpdateAutopilot(w http.ResponseWriter, r *http.Request) {
 	if req.Status != nil {
 		nextStatus = *req.Status
 	}
+	// An archived project takes no new issues, so pointing an autopilot at
+	// one or resuming one that still targets one is refused. Editing a
+	// paused autopilot in place stays allowed.
+	projectChanged := params.ProjectID != prev.ProjectID
+	resuming := nextStatus == "active" && prev.Status != "active"
+	if (projectChanged || resuming) && h.projectIsArchived(r.Context(), qtx, params.ProjectID, prev.WorkspaceID) {
+		writeProjectArchived(w)
+		return
+	}
 	validateAssignee := typeSent || idSent || (req.Status != nil && *req.Status == "active")
 	if validateAssignee && !h.validateAutopilotAssigneeForSave(
 		w, r, qtx, nextType, nextID, prev.WorkspaceID, nextStatus == "active",
@@ -1360,6 +1411,9 @@ func (h *Handler) DeleteAutopilot(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		writeError(w, http.StatusNotFound, "autopilot not found")
+		return
+	}
+	if !h.requireProjectVisible(w, r, workspaceID, ap.ProjectID, http.StatusNotFound, "autopilot not found") {
 		return
 	}
 	actor, ok := h.requireAutopilotWrite(w, r, ap, workspaceID)
@@ -1627,7 +1681,7 @@ func (h *Handler) CreateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		nextRunAt = pgtype.Timestamptz{Time: t, Valid: true}
+		nextRunAt = nextRunTimestamp(t)
 	case "webhook":
 		// Mint the token BEFORE the INSERT so the row never exists in a
 		// half-written kind=webhook + webhook_token=NULL state. If the
@@ -1662,6 +1716,11 @@ func (h *Handler) CreateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 	}
 	defer tx.Rollback(r.Context())
 	qtx := h.Queries.WithTx(tx)
+
+	if _, err := qtx.LockAutopilotRunAdmission(r.Context(), ap.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create trigger")
+		return
+	}
 
 	trigger, err := qtx.CreateAutopilotTrigger(r.Context(), db.CreateAutopilotTriggerParams{
 		AutopilotID:    ap.ID,
@@ -1737,6 +1796,11 @@ func (h *Handler) createWebhookTriggerWithMintedToken(
 			return db.AutopilotTrigger{}, err
 		}
 		qtx := h.Queries.WithTx(tx)
+		if _, err := qtx.LockAutopilotRunAdmission(ctx, ap.ID); err != nil {
+			tx.Rollback(ctx)
+			return db.AutopilotTrigger{}, err
+		}
+
 		trigger, err := qtx.CreateAutopilotTrigger(ctx, db.CreateAutopilotTriggerParams{
 			AutopilotID:  ap.ID,
 			Kind:         "webhook",
@@ -1990,7 +2054,7 @@ func (h *Handler) UpdateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		params.NextRunAt = pgtype.Timestamptz{Time: t, Valid: true}
+		params.NextRunAt = nextRunTimestamp(t)
 	}
 
 	userID := uuidToString(actor.UserID)
@@ -2002,6 +2066,11 @@ func (h *Handler) UpdateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 	}
 	defer tx.Rollback(r.Context())
 	qtx := h.Queries.WithTx(tx)
+
+	if _, err := qtx.LockAutopilotRunAdmission(r.Context(), ap.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update trigger")
+		return
+	}
 
 	trigger, err := qtx.UpdateAutopilotTrigger(r.Context(), params)
 	if err != nil {
@@ -2076,6 +2145,9 @@ func (h *Handler) DeleteAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "autopilot not found")
 		return
 	}
+	if !h.requireProjectVisible(w, r, workspaceID, ap.ProjectID, http.StatusNotFound, "autopilot not found") {
+		return
+	}
 	actor, ok := h.requireAutopilotWrite(w, r, ap, workspaceID)
 	if !ok {
 		return
@@ -2099,6 +2171,11 @@ func (h *Handler) DeleteAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 	}
 	defer tx.Rollback(r.Context())
 	qtx := h.Queries.WithTx(tx)
+
+	if _, err := qtx.LockAutopilotRunAdmission(r.Context(), ap.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete trigger")
+		return
+	}
 
 	if err := qtx.DeleteAutopilotTrigger(r.Context(), triggerUUID); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to delete trigger")

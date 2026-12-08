@@ -114,7 +114,7 @@ L'assigné du parent est déjà réveillé par cette règle : inutile d'ajouter 
 
 Sur une tâche donnée, tout membre de l'espace de travail peut désactiver cette règle ou réécrire son instruction (jusqu'à 4 000 octets) ; les agents ne peuvent pas la modifier. Une fois modifiée, la tâche ne suit plus la valeur par défaut de l'espace de travail.
 
-Les owners et admins règlent les valeurs par défaut dans **Paramètres → Réveils** : activée ou non par défaut (elle l'est) et l'instruction par défaut. Sans instruction par défaut, l'instruction intégrée s'applique. La page indique aussi combien de tâches en cours utilisent leur propre réglage.
+Les owners et admins règlent les valeurs par défaut dans la carte en haut de l'onglet **Réveils de tâches** : activée ou non par défaut (elle l'est) et l'instruction par défaut. Sans instruction par défaut, l'instruction intégrée s'applique. La carte indique aussi combien de tâches en cours utilisent leur propre réglage ; cliquez dessus pour lister ces règles système.
 
 ## Laisser les agents programmer leurs réveils [#cli]
 
@@ -136,12 +136,16 @@ multica issue wakeup create OPS-56 --event comment.created \
 
 # Attendre que la tâche passe en revue
 multica issue wakeup create OPS-56 --until-status in_review --instruction "Vérifier les livrables et faire la synthèse"
+
+# Attendre le changement d'une autre tâche, avec une échéance de 3 jours
+multica issue wakeup create OPS-56 --until-issue-change OPS-49 \
+  --expires-in 72h --on-timeout wake --instruction "Reprendre après la mise à jour du déploiement"
 ```
 
 - **Temps** : `--kind at` avec `--after 10m` ou `--at <heure RFC3339>` ; `--kind every --every 1h` pour un intervalle fixe d'au moins 1 minute ; `--kind cron --cron "<expression à 5 champs>"` avec `--timezone` (UTC par défaut).
 - **Événements** : indiquez les noms d'événements après `--event`, séparés par des virgules. `multica issue wakeup events` liste tous les événements et filtres. `--mode continuous` rend la règle répétée.
-- **Conditions** : `--until-status`, `--until-assignee`, `--until-label`, `--until-property`, `--until-children-done [--stage N]`, `--until-pr checks|merged|conflicts` et `--until-issue <tâche> --until-issue-state done|ended|in_review|blocked`. Un seul `--until-*` par réveil, et jamais avec `--event`.
-- **Fin** : le CLI n'ajoute pas d'échéance à votre place. Utilisez `--expires-in 72h` ou `--expires-at <heure RFC3339>` ; `--on-timeout wake` fait qu'une règle d'événement réveille l'agent une dernière fois à l'échéance. `--max-fires N` (1–1000) limite le nombre d'exécutions d'une règle répétée.
+- **Conditions** : `--until-status`, `--until-assignee`, `--until-label`, `--until-property`, `--until-children-done [--stage N]`, `--until-pr checks|merged|conflicts`, `--until-issue <tâche> --until-issue-state done|ended|in_review|blocked` et `--until-issue-change <tâche>`. Cette dernière option surveille le statut et l'état actuel d'une autre tâche, ainsi que les commentaires de son assigné actuel ; le serveur vérifie toutes les 30 secondes et ne réveille l'agent qu'après un changement. Un seul `--until-*` par réveil, et jamais avec `--event`.
+- **Fin et limites** : le CLI n'ajoute pas d'échéance à votre place. Utilisez `--expires-in 72h` ou `--expires-at <heure RFC3339>` ; `--on-timeout wake` fait qu'une règle d'événement réveille l'agent une dernière fois à l'échéance. Les réveils dus uniquement à un minuteur sont limités à un par agent et tâche toutes les deux heures et sont reportés si la tâche à réveiller est bloquée. Préférez une condition de changement avec une échéance de secours aux minuteurs répétés. `--max-fires N` (1–1000) limite le nombre d'exécutions d'une règle répétée.
 - **Où va la réponse** : `--parent <id-de-commentaire>` garde la réponse de l'exécution réveillée dans le fil d'origine.
 
 Pour gérer les règles existantes :

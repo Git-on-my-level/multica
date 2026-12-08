@@ -189,6 +189,10 @@ type JobSpec struct {
 
 	// Handler is the per-execution business logic.
 	Handler Handler
+
+	// AfterPlans runs once per tick, after this job's ordinary plans.
+	// It shares their RunTimeout and must provide its own durable idempotency.
+	AfterPlans func(context.Context, time.Time) error
 }
 
 // StaticScopes returns a ScopeProvider that always emits the supplied
