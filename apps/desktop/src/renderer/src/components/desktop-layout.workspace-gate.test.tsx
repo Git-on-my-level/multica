@@ -81,6 +81,8 @@ vi.mock("@multica/views/platform", () => ({
 vi.mock("@multica/views/layout", () => ({
   AppBottomBar: () => <div data-testid="app-bottom-bar" />,
   AppRail: () => <div data-testid="app-rail" />,
+  AppShellCanvasSkeleton: () => <div data-testid="app-shell-canvas-skeleton" />,
+  RAIL_ICON_BUTTON_CLASS: "",
   AppShellProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
   CompactNavSheet: () => null,
   GlobalShortcuts: () => <div data-testid="global-shortcuts" />,
@@ -118,6 +120,7 @@ vi.mock("@multica/views/star-prompt", () => ({
   StarPrompt: () => <div data-testid="star-prompt" />,
 }));
 vi.mock("@multica/views/whats-new", () => ({ WhatsNewDeck: () => null }));
+vi.mock("@multica/views/billing", () => ({ WorkspaceTrialNotices: () => null }));
 
 vi.mock("./tab-bar", () => ({ TabBar: () => null }));
 vi.mock("./window-overlay", () => ({ WindowOverlay: () => null }));

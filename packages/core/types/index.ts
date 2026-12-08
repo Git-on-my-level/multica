@@ -1,5 +1,6 @@
 export type { Issue, IssueStatus, BuiltInIssueStatus, IssuePriority, IssueAssigneeType, IssueCurrentState, IssueMetadata, IssueMetadataValue, IssueReaction, SourceContextAttachment, SourceContextAuthor, SourceContextIssueSnapshot, SourceContextCommentSnapshot, SourceContextSnapshot, SourceContextLimitUsage, SourceContextPreview, SourceContextAuthorState, IssueSourceContext,
   IssueDuplicateOf,
+  IssueBlocker,
   IssueUnread,
 } from "./issue";
 export type {
@@ -34,15 +35,18 @@ export type {
   AgentStatus,
   AgentRuntimeMode,
   AgentVisibility,
+  AgentToolDetailsVisibility,
   AgentPermissionMode,
   AgentInvocationTarget,
   AgentInvocationTargetInput,
   AgentTask,
+  ReassignTaskResponse,
   TaskUsage,
   ContextReceipt,
   ContextReceiptLoad,
   ContextReceiptSource,
   TaskContextReceiptResponse,
+  TaskTranscriptPurge,
   TaskAttribution,
   AttributionUser,
   TaskCancellationActor,
@@ -70,6 +74,10 @@ export type {
   UpdateAgentRequest,
   AgentEnvResponse,
   UpdateAgentEnvRequest,
+  BatchUpdateAgentEnvRequest,
+  BatchAgentEnvStatus,
+  BatchAgentEnvResult,
+  BatchUpdateAgentEnvResponse,
   Skill,
   SkillSummary,
   AgentSkillSummary,
@@ -84,7 +92,6 @@ export type {
   UpdateSkillRequest,
   SetAgentSkillsRequest,
   RuntimeUsage,
-  RuntimeHourlyActivity,
   RuntimeRateLimitWindowKind,
   RuntimeRateLimitStatus,
   RuntimeRateLimitWindow,
@@ -94,10 +101,13 @@ export type {
   RuntimeUsageByHour,
   DashboardUsageDaily,
   DashboardUsageByAgent,
+  DashboardUsageBySquad,
   DashboardAgentRunTime,
+  DashboardSquadRunTime,
   DashboardRunTimeDaily,
   DashboardFailureDaily,
   DashboardFailureByAgent,
+  DashboardFailureBySquad,
   RuntimeUpdate,
   RuntimeUpdateStatus,
   RuntimeModel,
@@ -124,6 +134,13 @@ export type {
 export { RUNTIME_PROFILE_PROTOCOL_FAMILIES, RUNTIME_PROFILE_RUNTIME_TYPES } from "./agent";
 export type { Workspace, WorkspaceRepo, WorkspaceMcpServer, Member, MemberRole, User, MemberWithUser, Invitation, ShareLink, ShareLinkInfo } from "./workspace";
 export type {
+  AccountDeletionWorkspace,
+  AccountDeletionBlockerKind,
+  AccountDeletionBlocker,
+  AccountDeletionPreflight,
+  AccountDeletionErrorCode,
+} from "./account-deletion";
+export type {
   PluginInstallation,
   PluginConfigField,
   PluginConfigFieldType,
@@ -148,7 +165,7 @@ export type {
   PluginTokenIssue,
 } from "./plugin";
 export type { InboxItem, InboxSeverity, InboxItemType, InboxWorkspaceUnread, ArchivedInboxPage, ArchivedInboxFacets, SnoozedInboxIssue } from "./inbox";
-export type { NotificationGroupKey, NotificationGroupValue, NotificationPreferences, NotificationPreferenceResponse, OthersIssuesValue } from "./notification-preference";
+export type { AutoArchiveKey, NotificationGroupKey, NotificationGroupValue, NotificationPreferences, NotificationPreferenceResponse, OthersIssuesValue } from "./notification-preference";
 export type { Comment, CommentType, CommentAuthorType, CommentSupplementReceipt, CommentSupplementStatus, CommentTriggerPreview, CommentTriggerPreviewAgent, CommentTriggerSource, CommentTriggerOutcome, CommentTriggerStatus, Reaction } from "./comment";
 export type { Label, LabelResourceType, CreateLabelRequest, UpdateLabelRequest, ListLabelsResponse, IssueLabelsResponse, ResourceLabelsResponse } from "./label";
 export type { IssueProperty, IssuePropertyType, ScalarIssuePropertyType, ListIssuePropertyType, IssuePropertyOption, IssuePropertyConfig, IssuePropertyValue, IssuePropertyValues, CreatePropertyRequest, UpdatePropertyRequest, ListPropertiesResponse, IssuePropertiesResponse, IssuePropertyActorKind, IssuePropertyActorRef, PropertyFilterOp, PropertyOperatorFilter, PropertyFilterValue } from "./property";
@@ -169,7 +186,6 @@ export {
 } from "./quick-action";
 export type {
   TimelineEntry,
-  AssigneeFrequencyEntry,
 } from "./activity";
 export type { IssueSubscriber, IssueSubscriberDelivery } from "./subscriber";
 export type * from "./events";
@@ -205,6 +221,7 @@ export type {
   ChatDraftRestoresResponse,
   ChatWakeup,
   ChatWakeupKind,
+  ChatWakeupTiming,
   ChatWakeupStatus,
 } from "./chat";
 export type { StorageAdapter } from "./storage";
@@ -213,6 +230,14 @@ export type {
   ProjectStatus,
   ProjectVisibility,
   ProjectMember,
+  ProjectProgress,
+  ProjectProgressAssignee,
+  ProjectProgressPoint,
+  ProjectProgressForecast,
+  ProjectProgressDetail,
+  ProjectProgressLabel,
+  ProjectActivityEntry,
+  ProjectActivityPage,
   ListProjectMembersResponse,
   PrivateProjectOverview,
   ListPrivateProjectsResponse,
@@ -297,11 +322,12 @@ export type {
   AppCatalogEntry,
   AppCatalogResponse,
   AppRule,
-  AppTool,
   AppToolCall,
   AppCallOutcome,
   IssueAppCall,
   TeamAppImpact,
+  PersonalAppImpact,
+  AppTeamRequest,
   AppRequestStatus,
   AppRequest,
   AppRequestList,
@@ -387,7 +413,11 @@ export type {
   SquadActiveIssueBrief,
   SquadMemberStatus,
   SquadMemberStatusListResponse,
+  SquadHandoffMode,
+  SquadBrief,
+  SquadBriefsResponse,
 } from "./squad";
+export { SQUAD_HANDOFF_ROUND_LIMIT, SQUAD_HANDOFF_DAILY_LIMIT } from "./squad";
 export type {
   BillingBalance,
   BillingTransaction,
@@ -406,6 +436,7 @@ export type {
   BillingCheckoutSessionStatus,
   CreateBillingPortalSessionResponse,
   WorkspaceSubscriptionInterval,
+  WorkspaceSubscriptionPaidPlan,
   WorkspaceEntitlementLimitMode,
   WorkspaceEntitlementLimit,
   WorkspaceSubscriptionEntitlements,
@@ -413,21 +444,47 @@ export type {
   WorkspaceSeatCapacity,
   WorkspaceSeatPurchaseSummary,
   WorkspaceSubscriptionPrice,
+  WorkspaceSubscriptionPlanPrices,
   WorkspaceSubscriptionPrices,
+  WorkspacePlanLimitPlan,
+  WorkspacePlanLimit,
+  WorkspacePlanLimits,
+  WorkspaceAutopilotAddonSummary,
+  WorkspaceAutopilotAddonPrice,
+  WorkspaceLaunchDiscount,
+  CreateWorkspaceAutopilotAddonCheckoutRequest,
+  CreateWorkspaceAutopilotAddonCheckoutResponse,
+  WorkspaceAutopilotAddonCheckoutStatus,
+  WorkspaceAutopilotAddonCheckout,
+  WorkspacePlanChangeHold,
+  WorkspaceTrial,
+  WorkspaceTrialState,
   CreateWorkspaceSubscriptionCheckoutRequest,
   CreateWorkspaceSubscriptionCheckoutResponse,
   PreviewWorkspaceSeatPurchaseRequest,
   WorkspaceSeatPurchasePreview,
   PurchaseWorkspaceSeatsRequest,
   PurchaseWorkspaceSeatsResponse,
+  PreviewWorkspacePlanChangeRequest,
+  WorkspacePlanChangePreview,
+  ChangeWorkspacePlanRequest,
+  ChangeWorkspacePlanResponse,
   WorkspaceSubscriptionSeatReconcileResult,
   CreateWorkspaceSubscriptionPortalResponse,
   PaidFeature,
   WorkspaceFeatureState,
   WorkspaceFeatures,
+  WorkspaceFeatureLimits,
+  MemberLimit,
+  GuestLimit,
+  StorageUsage,
+  AppCallUsage,
+  AppCallMemberUsage,
 } from "./billing";
 export type { IssueWakeup, IssueWakeupInput, SystemWakeup, WorkspaceSystemWakeup, WakeupPreview, IssueWakeupSummaryRow, WakeupCondition, WakeupPausedReason, WakeupRun, PausedWakeup, WakeupSource } from "./issue-wakeup";
 
 export type { WorkspaceWakeup, WorkspaceWakeupPage, WorkspaceWakeupFilters, WakeupScope } from "./issue-wakeup";
 
 export type { WeixinInstallation, ListWeixinInstallationsResponse, WeixinLogin } from "./weixin";
+
+export * from "./doc";

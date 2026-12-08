@@ -16,10 +16,6 @@ SELECT * FROM project_resource
 WHERE project_id = ANY(sqlc.arg('project_ids')::uuid[])
 ORDER BY project_id, position ASC, created_at ASC;
 
--- name: GetProjectResource :one
-SELECT * FROM project_resource
-WHERE id = $1;
-
 -- name: GetProjectResourceInWorkspace :one
 SELECT * FROM project_resource
 WHERE id = $1 AND workspace_id = $2;

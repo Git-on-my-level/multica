@@ -17,6 +17,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
@@ -74,8 +75,11 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 			fail := func(id pgtype.UUID, diagnostic string, evidence bool) {
 				t.Helper()
 				fx.Exec(t, "UPDATE agent_task_queue SET status = 'running', started_at = now() WHERE id = $1", id)
-				task, changed, err := svc.TaskSvc.FailTaskWithTransition(ctx, id, diagnostic,
-					"", "", "", taskfailure.ReasonAgentProviderCapacityOrRateLimit.String(), false, "", "", evidence)
+				task, changed, err := svc.TaskSvc.FailTaskWithTransition(ctx, id, protocol.TaskFailRequest{
+					Error:                          diagnostic,
+					FailureReason:                  taskfailure.ReasonAgentProviderCapacityOrRateLimit.String(),
+					AutopilotOverloadWithoutOutput: evidence,
+				})
 				if err != nil || !changed {
 					t.Fatalf("report failed task: changed=%v, error=%v", changed, err)
 				}
