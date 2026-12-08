@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly multica-ai/multica to fork PR-gated sync
+
+[Timer]
+OnCalendar=Wed *-*-* 02:00:00 UTC
+Persistent=true
+Unit=oss-multica-upstream-sync.service
+
+[Install]
+WantedBy=timers.target
