@@ -5170,27 +5170,7 @@ type TaskStartCapabilities struct {
 // StartTask transitions a dispatched task to running.
 // Local agents manage issue status via the CLI; Qoder runs use guarded server transitions.
 func (s *TaskService) StartTask(ctx context.Context, taskID pgtype.UUID, capabilities ...TaskStartCapabilities) (*db.AgentTaskQueue, error) {
-	var offered TaskStartCapabilities
-	if len(capabilities) > 0 {
-		offered = capabilities[0]
-	}
-	var task db.AgentTaskQueue
-	var change *qoderIssueChange
-	err := s.runInTx(ctx, func(q *db.Queries) error {
-		var err error
-		task, err = q.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{TaskID: taskID, EnableTaskSupplement: offered.Supplement, EnableProcessCleanup: offered.ProcessCleanup})
-		if err != nil {
-			return err
-		}
-		change, err = syncQoderIssue(ctx, q, task, false)
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("start task: %w", err)
-	}
-	s.publishQoderIssueChange(ctx, change)
-	s.taskStarted(ctx, task)
-	return &task, nil
+	return s.startTask(ctx, taskID, nil, capabilities)
 }
 
 // StartTaskForClaim serializes the ownership check and transition with reclaim,
@@ -5200,40 +5180,69 @@ func (s *TaskService) StartTaskForClaim(ctx context.Context, claim db.LockAgentT
 	if !claim.ID.Valid || !claim.RuntimeID.Valid || !claim.DispatchedAt.Valid {
 		return nil, fmt.Errorf("start task: incomplete claim")
 	}
-	tx, err := s.TxStarter.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin task start: %w", err)
+	return s.startTask(ctx, claim.ID, &claim, capabilities)
+}
+
+func (s *TaskService) startTask(ctx context.Context, taskID pgtype.UUID, claim *db.LockAgentTaskStartClaimParams, capabilities []TaskStartCapabilities) (*db.AgentTaskQueue, error) {
+	var offered TaskStartCapabilities
+	if len(capabilities) > 0 {
+		offered = capabilities[0]
 	}
-	defer tx.Rollback(ctx)
-	qtx := s.Queries.WithTx(tx)
-	task, err := qtx.LockAgentTaskStartClaim(ctx, claim)
-	if err != nil {
-		return nil, fmt.Errorf("lock task start claim: %w", err)
-	}
+	var task db.AgentTaskQueue
 	var change *qoderIssueChange
-	replay := task.Status == "running"
-	if !replay {
-		var offered TaskStartCapabilities
-		if len(capabilities) > 0 {
-			offered = capabilities[0]
+	var replay bool
+	err := s.runInTaskTx(ctx, func(q *db.Queries, tx pgx.Tx) error {
+		candidate, err := q.GetAgentTask(ctx, taskID)
+		if err != nil {
+			return err
 		}
-		task, err = qtx.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{
-			TaskID:               task.ID,
-			EnableTaskSupplement: offered.Supplement,
-			EnableProcessCleanup: offered.ProcessCleanup,
+		var wakeup db.IssueWakeup
+		if candidate.Status != "running" {
+			wakeup, err = lockMergeReturnStart(ctx, tx, q, candidate)
+			if err != nil {
+				return err
+			}
+		}
+		startClaim := claim
+		if startClaim == nil && wakeup.ID.Valid {
+			startClaim = &db.LockAgentTaskStartClaimParams{
+				ID: taskID, RuntimeID: candidate.RuntimeID, DispatchedAt: candidate.DispatchedAt,
+			}
+		}
+		if startClaim != nil {
+			locked, err := q.LockAgentTaskStartClaim(ctx, *startClaim)
+			if err != nil {
+				return err
+			}
+			if locked.Status == "running" {
+				if claim == nil {
+					return pgx.ErrNoRows
+				}
+				task, replay = locked, true
+				return nil
+			}
+		}
+		if wakeup.ID.Valid {
+			var condition WakeupCondition
+			_ = json.Unmarshal(wakeup.Condition, &condition)
+			if err := checkMergeReturnCustody(ctx, tx, q, wakeup, condition.Value); err != nil {
+				if errors.Is(err, errMergeReturnCustody) {
+					return errors.Join(ErrWakeupForbidden, err)
+				}
+				return err
+			}
+		}
+		task, err = q.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{
+			TaskID: taskID, EnableTaskSupplement: offered.Supplement, EnableProcessCleanup: offered.ProcessCleanup,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("start claimed task: %w", err)
+			return err
 		}
-	}
-	if !replay {
-		change, err = syncQoderIssue(ctx, qtx, task, false)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit task start: %w", err)
+		change, err = syncQoderIssue(ctx, q, task, false)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("start task: %w", err)
 	}
 	s.publishQoderIssueChange(ctx, change)
 	if !replay {

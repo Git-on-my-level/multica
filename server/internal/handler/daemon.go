@@ -5408,7 +5408,9 @@ func (h *Handler) StartTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.Warn("start task failed", "task_id", taskID, "error", err)
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, service.ErrWakeupForbidden) {
+			writeError(w, http.StatusConflict, "wakeup custody is no longer valid")
+		} else if errors.Is(err, pgx.ErrNoRows) {
 			status := http.StatusConflict
 			if legacy {
 				status = http.StatusBadRequest
