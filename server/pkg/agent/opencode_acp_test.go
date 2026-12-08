@@ -22,8 +22,14 @@ func TestOpencodeUsesACP(t *testing.T) {
 		{"2.0.0", Config{BuiltinRuntime: true, CLIVersion: "opencode v2.0.0"}, ExecOptions{}, true},
 		{"unknown version", Config{BuiltinRuntime: true}, ExecOptions{}, false},
 		{"custom profile", Config{BuiltinRuntime: false, CLIVersion: "1.19.4"}, ExecOptions{}, false},
+		{"custom profile pinned recovery", Config{BuiltinRuntime: false, CLIVersion: "1.19.4"}, ExecOptions{ResumeSessionID: "ses_original", RequireSameSession: true}, true},
+		{"custom profile pinned recovery probes ACP without a version", Config{BuiltinRuntime: false}, ExecOptions{ResumeSessionID: "ses_original", RequireSameSession: true}, true},
 		{"launch prefix", Config{BuiltinRuntime: true, CLIVersion: "1.19.4", LaunchPrefix: []string{"--x"}}, ExecOptions{}, false},
+		{"custom launch prefix pinned recovery", Config{BuiltinRuntime: false, LaunchPrefix: []string{"wrapper"}}, ExecOptions{ResumeSessionID: "ses_original", RequireSameSession: true}, true},
+		{"custom profile ordinary resume keeps its configured transport", Config{BuiltinRuntime: false, CLIVersion: "1.19.4"}, ExecOptions{ResumeSessionID: "ses_original"}, false},
+		{"custom profile forced run pinned recovery", Config{BuiltinRuntime: false, CLIVersion: "1.19.4", Env: map[string]string{opencodeTransportEnv: "run"}}, ExecOptions{ResumeSessionID: "ses_original", RequireSameSession: true}, false},
 		{"custom_args are run flags", Config{BuiltinRuntime: true, CLIVersion: "1.19.4"}, ExecOptions{CustomArgs: []string{"--agent", "plan"}}, false},
+		{"custom profile custom_args pinned recovery", Config{BuiltinRuntime: false, CLIVersion: "1.19.4"}, ExecOptions{ResumeSessionID: "ses_original", RequireSameSession: true, CustomArgs: []string{"--agent", "plan"}}, false},
 		{"forced run", Config{BuiltinRuntime: true, CLIVersion: "1.19.4", Env: map[string]string{opencodeTransportEnv: "RUN"}}, ExecOptions{}, false},
 	}
 	for _, tc := range cases {

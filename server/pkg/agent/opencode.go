@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -32,6 +33,8 @@ func opencodeTerminateGrace() time.Duration {
 	}
 	return 5 * time.Second
 }
+
+const customRuntimeSameSessionError = "automatic recovery cannot verify same-session resume with a custom runtime command"
 
 // opencodeBlockedArgs are flags hardcoded by the daemon that must not be
 // overridden by user-configured custom_args.
@@ -153,6 +156,9 @@ func (b *opencodeBackend) Execute(ctx context.Context, prompt string, opts ExecO
 	if useACP, reason := opencodeUsesACP(b.cfg, opts); useACP {
 		return b.executeACP(ctx, execPath, prompt, opts)
 	} else if opts.RequireSameSession {
+		if !b.cfg.BuiltinRuntime {
+			return nil, errors.New(customRuntimeSameSessionError)
+		}
 		return nil, fmt.Errorf("OpenCode recovery requires ACP to verify the original session: %s", reason)
 	} else {
 		b.cfg.Logger.Info("opencode: using the run transport", "reason", reason)

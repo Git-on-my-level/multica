@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestStartHermesTaskGatewayLifecycle(t *testing.T) {
@@ -142,5 +144,104 @@ func TestStopHermesTaskGatewayLegacyFlag(t *testing.T) {
 				t.Fatalf("cleanup invocations = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+func TestHermesGatewayReservedUnix(t *testing.T) {
+	home := t.TempDir()
+	// Absent lock -> false, nil.
+	owned, err := hermesGatewayReserved(home)
+	if err != nil || owned {
+		t.Fatalf("absent lock = (%v, %v), want (false, nil)", owned, err)
+	}
+	// Unlocked regular lock file -> false, nil.
+	lockPath := filepath.Join(home, "gateway.lock")
+	if err := os.WriteFile(lockPath, []byte("idle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owned, err = hermesGatewayReserved(home)
+	if err != nil || owned {
+		t.Fatalf("unlocked lock = (%v, %v), want (false, nil)", owned, err)
+	}
+	// Held exclusive flock -> true, nil (must probe from another fd; BSD flock
+	// is per open file description).
+	holder, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	owned, err = hermesGatewayReserved(home)
+	if err != nil || !owned {
+		t.Fatalf("held flock = (%v, %v), want (true, nil)", owned, err)
+	}
+	if err := unix.Flock(int(holder.Fd()), unix.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	owned, err = hermesGatewayReserved(home)
+	if err != nil || owned {
+		t.Fatalf("released flock = (%v, %v), want (false, nil)", owned, err)
+	}
+	// Symlink lock -> refused as non-local.
+	linkHome := t.TempDir()
+	if err := os.Symlink(lockPath, filepath.Join(linkHome, "gateway.lock")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hermesGatewayReserved(linkHome); err == nil || !strings.Contains(err.Error(), "non-local") {
+		t.Fatalf("symlink lock err = %v, want non-local refusal", err)
+	}
+}
+
+func TestStartHermesTaskGatewayUnixEndToEnd(t *testing.T) {
+	home, tools := t.TempDir(), t.TempDir()
+	stoppedMarker := filepath.Join(home, "sigterm-clean")
+	path := filepath.Join(tools, "hermes")
+	// Fake gateway: acquire exclusive flock on $HERMES_HOME/gateway.lock, then
+	// sleep until SIGTERM, writing a clean-shutdown marker before exiting.
+	script := `#!/bin/sh
+exec python3 -c '
+import fcntl, os, signal, sys, time
+home = os.environ["HERMES_HOME"]
+marker = os.environ["STOPPED_MARKER"]
+f = open(os.path.join(home, "gateway.lock"), "a+")
+fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+running = True
+def on_term(sig, frame):
+    global running
+    with open(marker, "w") as out:
+        out.write("sigterm\n")
+    running = False
+signal.signal(signal.SIGTERM, on_term)
+while running:
+    time.sleep(0.02)
+'
+`
+	writeTestExecutable(t, path, []byte(script))
+	cfg := Config{
+		ExecutablePath: path,
+		CLIVersion:     "0.22.6+488.gb809df9",
+		Logger:         slog.Default(),
+		Env:            map[string]string{"HERMES_HOME": home, "STOPPED_MARKER": stoppedMarker},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	stop, err := StartHermesTaskGateway(ctx, cfg, home)
+	if err != nil {
+		t.Fatalf("StartHermesTaskGateway failed: %v", err)
+	}
+	// While running, gateway.lock must be reserved.
+	if owned, err := hermesGatewayReserved(home); err != nil || !owned {
+		stop()
+		t.Fatalf("while running: reserved = (%v, %v), want (true, nil)", owned, err)
+	}
+	// Stopping must send SIGTERM (allowing clean marker write) and release the lock.
+	stop()
+	if data, err := os.ReadFile(stoppedMarker); err != nil || strings.TrimSpace(string(data)) != "sigterm" {
+		t.Fatalf("clean shutdown marker = (%q, %v), want sigterm", string(data), err)
+	}
+	if owned, err := hermesGatewayReserved(home); err != nil || owned {
+		t.Fatalf("after stop: reserved = (%v, %v), want (false, nil)", owned, err)
 	}
 }

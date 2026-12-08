@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -40,3 +42,7 @@ func hermesGatewayReserved(home string) (bool, error) {
 	}
 	return false, windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &position)
 }
+
+func hermesGatewayCancelSignal() syscall.Signal { return syscall.SIGKILL }
+
+func hermesGatewayWaitDelay() time.Duration { return 2 * time.Second }

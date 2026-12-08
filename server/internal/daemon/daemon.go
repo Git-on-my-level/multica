@@ -8728,11 +8728,14 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if !ok {
 		return TaskResult{}, fmt.Errorf("no agent configured for provider %q", provider)
 	}
-	// Fork: pick the subscription account before anything reads the resume
-	// pointer, so a task moving accounts builds a cold prompt (account_pool_fork.go).
-	if task.RequireSameSession && usesCustomProfileCommand {
+	// Only custom OpenCode has a pinned recovery transport that proves session
+	// identity before prompt delivery. Other custom commands may check identity
+	// only after reading the prompt or executing tools, so they remain refused.
+	if task.RequireSameSession && usesCustomProfileCommand && provider != "opencode" {
 		return TaskResult{}, errors.New("automatic recovery cannot verify same-session resume with a custom runtime command")
 	}
+	// Fork: pick the subscription account before anything reads the resume
+	// pointer, so a task moving accounts builds a cold prompt (account_pool_fork.go).
 	taskAccount := d.selectTaskAccount(provider, &task, usesCustomProfileCommand, taskLog)
 	if task.RequireSameSession && task.PriorSessionID == "" {
 		return TaskResult{}, errors.New("automatic recovery cannot use the original session's account")
