@@ -104,11 +104,12 @@ so the job **never pushes or auto-merges `main`**:
 1. Fetches `upstream/main` and `fork/main` with `--no-tags` into an isolated
    scratch worktree under `/var/lib/oss-multica-upstream-sync/`.
 2. Merges `upstream/main` (`--no-ff`), delegating conflict resolution to Hermes
-   in a credential-stripped sandbox when needed, and verifies both parents are
-   ancestors of `HEAD`.
-3. Runs migration integrity checks (no duplicate migration versions, no deleted
-   `9xxx` overlays) plus `scripts/install-fork.test.sh` and
-   `scripts/selfhost-fork-env.test.sh`.
+   (with git/gh env and config vars stripped to prevent accidental remote writes
+   on the single-user `isolated-dev` `oss-01` VM; SSH keys are hidden via
+   `InaccessiblePaths`), and verifies both parents are ancestors of `HEAD`.
+3. Runs migration integrity checks (no newly introduced duplicate migration
+   versions, no deleted `9xxx` overlays) plus required local fork contract tests
+   (`scripts/install-fork.test.sh` and `scripts/selfhost-fork-env.test.sh`).
 4. Pushes `sync/upstream-<run_id>`, opens a review PR against `main` listing all
    new SQL migrations, waits for Multica `CI` (with at most one protected-gate
    CI-fix round), and notifies via `/home/ubuntu/oss-maintainer/bin/notify`.

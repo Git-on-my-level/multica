@@ -115,6 +115,7 @@ class Config:
     delegation_backoff_seconds: int = 30
     notify_cmd: Path | None = None
     keep_worktrees: int = 2
+    local_fork_tests: tuple[str, ...] = LOCAL_FORK_TESTS
 
 
 @dataclass
@@ -340,11 +341,18 @@ def _touches_protected_gates(paths: Iterable[str]) -> list[str]:
 
 
 def check_migration_files(
-        migrations_dir: Path, baseline_9xxx: Iterable[str] = ()) -> list[str]:
-    """Validate no duplicate migration versions and no deleted 9xxx fork overlays."""
+        migrations_dir: Path, *,
+        new_migrations: Iterable[str] = (),
+        baseline_9xxx: Iterable[str] = ()) -> list[str]:
+    """Validate no new migration version collisions and no deleted 9xxx fork overlays.
+
+    Pre-existing historical duplicates in fork/main (e.g. 060_*) are ignored unless
+    a newly added migration collides with them or with another new migration.
+    """
     errors: list[str] = []
     if not migrations_dir.is_dir():
         return [f"missing migrations directory: {migrations_dir}"]
+    added_names = {Path(p).name for p in new_migrations}
     seen: dict[tuple[str, str], list[str]] = {}
     present: set[str] = set()
     for entry in sorted(migrations_dir.iterdir()):
@@ -357,7 +365,7 @@ def check_migration_files(
         key = (match.group(1), match.group(2))
         seen.setdefault(key, []).append(entry.name)
     for (version, direction), names in sorted(seen.items()):
-        if len(names) > 1:
+        if len(names) > 1 and any(name in added_names for name in names):
             errors.append(
                 f"duplicate migration version {version} ({direction}): {', '.join(names)}"
             )
@@ -546,16 +554,14 @@ Follow FORK.md strictly:
             base_prompt=prompt,
             heading=f"merge {self.receipt.upstream_sha[:10]}",
             failure_message=f"Hermes delegation failed while merging upstream {self.receipt.upstream_sha}",
-            require_merge_ancestry=True,
         )
 
     def _delegate_with_retries(
-            self, *, base_prompt: str, heading: str, failure_message: str,
-            require_merge_ancestry: bool = False) -> None:
+            self, *, base_prompt: str, heading: str, failure_message: str) -> None:
         attempts = max(1, self.config.max_delegation_attempts)
         for attempt in range(1, attempts + 1):
             self.remaining_seconds()
-            if attempt > 1 and require_merge_ancestry:
+            if attempt > 1:
                 self._restore_aborted_merge()
             prompt = base_prompt
             if attempt > 1:
@@ -567,7 +573,7 @@ Follow FORK.md strictly:
                 )
             started = self.monotonic()
             result = self._run_hermes_once(prompt, f"{heading} attempt {attempt}/{attempts}")
-            error = self._verify_delegation_result(result, require_merge_ancestry)
+            error = self._verify_delegation_result(result)
             if error is None:
                 return
             if attempt == attempts:
@@ -598,14 +604,11 @@ Follow FORK.md strictly:
             cwd=self.candidate, check=False,
         )
 
-    def _verify_delegation_result(self, result: Result, require_merge_ancestry: bool) -> str | None:
+    def _verify_delegation_result(self, result: Result) -> str | None:
         if result.returncode != 0:
             return f"Hermes exited {result.returncode}"
         try:
-            if require_merge_ancestry:
-                self.assert_merged_candidate()
-            else:
-                self.assert_clean_candidate()
+            self.assert_merged_candidate()
         except SyncError as exc:
             return str(exc)
         return None
@@ -630,7 +633,7 @@ Follow FORK.md strictly:
             return Result(124, stdout, f"{stderr}\nHermes delegation timed out".strip())
 
     def delegation_command(self, prompt: str, *, yolo: bool) -> list[str]:
-        """Model auth is inherited; GitHub write credentials are stripped."""
+        """Strip git/gh env and config paths to prevent accidental remote writes."""
         agent_state = self.config.state_root / "agent-state"
         agent_state.mkdir(parents=True, exist_ok=True)
         gitconfig = agent_state / "gitconfig"
@@ -675,11 +678,6 @@ Follow FORK.md strictly:
     def run_local_gates(self) -> None:
         self.remaining_seconds()
         self.assert_merged_candidate()
-        migrations_dir = self.candidate / "server" / "migrations"
-        if migrations_dir.is_dir():
-            errors = check_migration_files(migrations_dir, self._baseline_9xxx)
-            if errors:
-                raise SyncError("Migration integrity check failed: " + "; ".join(errors))
         assert self.receipt.fork_main_sha
         added = self.git(
             "diff", "--name-only", "--diff-filter=A",
@@ -687,9 +685,18 @@ Follow FORK.md strictly:
             cwd=self.candidate, check=False,
         )
         self.receipt.new_migrations = sorted(line.strip() for line in added.stdout.splitlines() if line.strip())
-        for script in LOCAL_FORK_TESTS:
+        migrations_dir = self.candidate / "server" / "migrations"
+        if migrations_dir.is_dir():
+            errors = check_migration_files(
+                migrations_dir,
+                new_migrations=self.receipt.new_migrations,
+                baseline_9xxx=self._baseline_9xxx,
+            )
+            if errors:
+                raise SyncError("Migration integrity check failed: " + "; ".join(errors))
+        for script in self.config.local_fork_tests:
             if not (self.candidate / script).is_file():
-                continue
+                raise SyncError(f"Required local fork test is missing: {script}")
             res = self.runner(["bash", script], self.candidate, False)
             if res.returncode:
                 append_run_log(self.config.state_root, self.receipt.run_id, f"local gate {script}", res)
@@ -792,7 +799,6 @@ Failed CI log excerpt:
             base_prompt=prompt,
             heading=f"ci-fix {failed_sha[:10]}",
             failure_message=f"Hermes delegation failed while fixing CI for {failed_sha}",
-            require_merge_ancestry=True,
         )
         new_sha = self.git_text("rev-parse", "HEAD", cwd=self.candidate)
         if new_sha == failed_sha:

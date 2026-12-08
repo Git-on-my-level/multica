@@ -44,7 +44,7 @@ def ci_run(sha=CANDIDATE, status="completed", conclusion="success", branch="sync
     }
 
 
-def make_sync(tmp_path: Path, runner: FakeRunner, **overrides):
+def make_sync(tmp_path: Path, runner: FakeRunner, *, create_fork_tests: bool = True, **overrides):
     receipt = sync_module.Receipt("20261209-020000", "sync/upstream-20261209-020000")
     config = sync_module.Config(
         state_root=tmp_path / "state",
@@ -58,6 +58,11 @@ def make_sync(tmp_path: Path, runner: FakeRunner, **overrides):
     )
     receipt.fork_main_sha = FORK_SHA
     receipt.upstream_sha = UPSTREAM_SHA
+    if create_fork_tests:
+        for rel in sync_module.LOCAL_FORK_TESTS:
+            path = engine.candidate / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     return engine
 
 
@@ -108,27 +113,53 @@ class MulticaUpstreamSyncTest(unittest.TestCase):
                 "-q", "resolve merge",
             ])
 
-    def test_migration_integrity_catches_duplicates_and_deleted_9xxx(self):
+    def test_migration_integrity_ignores_historical_duplicates_and_catches_new_collisions(self):
         with tempfile.TemporaryDirectory() as td:
             mig = Path(td) / "migrations"
             mig.mkdir()
             for name in (
-                "420_foo.up.sql",
-                "420_foo.down.sql",
-                "420_bar.up.sql",
+                "060_add_user_language.up.sql",
+                "060_issue_origin_quick_create.up.sql",
+                "480_clean_upstream.up.sql",
                 "9029_private_runtime_peer_policy.up.sql",
             ):
                 (mig / name).write_text("-- sql\n", encoding="utf-8")
 
+            # Historical 060 duplicates do not block a clean new migration.
+            clean_errors = sync_module.check_migration_files(
+                mig,
+                new_migrations=["server/migrations/480_clean_upstream.up.sql"],
+                baseline_9xxx=["9029_private_runtime_peer_policy.up.sql"],
+            )
+            self.assertEqual(clean_errors, [])
+
+            # A newly added migration colliding with an existing version fails, as does a deleted 9xxx.
+            (mig / "480_collision.up.sql").write_text("-- sql\n", encoding="utf-8")
             errors = sync_module.check_migration_files(
                 mig,
+                new_migrations=["server/migrations/480_collision.up.sql"],
                 baseline_9xxx=[
                     "9029_private_runtime_peer_policy.up.sql",
                     "9028_member_rescope_directive_idx.up.sql",
                 ],
             )
-            self.assertTrue(any("duplicate migration version 420" in e for e in errors))
+            self.assertTrue(any("duplicate migration version 480" in e for e in errors))
             self.assertTrue(any("9028_member_rescope_directive_idx.up.sql" in e for e in errors))
+
+    def test_missing_required_local_fork_test_fails_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            def handle(args, cwd):
+                if args[:3] == ["git", "rev-parse", "--verify"]:
+                    return sync_module.Result(1)
+                if args[:3] == ["git", "merge-base", "--is-ancestor"]:
+                    return sync_module.Result(0)
+                return sync_module.Result(0)
+
+            engine = make_sync(tmp, FakeRunner(handle), create_fork_tests=False)
+            with self.assertRaisesRegex(sync_module.SyncError, "Required local fork test is missing"):
+                engine.run_local_gates()
 
     def test_happy_path_opens_pr_waits_for_ci_and_never_pushes_or_merges_main(self):
         with tempfile.TemporaryDirectory() as td:

@@ -15,6 +15,7 @@ TimeoutStartSec=8h
 TimeoutStopSec=5min
 UMask=0077
 NoNewPrivileges=true
+InaccessiblePaths=/home/ubuntu/.ssh
 Environment=HOME=/home/ubuntu
 Environment=PATH=/usr/local/go/bin:/home/ubuntu/go/bin:/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1
