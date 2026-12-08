@@ -31,6 +31,75 @@ type MergeReturnCustody struct {
 
 var errMergeReturnCustody = errors.New("merge-return custody changed; owner routing required")
 
+// lockMergeReturnStart takes the custody locks before the task row, in the
+// same owner-to-task order as wakeup dispatch. They are held through start.
+func lockMergeReturnStart(ctx context.Context, tx pgx.Tx, q *db.Queries, task db.AgentTaskQueue) (db.IssueWakeup, error) {
+	var none db.IssueWakeup
+	var source struct {
+		ID          string `json:"wakeup_id"`
+		Revision    int64  `json:"wakeup_revision"`
+		MergeReturn bool   `json:"wakeup_merge_return"`
+	}
+	if json.Unmarshal(task.Context, &source) != nil || source.ID == "" {
+		return none, nil
+	}
+	id, err := wakeupUUID(source.ID)
+	if err != nil {
+		return none, ErrWakeupForbidden
+	}
+	w, err := q.LocklessWakeup(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if source.MergeReturn {
+			return none, ErrWakeupForbidden
+		}
+		return none, nil
+	}
+	if err != nil {
+		return none, err
+	}
+	var condition WakeupCondition
+	_ = json.Unmarshal(w.Condition, &condition)
+	if condition.Type != "merge_return" {
+		if source.MergeReturn {
+			return none, ErrWakeupForbidden
+		}
+		return none, nil
+	}
+	if tx == nil {
+		return none, errors.New("merge return requires a task start transaction")
+	}
+	if _, err := q.LockWorkspaceForChatSessionCreate(ctx, w.WorkspaceID); err != nil {
+		return none, err
+	}
+	agent, err := q.LockAgentForAutopilotAssignment(ctx, db.LockAgentForAutopilotAssignmentParams{
+		ID: task.AgentID, WorkspaceID: w.WorkspaceID,
+	})
+	if err != nil {
+		return none, err
+	}
+	// FOR UPDATE also fences new GitHub links through the issue foreign key.
+	if _, err := q.LockIssueForDelete(ctx, db.LockIssueForDeleteParams{ID: task.IssueID, WorkspaceID: w.WorkspaceID}); err != nil {
+		return none, err
+	}
+	w, err = q.LockIssueWakeup(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return none, ErrWakeupForbidden
+	}
+	if err != nil {
+		return none, err
+	}
+	if w.DisabledAt.Valid || w.Revision != source.Revision || w.IssueID != task.IssueID ||
+		w.AgentID != task.AgentID || w.CreatedBy != task.OriginatorUserID || agent.RuntimeID != task.RuntimeID {
+		return none, ErrWakeupForbidden
+	}
+	// Snapshot refreshes and unlink operations need locks on these rows.
+	// Read the custody evidence again only after those locks have been taken.
+	_, err = tx.Exec(ctx, `SELECT p.id FROM issue_pull_request l
+		JOIN github_pull_request p ON p.id=l.pull_request_id
+		WHERE l.issue_id=$1 ORDER BY p.id FOR SHARE OF l,p`, task.IssueID)
+	return w, err
+}
+
 func readMergeReturnCustody(raw []byte) (MergeReturnCustody, error) {
 	var c MergeReturnCustody
 	d := json.NewDecoder(bytes.NewReader(raw))

@@ -11,6 +11,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 func TestMergeReturnWorkflowExplicitOriginalOwnerAndNoStartBoundary(t *testing.T) {
@@ -42,6 +43,58 @@ func TestMergeReturnWorkflowExplicitOriginalOwnerAndNoStartBoundary(t *testing.T
 }
 
 func TestMergeReturnWorkflowAdmissionResumesOriginalWorktree(t *testing.T) {
+	task, pr := claimMergeReturnForTest(t)
+	start := func() *testutil.Response {
+		return testutil.Call(t, testHandler.StartTask, startClaimRequest(util.UUIDToString(task.ID), util.UUIDToString(task.RuntimeID), task.DispatchedAt.Time))
+	}
+	start().Want(http.StatusOK)
+	dbfx.Exec(t, "UPDATE github_pull_request SET head_sha=$2 WHERE id=$1", pr, "later-head")
+	start().Want(http.StatusOK) // A replay acknowledges a committed start.
+}
+
+func TestMergeReturnWorkflowRejectsCustodyChangeAfterClaim(t *testing.T) {
+	for _, scenario := range []struct {
+		name   string
+		legacy bool
+		change func(t *testing.T, task db.AgentTaskQueue, pr string)
+	}{
+		{name: "PR head", change: changeMergeReturnHead},
+		{name: "PR head legacy start", legacy: true, change: changeMergeReturnHead},
+		{name: "owner ruling", change: func(t *testing.T, task db.AgentTaskQueue, _ string) {
+			postCommentForTest(t, util.UUIDToString(task.IssueID), "RULING: Hold this repair for owner review.").Want(http.StatusCreated)
+		}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			task, pr := claimMergeReturnForTest(t)
+			if task.Status != "dispatched" || !task.DispatchedAt.Valid {
+				t.Fatalf("expected a validated, dispatched claim, got %s", task.Status)
+			}
+			scenario.change(t, task, pr)
+
+			id := util.UUIDToString(task.ID)
+			req := startClaimRequest(id, util.UUIDToString(task.RuntimeID), task.DispatchedAt.Time)
+			if scenario.legacy {
+				req = withURLParam(newOwnerDaemonRequest(http.MethodPost, "/api/daemon/tasks/"+id+"/start", nil), "taskId", id)
+			}
+			testutil.Call(t, testHandler.StartTask, req).Want(http.StatusConflict)
+			stored, err := testHandler.Queries.GetAgentTask(t.Context(), task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status != "dispatched" || stored.StartedAt.Valid {
+				t.Fatalf("custody refusal changed the task to %s, started_at=%v", stored.Status, stored.StartedAt)
+			}
+		})
+	}
+}
+
+func changeMergeReturnHead(t *testing.T, _ db.AgentTaskQueue, pr string) {
+	t.Helper()
+	dbfx.Exec(t, "UPDATE github_pull_request SET head_sha=$2 WHERE id=$1", pr, "new-reviewed-head")
+}
+
+func claimMergeReturnForTest(t *testing.T) (db.AgentTaskQueue, string) {
+	t.Helper()
 	seedTestCatalog(t)
 	author, runtime, daemon := createRuntimeGuardAgent(t, t.Context())
 	merger := dbfx.Agent(t, "Merger cannot own source", handlerTestRuntimeID(t))
@@ -93,4 +146,9 @@ func TestMergeReturnWorkflowAdmissionResumesOriginalWorktree(t *testing.T) {
 	if claimed.PriorSessionID != "original-implementer-session" || claimed.PriorWorkDir != "/fixture/original-worktree" {
 		t.Fatalf("repair lost source custody: session=%s worktree=%s", claimed.PriorSessionID, claimed.PriorWorkDir)
 	}
+	task, err := testHandler.Queries.GetAgentTask(t.Context(), queued.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task, pr
 }
