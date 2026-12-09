@@ -10950,6 +10950,32 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 	// drain, leaving the subprocess running.
 	agentCtx, agentCancel := context.WithCancel(ctx)
 	defer agentCancel()
+	var processCleanupMu sync.Mutex
+	var processCleanupErr error
+	agentCtx = agent.WithRunProcessCleanupReporter(agentCtx, func(err error) {
+		processCleanupMu.Lock()
+		processCleanupErr = errors.Join(processCleanupErr, err)
+		processCleanupMu.Unlock()
+	})
+	processCleanupError := func() error {
+		processCleanupMu.Lock()
+		defer processCleanupMu.Unlock()
+		return processCleanupErr
+	}
+	withProcessCleanupResult := func(result agent.Result) agent.Result {
+		cleanupErr := agent.WaitForRunProcessCleanup(agentCtx, runProcessCleanupWaitBudget)
+		cleanupErr = errors.Join(cleanupErr, processCleanupError())
+		if cleanupErr != nil {
+			result.Status = "cleanup_unconfirmed"
+			detail := "run-owned process cleanup was not confirmed: " + cleanupErr.Error()
+			if result.Error != "" {
+				result.Error += "; " + detail
+			} else {
+				result.Error = detail
+			}
+		}
+		return result
+	}
 
 	outputObserver := taskOutputObserverFromContext(ctx)
 	var autopilotEvidence *autopilotOutputEvidence
@@ -10968,6 +10994,13 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 		// each backend (MUL-6164).
 		err = agent.ExplainExecError(err)
 		taskLog.Debug("backend execute returned error", "error", err)
+		cleanupErr := errors.Join(agent.WaitForRunProcessCleanup(agentCtx, runProcessCleanupWaitBudget), processCleanupError())
+		if cleanupErr != nil {
+			return agent.Result{
+				Status: "cleanup_unconfirmed",
+				Error:  "run-owned process cleanup was not confirmed: " + cleanupErr.Error(),
+			}, 0, nil
+		}
 		return agent.Result{}, 0, err
 	}
 	// This counter intentionally starts at the narrower provider-session
@@ -11408,7 +11441,7 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 			if !ok {
 				return agent.Result{}, false, false
 			}
-			return result, true, terminalObserved()
+			return withProcessCleanupResult(result), true, terminalObserved()
 		case <-timer.C:
 			if trigger == "idle_watchdog" {
 				taskLog.Warn("backend did not hand over a result within the budget; classifying by liveness",
@@ -11422,17 +11455,17 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 		}
 	}
 	cleanupUnconfirmed := func() (agent.Result, int32, error) {
-		return agent.Result{
+		return withProcessCleanupResult(agent.Result{
 			Status: "cleanup_unconfirmed",
 			Error:  "Runtime did not confirm process cleanup; background processes may still be running. Check them before manually rerunning this task.",
-		}, toolCount.Load(), nil
+		}), toolCount.Load(), nil
 	}
 
 	select {
 	case result, ok := <-session.Result:
 		stopWatchdog()
 		waitForDrain()
-		if !ok && session.CleanupRequired {
+		if !ok && (session.CleanupRequired || processCleanupError() != nil) {
 			return cleanupUnconfirmed()
 		}
 		// terminalObserved outranks a watchdog that fired anyway: if the backend
@@ -11449,7 +11482,7 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 				result.Error = idleWatchdogReason(time.Duration(idleWatchdogThreshold.Load()))
 			}
 		}
-		return result, toolCount.Load(), nil
+		return withProcessCleanupResult(result), toolCount.Load(), nil
 	case <-drainCtx.Done():
 		// The drain loop is exiting on this same Done signal; wait for its
 		// final flush so the timeout/watchdog/cancel terminals below cannot
@@ -11491,13 +11524,13 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 				}
 				return result, toolCount.Load(), nil
 			}
-			if session.CleanupRequired {
+			if session.CleanupRequired || processCleanupError() != nil {
 				return cleanupUnconfirmed()
 			}
-			return agent.Result{
+			return withProcessCleanupResult(agent.Result{
 				Status: "idle_watchdog",
 				Error:  idleWatchdogReason(time.Duration(idleWatchdogThreshold.Load())),
-			}, toolCount.Load(), nil
+			}), toolCount.Load(), nil
 		}
 		// Distinguish external cancellation (e.g. server-initiated cancel
 		// because the issue was reassigned, or the user invoked CancelTask)
@@ -11507,25 +11540,25 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 		if errors.Is(drainCtx.Err(), context.Canceled) {
 			if result, delivered, authoritative := awaitTerminalResult("upstream_context"); authoritative || (delivered && result.Status == "cleanup_unconfirmed") {
 				return result, toolCount.Load(), nil
-			} else if session.CleanupRequired && !delivered {
+			} else if (session.CleanupRequired || processCleanupError() != nil) && !delivered {
 				return cleanupUnconfirmed()
 			}
-			return agent.Result{
+			return withProcessCleanupResult(agent.Result{
 				Status: "cancelled",
 				Error:  "task cancelled by upstream context (server cancel or daemon shutdown)",
-			}, toolCount.Load(), nil
+			}), toolCount.Load(), nil
 		}
-		if session.CleanupRequired {
+		if session.CleanupRequired || processCleanupError() != nil {
 			agentCancel()
 			if result, delivered, _ := awaitTerminalResult("drain_timeout"); delivered {
 				return result, toolCount.Load(), nil
 			}
 			return cleanupUnconfirmed()
 		}
-		return agent.Result{
+		return withProcessCleanupResult(agent.Result{
 			Status: "timeout",
 			Error:  "agent did not produce result within drain timeout",
-		}, toolCount.Load(), nil
+		}), toolCount.Load(), nil
 	}
 }
 
@@ -11547,6 +11580,11 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 // channel wakes it immediately rather than at the next tick, so it adds
 // nothing to this ceiling.
 const terminalResultHandoffBudget = 30 * time.Second
+
+// Run-process owners wait through the longest runtime WaitDelay (10s) and the
+// bounded TERM/KILL cleanup (5s), with room for scheduling and pipe closure.
+// This stays below the daemon's 30s task-shutdown drain bound.
+const runProcessCleanupWaitBudget = 20 * time.Second
 
 // idleWatchdogReason formats the human-facing explanation surfaced on
 // idle_watchdog dispositions. Centralised so the result-arrival branch and the

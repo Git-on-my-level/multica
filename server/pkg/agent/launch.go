@@ -146,7 +146,7 @@ func (c Command) exec(ctx context.Context, args ...string) *exec.Cmd {
 	warnLaunchPrefixOverlap(c.Prefix, args, c.logger)
 	cmd := exec.CommandContext(ctx, c.Path, c.Argv(args...)...)
 	cmd.Dir = c.probeDir
-	return newRuntimeCmd(cmd)
+	return newRuntimeCmd(ctx, cmd)
 }
 
 // withProbeDirectory resolves the executable before moving into an empty
@@ -212,8 +212,9 @@ func (c Command) miseVersionProbeEnv(ctx context.Context) ([]string, error) {
 // A backend that wants a graceful shutdown instead of an immediate kill assigns
 // its own cmd.Cancel after construction and wins; claude, dsh and deveco do,
 // because they drive SIGTERM → grace → SIGKILL themselves.
-func newRuntimeCmd(cmd *exec.Cmd) *exec.Cmd {
+func newRuntimeCmd(ctx context.Context, cmd *exec.Cmd) *exec.Cmd {
 	configureProcessGroup(cmd)
+	bindRunProcessCleanupContext(cmd, ctx)
 	cmd.Cancel = func() error {
 		signalProcessGroup(cmd, syscall.SIGKILL)
 		return nil
@@ -353,7 +354,7 @@ func (c Command) execVia(ctx context.Context, choose invocationChooser, lookedUp
 	argv0, cmdArgs := choose(c.Path, lookedUp, c.Argv(args...), logger)
 	cmd := exec.CommandContext(ctx, argv0, cmdArgs...)
 	cmd.Dir = c.probeDir
-	return newRuntimeCmd(cmd), argv0, cmdArgs
+	return newRuntimeCmd(ctx, cmd), argv0, cmdArgs
 }
 
 // withFilteredPrefix returns a copy of the command whose prefix has been

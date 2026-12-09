@@ -4,6 +4,7 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"os/exec"
 	"syscall"
@@ -31,22 +32,37 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
-// startOwnedProcessTree is a plain Start on non-Windows platforms:
-// newRuntimeCmd already put the child in its own process group before it
-// existed, so there is nothing left to claim once it is running. The logger is
-// unused here; Windows needs it to report degraded ownership.
-//
-// It is still the only way this package starts a long-lived runtime process,
-// so the two platforms share one call site per backend.
+// startOwnedProcessTree starts the runtime in its own process group and
+// registers that launch as the owner of descendant process groups and sessions
+// while their ancestry is still observable. The owner is synchronously drained
+// by releaseProcessGroup on every backend exit path.
 //
 // An oversized command line (E2BIG) is reported as ErrArgvLimitExceeded.
-func startOwnedProcessTree(cmd *exec.Cmd, _ *slog.Logger) error {
-	return wrapArgvLimitError(cmd.Start())
+func startOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
+	beginRunProcessCleanup(cmd)
+	if err := wrapArgvLimitError(cmd.Start()); err != nil {
+		finishRunProcessCleanup(cmd)
+		return err
+	}
+	if err := registerRunOwnedProcessTree(cmd, logger); err != nil {
+		signalProcessGroup(cmd, syscall.SIGKILL)
+		if cmd.WaitDelay == 0 {
+			cmd.WaitDelay = runProcessStartFailureWaitDelay
+		}
+		_ = cmd.Wait()
+		reportRunProcessCleanupFailure(cmd, err)
+		finishRunProcessCleanup(cmd)
+		return fmt.Errorf("register owned process tree: %w", err)
+	}
+	return nil
 }
 
-// releaseProcessGroup is a no-op on non-Windows platforms: a process group needs
-// no handle and is gone once its members are.
-func releaseProcessGroup(cmd *exec.Cmd) {}
+// releaseProcessGroup drains detached descendant groups before the caller
+// allows the task to reach a terminal state.
+func releaseProcessGroup(cmd *exec.Cmd) error {
+	defer finishRunProcessCleanup(cmd)
+	return cleanupRunOwnedProcessTree(cmd)
+}
 
 // signalProcessGroup sends sig to the whole process group led by the command
 // (when it was started with configureProcessGroup), falling back to the single

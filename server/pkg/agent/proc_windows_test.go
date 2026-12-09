@@ -5,6 +5,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -234,6 +235,26 @@ func TestStartOwnedProcessTreeLeavesNoSuspendedChild(t *testing.T) {
 	}
 	if _, err := os.ReadFile(marker); err != nil {
 		t.Fatalf("child produced no output, so it never ran: %v", err)
+	}
+}
+
+func TestStartOwnedProcessTreeFailsClosedWhenOwnershipIsUnavailable(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran.txt")
+	cmd := exec.Command("cmd.exe", "/c", "echo ran > "+marker)
+	hideAgentWindow(cmd)
+	err := startOwnedProcessTreeWithOwner(cmd, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		func(*exec.Cmd) error { return errors.New("simulated job assignment failure") })
+	if err == nil {
+		t.Fatal("startOwnedProcessTree should reject a child without process-tree ownership")
+	}
+	if cmd.ProcessState == nil {
+		t.Fatal("failed launch did not reap the suspended child")
+	}
+	if cmd.ProcessState.Success() {
+		t.Fatal("child ran even though process-tree ownership failed")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unowned child executed its command: stat error = %v", err)
 	}
 }
 
