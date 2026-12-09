@@ -3356,7 +3356,7 @@ var providerApiErrorStatusRe = regexp.MustCompile(`provider\.api_error: (\d+)`)
 // surfaced via session/update agent_message_chunk and ending up in the
 // final output buffer. Per-attempt warnings (which only go to stderr
 // and use "(attempt N/M)" phrasing) won't match.
-var acpAgentOutputTerminalRe = regexp.MustCompile(`API call failed after \d+ retr(?:y|ies)`)
+var acpAgentOutputTerminalRe = regexp.MustCompile(`(?i)(?:API call failed after \d+ retr(?:y|ies)|(?:[[:alnum:]_.-]+(?::\s+|\s+))?rate[- ]limited every one of \d+ attempts)`)
 
 const acpMaxErrorLines = 8
 
@@ -3750,16 +3750,25 @@ func acpTruncateError(msg string) string {
 // because session/prompt still ends with stopReason=end_turn — see
 // GitHub multica#1952.
 func promoteACPResultOnProviderError(finalStatus, finalError, finalOutput string, sniffer *acpProviderErrorSniffer) (string, string) {
+	witness := acpAgentOutputTerminalRe.FindString(finalOutput)
 	if finalStatus != "completed" {
+		// Newer Hermes gateways collapse a failed provider turn to this generic
+		// detail after streaming its actionable summary. Keep every other
+		// transport error intact, but do not hide that summary behind the gateway
+		// placeholder. Normalize rate-limited so the failure classifier retains
+		// the same retryable provider-capacity bucket as HTTP 429 diagnostics.
+		if finalStatus == "failed" && witness != "" && strings.Contains(finalError, "admitted_turn_failed") {
+			return finalStatus, sniffer.provider + " provider error: " + strings.NewReplacer("rate-limited", "rate limit", "Rate-limited", "Rate limit").Replace(witness)
+		}
 		return finalStatus, finalError
 	}
 	if msg := sniffer.terminalMessage(); msg != "" {
 		return "failed", msg
 	}
-	if acpAgentOutputTerminalRe.MatchString(finalOutput) {
+	if witness != "" {
 		msg := sniffer.message()
 		if msg == "" {
-			msg = sniffer.provider + " provider error: " + acpAgentOutputTerminalRe.FindString(finalOutput)
+			msg = sniffer.provider + " provider error: " + strings.NewReplacer("rate-limited", "rate limit", "Rate-limited", "Rate limit").Replace(witness)
 		}
 		return "failed", msg
 	}

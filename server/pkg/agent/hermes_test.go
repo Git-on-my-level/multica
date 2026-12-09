@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
 // ── extractACPSessionID ──
@@ -3523,6 +3525,102 @@ func TestHermesBackendDoesNotPromoteOnTransientRetry(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("timeout waiting for result")
+	}
+}
+
+func fakeHermesACPAdmittedRateLimitScript() string {
+	return `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_rate_limit"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_rate_limit","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"custom rate-limited every one of 3 attempts — temporarily unavailable. Send /retry later."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Internal error","data":{"details":"admitted_turn_failed"}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+`
+}
+
+func TestHermesBackendAdmittedFailureSurfacesRateLimit(t *testing.T) {
+	t.Parallel()
+
+	fakePath := filepath.Join(t.TempDir(), "hermes")
+	writeTestExecutable(t, fakePath, []byte(fakeHermesACPAdmittedRateLimitScript()))
+
+	backend, err := New("hermes", Config{ExecutablePath: fakePath, Logger: slog.Default()})
+	if err != nil {
+		t.Fatalf("new hermes backend: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session, err := backend.Execute(ctx, "prompt-ignored", ExecOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	go func() {
+		for range session.Messages {
+		}
+	}()
+
+	select {
+	case result := <-session.Result:
+		if result.Status != "failed" {
+			t.Fatalf("status = %q, want failed", result.Status)
+		}
+		if !strings.Contains(result.Error, "custom rate limit every one of 3 attempts") {
+			t.Fatalf("error = %q, want terminal rate-limit detail", result.Error)
+		}
+		if strings.Contains(result.Error, "admitted_turn_failed") {
+			t.Fatalf("generic adapter detail hid the rate limit: %q", result.Error)
+		}
+		if got := taskfailure.Classify(result.Error); got != taskfailure.ReasonAgentProviderCapacityOrRateLimit {
+			t.Fatalf("failure reason = %q, want provider capacity/rate limit; error=%q", got, result.Error)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for result")
+	}
+}
+
+func TestHermesAdmittedFailureMatchesRateLimitWordingVariants(t *testing.T) {
+	t.Parallel()
+
+	for _, output := range []string{
+		"provider: rate-limited every one of 3 attempts — retry later",
+		`"rate-limited every one of 3 attempts"`,
+		"Rate-limited every one of 3 attempts",
+	} {
+		t.Run(output, func(t *testing.T) {
+			status, message := promoteACPResultOnProviderError("failed", "admitted_turn_failed", output, newACPProviderErrorSniffer("hermes"))
+			if status != "failed" || strings.Contains(message, "admitted_turn_failed") {
+				t.Fatalf("status=%q error=%q, want actionable rate-limit failure", status, message)
+			}
+			if got := taskfailure.Classify(message); got != taskfailure.ReasonAgentProviderCapacityOrRateLimit {
+				t.Fatalf("failure reason = %q, want provider capacity/rate limit; error=%q", got, message)
+			}
+		})
+	}
+}
+
+func TestHermesAdmittedFailureIgnoresEarlierTransientWarning(t *testing.T) {
+	t.Parallel()
+
+	sniffer := newACPProviderErrorSniffer("hermes")
+	sniffer.Write([]byte("⚠️ API call failed (attempt 1/3): RateLimitError [HTTP 429]\n"))
+	output := "custom rate-limited every one of 3 attempts — retry later"
+	status, message := promoteACPResultOnProviderError("failed", "admitted_turn_failed", output, sniffer)
+	if status != "failed" || !strings.Contains(message, "custom rate limit every one of 3 attempts") {
+		t.Fatalf("status=%q error=%q, want terminal summary to win over earlier warning", status, message)
+	}
+	if strings.Contains(message, "attempt 1/3") {
+		t.Fatalf("transient warning displaced the terminal summary: %q", message)
 	}
 }
 
