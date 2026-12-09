@@ -2502,6 +2502,25 @@ func (q *Queries) SetAutopilotRunDispatchTask(ctx context.Context, arg SetAutopi
 	return result.RowsAffected(), nil
 }
 
+const setAutopilotTriggerNextRun = `-- name: SetAutopilotTriggerNextRun :exec
+UPDATE autopilot_trigger
+SET next_run_at = $2,
+    updated_at = now()
+WHERE id = $1
+`
+
+type SetAutopilotTriggerNextRunParams struct {
+	ID        pgtype.UUID        `json:"id"`
+	NextRunAt pgtype.Timestamptz `json:"next_run_at"`
+}
+
+// Advances only the display cursor after an occurrence is deliberately
+// skipped: last_fired_at must continue to name an actual dispatch.
+func (q *Queries) SetAutopilotTriggerNextRun(ctx context.Context, arg SetAutopilotTriggerNextRunParams) error {
+	_, err := q.db.Exec(ctx, setAutopilotTriggerNextRun, arg.ID, arg.NextRunAt)
+	return err
+}
+
 const setAutopilotTriggerPublisher = `-- name: SetAutopilotTriggerPublisher :exec
 UPDATE autopilot_trigger
 SET published_by_type = $2, published_by_id = $3, updated_at = now()

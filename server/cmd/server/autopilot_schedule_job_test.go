@@ -782,8 +782,8 @@ func TestAutopilotScheduleJobColdStartBrandNewTriggerStillFires(t *testing.T) {
 
 // TestAutopilotScheduleJobColdStartSkipsStaleMissedOccurrence covers the
 // activation-after-window case from WS-1465: a trigger with no scheduler
-// history must not immediately fire an hours-old occurrence just because it
-// became schedulable after the configured time had already passed.
+// history must surface the stale occurrence once for an audited skip, not
+// silently lose the miss or dispatch it hours late.
 func TestAutopilotScheduleJobColdStartSkipsStaleMissedOccurrence(t *testing.T) {
 	ctx := context.Background()
 	trigger, queries, autopilotSvc := seedColdStartTrigger(t, "7 9 * * *")
@@ -814,7 +814,8 @@ func TestAutopilotScheduleJobColdStartSkipsStaleMissedOccurrence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("planner hook: %v", err)
 	}
-	if len(plans) != 0 {
-		t.Fatalf("stale cold-start occurrence must be skipped; got plans %v", plans)
+	expectedSkip := time.Date(2026, 7, 4, 9, 7, 0, 0, time.UTC)
+	if len(plans) != 1 || !plans[0].Equal(expectedSkip) {
+		t.Fatalf("stale cold-start occurrence must produce one audited skip at %s; got plans %v", expectedSkip, plans)
 	}
 }
