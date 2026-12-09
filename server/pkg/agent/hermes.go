@@ -3356,7 +3356,7 @@ var providerApiErrorStatusRe = regexp.MustCompile(`provider\.api_error: (\d+)`)
 // surfaced via session/update agent_message_chunk and ending up in the
 // final output buffer. Per-attempt warnings (which only go to stderr
 // and use "(attempt N/M)" phrasing) won't match.
-var acpAgentOutputTerminalRe = regexp.MustCompile(`API call failed after \d+ retr(?:y|ies)|[[:alnum:]_.-]+ rate-limited every one of \d+ attempts`)
+var acpAgentOutputTerminalRe = regexp.MustCompile(`(?i)(?:API call failed after \d+ retr(?:y|ies)|(?:[[:alnum:]_.-]+(?::\s+|\s+))?rate[- ]limited every one of \d+ attempts)`)
 
 const acpMaxErrorLines = 8
 
@@ -3758,10 +3758,7 @@ func promoteACPResultOnProviderError(finalStatus, finalError, finalOutput string
 		// placeholder. Normalize rate-limited so the failure classifier retains
 		// the same retryable provider-capacity bucket as HTTP 429 diagnostics.
 		if finalStatus == "failed" && witness != "" && strings.Contains(finalError, "admitted_turn_failed") {
-			if msg := sniffer.message(); msg != "" {
-				return finalStatus, msg
-			}
-			return finalStatus, sniffer.provider + " provider error: " + strings.ReplaceAll(witness, "rate-limited", "rate limit")
+			return finalStatus, sniffer.provider + " provider error: " + strings.NewReplacer("rate-limited", "rate limit", "Rate-limited", "Rate limit").Replace(witness)
 		}
 		return finalStatus, finalError
 	}
@@ -3771,7 +3768,7 @@ func promoteACPResultOnProviderError(finalStatus, finalError, finalOutput string
 	if witness != "" {
 		msg := sniffer.message()
 		if msg == "" {
-			msg = sniffer.provider + " provider error: " + strings.ReplaceAll(witness, "rate-limited", "rate limit")
+			msg = sniffer.provider + " provider error: " + strings.NewReplacer("rate-limited", "rate limit", "Rate-limited", "Rate limit").Replace(witness)
 		}
 		return "failed", msg
 	}

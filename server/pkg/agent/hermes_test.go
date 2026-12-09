@@ -3589,6 +3589,41 @@ func TestHermesBackendAdmittedFailureSurfacesRateLimit(t *testing.T) {
 	}
 }
 
+func TestHermesAdmittedFailureMatchesRateLimitWordingVariants(t *testing.T) {
+	t.Parallel()
+
+	for _, output := range []string{
+		"provider: rate-limited every one of 3 attempts — retry later",
+		`"rate-limited every one of 3 attempts"`,
+		"Rate-limited every one of 3 attempts",
+	} {
+		t.Run(output, func(t *testing.T) {
+			status, message := promoteACPResultOnProviderError("failed", "admitted_turn_failed", output, newACPProviderErrorSniffer("hermes"))
+			if status != "failed" || strings.Contains(message, "admitted_turn_failed") {
+				t.Fatalf("status=%q error=%q, want actionable rate-limit failure", status, message)
+			}
+			if got := taskfailure.Classify(message); got != taskfailure.ReasonAgentProviderCapacityOrRateLimit {
+				t.Fatalf("failure reason = %q, want provider capacity/rate limit; error=%q", got, message)
+			}
+		})
+	}
+}
+
+func TestHermesAdmittedFailureIgnoresEarlierTransientWarning(t *testing.T) {
+	t.Parallel()
+
+	sniffer := newACPProviderErrorSniffer("hermes")
+	sniffer.Write([]byte("⚠️ API call failed (attempt 1/3): RateLimitError [HTTP 429]\n"))
+	output := "custom rate-limited every one of 3 attempts — retry later"
+	status, message := promoteACPResultOnProviderError("failed", "admitted_turn_failed", output, sniffer)
+	if status != "failed" || !strings.Contains(message, "custom rate limit every one of 3 attempts") {
+		t.Fatalf("status=%q error=%q, want terminal summary to win over earlier warning", status, message)
+	}
+	if strings.Contains(message, "attempt 1/3") {
+		t.Fatalf("transient warning displaced the terminal summary: %q", message)
+	}
+}
+
 // fakeHermesACPPoisonedHistoryScript mimics a hermes-style adapter that emits
 // the "assistant message must not be empty" error in the Python [ERROR] log
 // format when asked to resume a session whose history is corrupted. This uses
