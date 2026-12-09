@@ -113,7 +113,7 @@ func TestAutopilotScheduleJobRetriesStaleCursorWriteFailure(t *testing.T) {
 	`, trigger.ID, lastFired); err != nil {
 		t.Fatalf("anchor stale schedule fixture: %v", err)
 	}
-	var nextRunBefore time.Time
+	var nextRunBefore pgtype.Timestamptz
 	if err := testPool.QueryRow(ctx, `SELECT next_run_at FROM autopilot_trigger WHERE id = $1`, trigger.ID).Scan(&nextRunBefore); err != nil {
 		t.Fatalf("read initial display cursor: %v", err)
 	}
@@ -169,14 +169,16 @@ func TestAutopilotScheduleJobRetriesStaleCursorWriteFailure(t *testing.T) {
 		t.Fatal("stale cursor failure must be retained in the scheduler audit")
 	}
 
-	var nextRunAfter, gotLastFired time.Time
+	var nextRunAfter pgtype.Timestamptz
+	var gotLastFired time.Time
 	if err := testPool.QueryRow(ctx, `
 		SELECT next_run_at, last_fired_at FROM autopilot_trigger WHERE id = $1
 	`, trigger.ID).Scan(&nextRunAfter, &gotLastFired); err != nil {
 		t.Fatalf("read cursor after failed write: %v", err)
 	}
-	if !nextRunAfter.Equal(nextRunBefore) {
-		t.Fatalf("failed cursor write moved next_run_at from %s to %s", nextRunBefore, nextRunAfter)
+	if nextRunAfter.Valid != nextRunBefore.Valid ||
+		(nextRunAfter.Valid && !nextRunAfter.Time.Equal(nextRunBefore.Time)) {
+		t.Fatalf("failed cursor write moved next_run_at from %s to %s", nextRunBefore.Time, nextRunAfter.Time)
 	}
 	if !gotLastFired.Equal(lastFired) {
 		t.Fatalf("failed cursor write moved last_fired_at from %s to %s", lastFired, gotLastFired)
