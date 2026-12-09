@@ -316,7 +316,7 @@ func (m *Manager) processPlan(
 		return
 	}
 
-	m.runClaimed(ctx, job, scope, planTime, c)
+	m.runClaimed(ctx, job, scope, planTime, now, c)
 }
 
 // runClaimed runs the handler for an already-claimed lease and writes
@@ -326,6 +326,7 @@ func (m *Manager) runClaimed(
 	job *JobSpec,
 	scope Scope,
 	planTime time.Time,
+	now time.Time,
 	c claim,
 ) {
 	log := m.logger.With(
@@ -371,6 +372,7 @@ func (m *Manager) runClaimed(
 			Job:      job,
 			Scope:    scope,
 			PlanTime: planTime,
+			Now:      now,
 			Attempt:  c.Attempt,
 			RunnerID: m.opts.RunnerID,
 			Heartbeat: func(ctx context.Context) error {

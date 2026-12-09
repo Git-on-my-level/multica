@@ -71,9 +71,13 @@ type ScopeProvider func(ctx context.Context, now time.Time) ([]Scope, error)
 
 // HandlerInput is what the scheduler passes to a job handler.
 type HandlerInput struct {
-	Job       *JobSpec
-	Scope     Scope
-	PlanTime  time.Time
+	Job      *JobSpec
+	Scope    Scope
+	PlanTime time.Time
+	// Now is the DB-derived tick time used to plan this occurrence. Keeping
+	// planning and handler-only admission on the same clock avoids boundary
+	// races between a fresh plan and its execution.
+	Now       time.Time
 	Attempt   int
 	RunnerID  string
 	Heartbeat func(ctx context.Context) error
