@@ -96,3 +96,89 @@ func TestAutopilotScheduleJobRecordsStaleSkipWithoutFabricatingRun(t *testing.T)
 		t.Fatalf("manual control changed scheduled last_fired_at from %s to %s", lastFired, persistedLastFired)
 	}
 }
+
+func TestAutopilotScheduleJobRetriesStaleCursorWriteFailure(t *testing.T) {
+	ctx := context.Background()
+	var dbNow time.Time
+	if err := testPool.QueryRow(ctx, `SELECT now()`).Scan(&dbNow); err != nil {
+		t.Fatalf("read db time: %v", err)
+	}
+	stale := dbNow.Add(-10 * time.Minute).UTC().Truncate(time.Minute)
+	lastFired := stale.Add(-time.Hour)
+	trigger, mgr, _ := setupAutopilotScheduleJob(t, fmt.Sprintf("%d * * * *", stale.Minute()))
+	if _, err := testPool.Exec(ctx, `
+		UPDATE autopilot_trigger
+		   SET created_at = $2, last_fired_at = $2
+		 WHERE id = $1
+	`, trigger.ID, lastFired); err != nil {
+		t.Fatalf("anchor stale schedule fixture: %v", err)
+	}
+	var nextRunBefore time.Time
+	if err := testPool.QueryRow(ctx, `SELECT next_run_at FROM autopilot_trigger WHERE id = $1`, trigger.ID).Scan(&nextRunBefore); err != nil {
+		t.Fatalf("read initial display cursor: %v", err)
+	}
+
+	suffix := time.Now().UnixNano()
+	functionName := fmt.Sprintf("test_stale_cursor_failure_%d", suffix)
+	triggerName := fmt.Sprintf("test_stale_cursor_failure_%d", suffix)
+	if _, err := testPool.Exec(ctx, fmt.Sprintf(`
+		CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'injected stale cursor write failure';
+		END;
+		$$;
+	`, functionName)); err != nil {
+		t.Fatalf("create stale cursor failure function: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, fmt.Sprintf(`
+		CREATE TRIGGER %s
+		BEFORE UPDATE OF next_run_at ON autopilot_trigger
+		FOR EACH ROW
+		WHEN (OLD.id = '%s'::uuid)
+		EXECUTE FUNCTION %s();
+	`, triggerName, util.UUIDToString(trigger.ID), functionName)); err != nil {
+		t.Fatalf("create stale cursor failure trigger: %v", err)
+	}
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = testPool.Exec(bg, fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON autopilot_trigger", triggerName))
+		_, _ = testPool.Exec(bg, fmt.Sprintf("DROP FUNCTION IF EXISTS %s()", functionName))
+	})
+
+	if err := mgr.RunOnce(ctx); err != nil {
+		t.Fatalf("stale tick: %v", err)
+	}
+
+	var status, errorMessage string
+	var attempt int
+	var retryScheduled bool
+	var plannedAt time.Time
+	if err := testPool.QueryRow(ctx, `
+		SELECT status, attempt, next_retry_at IS NOT NULL, plan_time, error_msg
+		  FROM sys_cron_executions
+		 WHERE job_name = $1 AND scope_kind = $2 AND scope_id = $3
+	`, scheduler.JobNameAutopilotScheduleDispatch, scheduler.ScopeKindAutopilotTrigger,
+		util.UUIDToString(trigger.ID)).Scan(&status, &attempt, &retryScheduled, &plannedAt, &errorMessage); err != nil {
+		t.Fatalf("read failed stale audit: %v", err)
+	}
+	if status != "FAILED" || attempt != 1 || !retryScheduled || !plannedAt.Equal(stale) {
+		t.Fatalf("stale audit = status %q attempt %d retry %v plan %s, want FAILED/1/true/%s",
+			status, attempt, retryScheduled, plannedAt, stale)
+	}
+	if errorMessage == "" {
+		t.Fatal("stale cursor failure must be retained in the scheduler audit")
+	}
+
+	var nextRunAfter, gotLastFired time.Time
+	if err := testPool.QueryRow(ctx, `
+		SELECT next_run_at, last_fired_at FROM autopilot_trigger WHERE id = $1
+	`, trigger.ID).Scan(&nextRunAfter, &gotLastFired); err != nil {
+		t.Fatalf("read cursor after failed write: %v", err)
+	}
+	if !nextRunAfter.Equal(nextRunBefore) {
+		t.Fatalf("failed cursor write moved next_run_at from %s to %s", nextRunBefore, nextRunAfter)
+	}
+	if !gotLastFired.Equal(lastFired) {
+		t.Fatalf("failed cursor write moved last_fired_at from %s to %s", lastFired, gotLastFired)
+	}
+}

@@ -409,10 +409,12 @@ func autopilotHandler(
 			// A stale occurrence is an intentional skip, not a fire. Record the
 			// planned time in the scheduler audit and move only next_run_at;
 			// last_fired_at and autopilot_run remain truthful.
-			_ = queries.SetAutopilotTriggerNextRun(ctx, db.SetAutopilotTriggerNextRunParams{
+			if err := queries.SetAutopilotTriggerNextRun(ctx, db.SetAutopilotTriggerNextRunParams{
 				ID:        trigger.ID,
 				NextRunAt: pgtype.Timestamptz{Time: next, Valid: !next.IsZero()},
-			})
+			}); err != nil {
+				return HandlerResult{}, fmt.Errorf("advance stale cursor: %w", err)
+			}
 			return HandlerResult{RowsAffected: 0, Result: map[string]any{
 				"skipped_reason": "stale_schedule",
 				"planned_at":     in.PlanTime.UTC().Format(time.RFC3339),
