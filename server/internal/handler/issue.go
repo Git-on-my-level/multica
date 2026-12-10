@@ -1030,23 +1030,73 @@ func buildSearchQuery(phrase string, terms []string, queryNum int, hasNum bool, 
 	// final page is known. Per-term BOOL_OR flags keep the legacy eligibility rule
 	// where terms may be spread across comments, while comment_all_terms keeps
 	// ranking/snippet tied to one comment.
+	//
+	// The scan has two layers. matched_comments keeps only (issue_id, id,
+	// created_at) plus per-comment match booleans; its OFFSET 0 fence stops
+	// PostgreSQL from pulling the subquery up, which would otherwise carry the
+	// full lowered body into the sort that feeds the ordered aggregate. On a
+	// 165k-comment workspace that sort spilled ~160 MB to disk on every query,
+	// whatever the selectivity.
+	//
+	// commentPrefilter keeps only comments that match the phrase or a term. A
+	// comment that matches none of them contributes FALSE to every flag and is
+	// excluded from the snippet FILTER, so dropping it leaves every surviving
+	// issue's flags unchanged, and an issue whose comments all fail it was
+	// already removed by the aggregated_comments WHERE below. It is written
+	// against LOWER(c.content), so a LOWER(content) trigram index (fork
+	// migration 9033) can drive selective queries; without one it still keeps
+	// non-matching rows out of the aggregation. It is a single expression
+	// because PostgreSQL does not share LOWER(c.content) across OR arms.
+	//
+	// A single-term query's only flag is the phrase, which the prefilter has
+	// already proven, so it never lowercases a comment twice. Multi-term queries
+	// lowercase surviving comments once more, behind a projection fence, to
+	// compute per-term flags.
 	const loweredCommentContent = "lowered_comment.lowered"
+	commentPatterns := append([]string{phraseContainsParam}, termContainsParams...)
+	commentPrefilter := fmt.Sprintf("LOWER(c.content) LIKE %s", phraseContainsParam)
+	if len(commentPatterns) > 1 {
+		commentPrefilter = fmt.Sprintf("LOWER(c.content) LIKE ANY (ARRAY[%s])", strings.Join(commentPatterns, ", "))
+	}
+	commentRowColumns := []string{"c.issue_id", "c.id", "c.created_at"}
+	commentRowSource := "comment c"
+	if len(termContainsParams) == 0 {
+		commentRowColumns = append(commentRowColumns, "TRUE AS phrase_match")
+	} else {
+		commentRowColumns = append(commentRowColumns,
+			fmt.Sprintf("%s LIKE %s AS phrase_match", loweredCommentContent, phraseContainsParam),
+		)
+		// PostgreSQL otherwise inlines this scalar LATERAL subquery and
+		// recomputes LOWER(c.content) for every flag. OFFSET 0 is the
+		// intentional planner fence that keeps the long comment body lowercased
+		// once per surviving row for the flags. Indexable text predicates stay
+		// outside this projection-only fence so an index on LOWER(c.content)
+		// can still match them.
+		commentRowSource = `comment c
+				CROSS JOIN LATERAL (
+					SELECT LOWER(c.content) AS lowered
+					OFFSET 0
+				) lowered_comment`
+	}
 	commentFlagColumns := []string{
-		"c.issue_id",
-		fmt.Sprintf("BOOL_OR(%s LIKE %s) AS comment_phrase", loweredCommentContent, phraseContainsParam),
+		"matched_comments.issue_id",
+		"BOOL_OR(matched_comments.phrase_match) AS comment_phrase",
 	}
 	commentCandidateFlags := []string{"aggregated_comments.comment_phrase"}
 	commentTerms := make([]string, 0, len(termContainsParams))
 	for index, termParam := range termContainsParams {
 		alias := fmt.Sprintf("comment_term_%d", index)
+		commentRowColumns = append(commentRowColumns,
+			fmt.Sprintf("%s LIKE %s AS term_%d_match", loweredCommentContent, termParam, index),
+		)
 		commentFlagColumns = append(commentFlagColumns,
-			fmt.Sprintf("BOOL_OR(%s LIKE %s) AS %s", loweredCommentContent, termParam, alias),
+			fmt.Sprintf("BOOL_OR(matched_comments.term_%d_match) AS %s", index, alias),
 		)
 		commentCandidateFlags = append(commentCandidateFlags, "aggregated_comments."+alias)
-		commentTerms = append(commentTerms, fmt.Sprintf("%s LIKE %s", loweredCommentContent, termParam))
+		commentTerms = append(commentTerms, fmt.Sprintf("matched_comments.term_%d_match", index))
 	}
 
-	commentSnippetPredicate := fmt.Sprintf("%s LIKE %s", loweredCommentContent, phraseContainsParam)
+	commentSnippetPredicate := "matched_comments.phrase_match"
 	if len(commentTerms) > 1 {
 		commentAllTerms := "(" + strings.Join(commentTerms, " AND ") + ")"
 		commentFlagColumns = append(commentFlagColumns,
@@ -1060,41 +1110,38 @@ func buildSearchQuery(phrase string, terms []string, queryNum int, hasNum bool, 
 	// The aggregate stores matching UUIDs per issue (not content), and the ID
 	// tie-break makes equal created_at values deterministic.
 	commentFlagColumns = append(commentFlagColumns, fmt.Sprintf(
-		"(ARRAY_AGG(c.id ORDER BY c.created_at DESC, c.id DESC) FILTER (WHERE %s))[1] AS snippet_comment_id",
+		"(ARRAY_AGG(matched_comments.id ORDER BY matched_comments.created_at DESC, matched_comments.id DESC) FILTER (WHERE %s))[1] AS snippet_comment_id",
 		commentSnippetPredicate,
 	))
 
-	commentWhere := "c.workspace_id = " + wsParam
+	commentWhere := "c.workspace_id = " + wsParam + " AND " + commentPrefilter
 	if terminalStatusesParam != "" || projectParam != "" {
-		// Prune comments for ineligible issues before LOWER(c.content) and
-		// aggregation. Repeating the workspace predicate lets the planner drive
-		// comment index lookups from eligible issues.
+		// Prune comments for ineligible issues before aggregation. Repeating
+		// the workspace predicate lets the planner drive comment index lookups
+		// from eligible issues.
 		commentWhere += fmt.Sprintf(
 			" AND EXISTS (SELECT 1 FROM issue i WHERE i.id = c.issue_id AND %s)",
 			issueWhere,
 		)
 	}
 
-	// PostgreSQL otherwise inlines this scalar LATERAL subquery and recomputes
-	// LOWER(c.content) for every flag. OFFSET 0 is the intentional planner fence
-	// that keeps the long comment body lowercased once per row. Future indexable
-	// text predicates must stay outside this projection-only fence so an index on
-	// LOWER(c.content) can still match them.
 	commentMatchesCTE := fmt.Sprintf(`comment_matches AS MATERIALIZED (
 		SELECT *
 		FROM (
 			SELECT %s
-			FROM comment c
-			CROSS JOIN LATERAL (
-				SELECT LOWER(c.content) AS lowered
+			FROM (
+				SELECT %s
+				FROM %s
+				WHERE %s
 				OFFSET 0
-			) lowered_comment
-			WHERE %s
-			GROUP BY c.issue_id
+			) matched_comments
+			GROUP BY matched_comments.issue_id
 		) aggregated_comments
 		WHERE %s
 	)`,
 		strings.Join(commentFlagColumns, ",\n\t\t\t\t"),
+		strings.Join(commentRowColumns, ",\n\t\t\t\t\t"),
+		commentRowSource,
 		commentWhere,
 		strings.Join(commentCandidateFlags, " OR "),
 	)

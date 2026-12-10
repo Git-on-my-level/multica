@@ -27,8 +27,13 @@ func TestBuildSearchQuery_SingleTerm(t *testing.T) {
 	if !strings.Contains(query, "lowered_issue_description.lowered LIKE") {
 		t.Error("query should match against the conditionally lowered issue description")
 	}
-	if !strings.Contains(query, "lowered_comment.lowered LIKE") {
-		t.Error("query should match against the pre-lowered comment content")
+	// A single-term query proves its only comment flag in the indexable
+	// prefilter, so it never lowercases a comment a second time.
+	if !strings.Contains(query, "AND LOWER(c.content) LIKE $2") {
+		t.Error("single-term query should prefilter comments with the indexable LOWER(c.content) LIKE $2")
+	}
+	if !strings.Contains(query, "TRUE AS phrase_match") || strings.Contains(query, "lowered_comment") {
+		t.Errorf("single-term query should take its phrase flag from the prefilter, not a second lowercasing:\n%s", query)
 	}
 
 	// Exact title rank should not double-LOWER the pattern.
@@ -117,8 +122,17 @@ func TestBuildSearchQuery_MultiTerm(t *testing.T) {
 func TestBuildSearchQuery_LowersCommentContentOnce(t *testing.T) {
 	query, _ := buildSearchQuery("Foo Bar Baz", []string{"Foo", "Bar", "Baz"}, 0, false, false, []string{"done", "cancelled"}, pgtype.UUID{})
 
-	if count := strings.Count(query, "LOWER(c.content)"); count != 1 {
-		t.Fatalf("query lowers comment content %d times, want exactly once:\n%s", count, query)
+	// One indexable prefilter plus one projection fence for the per-term flags.
+	if count := strings.Count(query, "LOWER(c.content)"); count != 2 {
+		t.Fatalf("query lowers comment content %d times, want the prefilter and one fenced projection:\n%s", count, query)
+	}
+	// PostgreSQL does not share LOWER(c.content) across OR arms, so the
+	// prefilter must stay one LIKE ANY expression.
+	if !strings.Contains(query, "AND LOWER(c.content) LIKE ANY (ARRAY[$2, $5, $6, $7])") {
+		t.Fatalf("query does not prefilter comments with one indexable LIKE ANY over the phrase and terms:\n%s", query)
+	}
+	if strings.Contains(query, "LOWER(c.content) LIKE $") {
+		t.Fatalf("comment prefilter lowercases once per pattern:\n%s", query)
 	}
 	if !strings.Contains(query, "CROSS JOIN LATERAL (") {
 		t.Fatalf("query does not use a lateral join for comment lowercasing:\n%s", query)
@@ -132,8 +146,36 @@ func TestBuildSearchQuery_LowersCommentContentOnce(t *testing.T) {
 	if !strings.Contains(query, ") lowered_comment") {
 		t.Fatalf("query does not retain the lateral alias after comment lowercasing:\n%s", query)
 	}
-	if strings.Contains(query, "LOWER(c.content) LIKE") {
-		t.Fatalf("comment predicates bypass the pre-lowered value:\n%s", query)
+	if !strings.Contains(query, "lowered_comment.lowered LIKE $5 AS term_0_match") {
+		t.Fatalf("per-term flags do not read the pre-lowered value:\n%s", query)
+	}
+}
+
+func TestBuildSearchQuery_SortsCommentBooleansNotContent(t *testing.T) {
+	for _, tc := range []struct {
+		phrase string
+		terms  []string
+	}{
+		{"foo", []string{"foo"}},
+		{"foo bar", []string{"foo", "bar"}},
+	} {
+		query, _ := buildSearchQuery(tc.phrase, tc.terms, 0, false, true, nil, pgtype.UUID{})
+		normalized := strings.Join(strings.Fields(query), " ")
+		// The fenced matched_comments subquery feeds the ordered aggregate
+		// only ids, timestamps and booleans; without the fence PostgreSQL
+		// pulls it up and sorts every lowered comment body (a 160 MB disk
+		// spill on a 165k-comment workspace).
+		if !strings.Contains(normalized, "OFFSET 0 ) matched_comments GROUP BY matched_comments.issue_id") {
+			t.Fatalf("%q: comment rows are not fenced before aggregation:\n%s", tc.phrase, query)
+		}
+		aggStart := strings.Index(query, "SELECT matched_comments.issue_id")
+		aggEnd := strings.Index(query, "SELECT c.issue_id")
+		if aggStart == -1 || aggEnd < aggStart {
+			t.Fatalf("%q: missing comment aggregation layers:\n%s", tc.phrase, query)
+		}
+		if aggregation := query[aggStart:aggEnd]; strings.Contains(aggregation, "lowered") || strings.Contains(aggregation, "LIKE") {
+			t.Fatalf("%q: comment aggregation evaluates text instead of per-row booleans:\n%s", tc.phrase, aggregation)
+		}
 	}
 }
 
@@ -420,10 +462,10 @@ func TestBuildSearchQuery_CommentSubqueryWorkspaceScope(t *testing.T) {
 	if fromCountMulti != 1 {
 		t.Errorf("multi-term query has %d comment scans, want exactly one:\n%s", fromCountMulti, multiQuery)
 	}
-	if !strings.Contains(multiQuery, "BOOL_OR((lowered_comment.lowered LIKE") || !strings.Contains(multiQuery, "AS comment_all_terms") {
+	if !strings.Contains(multiQuery, "BOOL_OR((matched_comments.term_0_match AND matched_comments.term_1_match)) AS comment_all_terms") {
 		t.Errorf("multi-term query does not retain the same-comment all-terms flag:\n%s", multiQuery)
 	}
-	if !strings.Contains(multiQuery, "ARRAY_AGG(c.id ORDER BY c.created_at DESC, c.id DESC)") {
+	if !strings.Contains(multiQuery, "ARRAY_AGG(matched_comments.id ORDER BY matched_comments.created_at DESC, matched_comments.id DESC)") {
 		t.Errorf("snippet selection has no deterministic comment-ID tie-breaker:\n%s", multiQuery)
 	}
 }
@@ -443,7 +485,7 @@ func TestBuildSearchQuery_HydratesOnlyTheSelectedPage(t *testing.T) {
 	if limitAt == -1 || issueHydrationAt < limitAt || commentHydrationAt < limitAt {
 		t.Fatalf("full issue/comment hydration must happen after LIMIT/OFFSET:\n%s", query)
 	}
-	if lastTextMatch := strings.LastIndex(query, "lowered_comment.lowered LIKE"); lastTextMatch > limitAt {
+	if lastTextMatch := max(strings.LastIndex(query, "lowered_comment.lowered LIKE"), strings.LastIndex(query, "LOWER(c.content) LIKE")); lastTextMatch > limitAt {
 		t.Errorf("comment hydration repeats a text search after LIMIT/OFFSET:\n%s", query)
 	}
 }

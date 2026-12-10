@@ -45,6 +45,7 @@ Current isolated overlays:
 | Host-local Devin ACP | `server/pkg/agent/devin.go` + BuiltinRuntimes `devin` (`devin acp`; no cloud Devin; no root `--permission-mode`) |
 | ZCode (Z.ai) ACP family | `server/pkg/agent/zcode.go` + probe for `zcode-acp-server`; migration `9018` (port of upstream #6987, which numbers it 469) |
 | Subscription account pools | `server/internal/daemon/account_pool_fork.go` (+ hooks in `runTask`), `server/internal/daemon/account_pool_facts_fork.go` (`drain_before_reset` and `soonest_reset` fallback), `server/internal/cli/account_pools_fork.go`, `multica runtime accounts` (`cmd_runtime_accounts_fork.go`), `account`/`accounts` on rate-limit snapshots and the runtime Limits section |
+| Issue-search comment prefilter | Migration `9033` (`idx_comment_content_search_trgm`); the comment prefilter and boolean `matched_comments` layer in `buildSearchQuery` (`server/internal/handler/issue.go`); `plan_cache_mode` in `runSearchQuery` (`search.go`). On a sync that rewrites issue search, keep one indexable `LOWER(c.content) LIKE` prefilter and keep lowered text out of the aggregate sort, or drop `9033` in the same change. See `server/cmd/migrate/README.md`. |
 
 The durable workspace event stream is **retired** (ruling R24, 2026-11-16), not
 paused: `multica event list|watch` returns nothing after the 2026-09-13 capture

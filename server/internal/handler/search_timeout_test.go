@@ -146,6 +146,47 @@ func TestRunSearchQuery_WorkMemIsTransactionLocal(t *testing.T) {
 	}
 }
 
+func TestRunSearchQuery_PlansWithTheRealPattern(t *testing.T) {
+	if testPool == nil {
+		t.Skip("DATABASE_URL not set; skipping live-Postgres search plan_cache_mode test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := testPool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire dedicated connection: %v", err)
+	}
+	defer conn.Release()
+
+	var before string
+	if err := conn.QueryRow(ctx, "SHOW plan_cache_mode").Scan(&before); err != nil {
+		t.Fatalf("read baseline plan_cache_mode: %v", err)
+	}
+	var during string
+	err = runSearchQuery(ctx, conn, "SELECT current_setting('plan_cache_mode')", nil, func(rows pgx.Rows) error {
+		if !rows.Next() {
+			return rows.Err()
+		}
+		return rows.Scan(&during)
+	})
+	if err != nil {
+		t.Fatalf("run search query: %v", err)
+	}
+	// A cached generic plan would guess LIKE selectivity and could pick the
+	// comment trigram index for a token that matches most comments.
+	if during != "force_custom_plan" {
+		t.Fatalf("plan_cache_mode during search = %q, want force_custom_plan", during)
+	}
+	var after string
+	if err := conn.QueryRow(ctx, "SHOW plan_cache_mode").Scan(&after); err != nil {
+		t.Fatalf("read plan_cache_mode after search: %v", err)
+	}
+	if after != before {
+		t.Fatalf("transaction-local plan_cache_mode leaked: before=%q after=%q", before, after)
+	}
+}
+
 // setSearchStatementTimeoutForTest is a package-private hook used only
 // by the live-Postgres timeout test above. Kept out of the public
 // surface to prevent handlers from accidentally raising the cap.
