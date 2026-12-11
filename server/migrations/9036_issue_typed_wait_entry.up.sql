@@ -1,13 +1,15 @@
 CREATE FUNCTION require_issue_typed_wait() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF TG_OP = 'UPDATE' THEN
-        IF NEW.status = OLD.status AND (
-            OLD.metadata->>'typed_wait_wakeup_id' IS NULL OR
-            (NEW.assignee_id, NEW.assignee_type, NEW.project_id)
-                IS NOT DISTINCT FROM (OLD.assignee_id, OLD.assignee_type, OLD.project_id)
-        ) THEN
-            RETURN NULL;
-        END IF;
+    -- Only entering blocked or waiting needs a typed condition. A reassignment
+    -- or project move inside the column is not an entry; 9034 disarms the old
+    -- owner's rule and the new owner may register its own.
+    IF TG_OP = 'UPDATE' AND NEW.status = OLD.status THEN
+        RETURN NULL;
+    END IF;
+    -- A server-side refusal (merge-return custody) parks the issue in blocked
+    -- for its human owner inside its own transaction; it names no condition.
+    IF current_setting('multica.typed_wait_exempt', true) = 'merge_return_refusal' THEN
+        RETURN NULL;
     END IF;
     -- Adding the workspace's Waiting status enables the entry policy.
     IF NOT EXISTS (

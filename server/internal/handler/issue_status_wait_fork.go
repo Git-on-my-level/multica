@@ -42,7 +42,7 @@ func (h *Handler) prepareStatusWait(w http.ResponseWriter, r *http.Request, work
 		return nil
 	}
 	kind, _, _ := strings.Cut(reference, ":")
-	if status == "blocked" && (kind == "pr" || kind == "issue" || kind == "time") {
+	if status == "blocked" && (kind == "pr" || kind == "issue" || kind == "time" || kind == "property") {
 		writeError(w, http.StatusBadRequest, "use waiting for scheduled and machine-checkable conditions")
 		return nil
 	}

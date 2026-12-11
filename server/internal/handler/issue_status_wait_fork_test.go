@@ -70,3 +70,33 @@ func TestTypedIssueWaitRejectsSatisfiedLinkedPR(t *testing.T) {
 		t.Fatal("refused PR wait changed the issue or registered a wakeup")
 	}
 }
+
+func TestTypedIssueWaitAllowsReassignmentInsideTheColumn(t *testing.T) {
+	createTestCustomStatus(t, "waiting", "started")
+	agent := dbfx.Agent(t, "typed wait owner", testRuntimeID)
+	other := dbfx.Agent(t, "typed wait new owner", testRuntimeID)
+	issue := dbfx.Issue(t, "typed wait reassignment", testutil.Cols{"status": "in_progress",
+		"assignee_type": "agent", "assignee_id": agent})
+	dbfx.Cleanup(t, "DELETE FROM issue_wakeup WHERE issue_id=$1", issue)
+	dbfx.Cleanup(t, "DELETE FROM agent_task_queue WHERE issue_id=$1", issue)
+
+	condition := "time:" + time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	putStatusWait(t, issue, "waiting", condition, http.StatusOK)
+	updateIssueForTest(t, issue, map[string]any{"assignee_type": "agent", "assignee_id": other, "suppress_run": true}).Want(http.StatusOK)
+	if dbfx.Count(t, "SELECT count(*) FROM issue WHERE id=$1 AND status='waiting' AND assignee_id=$2", issue, other) != 1 {
+		t.Fatal("reassignment inside the waiting column was refused")
+	}
+	if dbfx.Count(t, "SELECT count(*) FROM issue_wakeup WHERE issue_id=$1 AND enabled", issue) != 0 ||
+		dbfx.Count(t, "SELECT count(*) FROM issue WHERE id=$1 AND metadata ? 'typed_wait_wakeup_id'", issue) != 0 {
+		t.Fatal("the previous owner's rule survived the reassignment")
+	}
+}
+
+func TestTypedIssueWaitRejectsPropertyConditionInBlocked(t *testing.T) {
+	createTestCustomStatus(t, "waiting", "started")
+	agent := dbfx.Agent(t, "typed wait property", testRuntimeID)
+	issue := dbfx.Issue(t, "typed wait property", testutil.Cols{"status": "in_progress",
+		"assignee_type": "agent", "assignee_id": agent})
+	dbfx.Cleanup(t, "DELETE FROM issue_wakeup WHERE issue_id=$1", issue)
+	putStatusWait(t, issue, "blocked", "property:00000000-0000-0000-0000-000000000001=yes", http.StatusBadRequest)
+}
