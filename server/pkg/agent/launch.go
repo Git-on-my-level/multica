@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -145,7 +146,7 @@ func (c Command) exec(ctx context.Context, args ...string) *exec.Cmd {
 	warnLaunchPrefixOverlap(c.Prefix, args, c.logger)
 	cmd := exec.CommandContext(ctx, c.Path, c.Argv(args...)...)
 	cmd.Dir = c.probeDir
-	return newRuntimeCmd(cmd)
+	return newRuntimeCmd(ctx, cmd)
 }
 
 // withProbeDirectory resolves the executable before moving into an empty
@@ -170,6 +171,31 @@ func (c Command) withProbeDirectory() (Command, func(), error) {
 	return c, func() { _ = os.RemoveAll(dir) }, nil
 }
 
+// miseVersionProbeEnv checks Unix mise shim entrypoints before dispatching
+// them. A lazy shim can install its tool even with auto-install disabled, so
+// ask mise to look up an installed tool without invoking the shim. Once it is
+// found, keep the original entrypoint so mise still dispatches by name.
+func (c Command) miseVersionProbeEnv(ctx context.Context) ([]string, error) {
+	name := filepath.Base(c.Path)
+	if runtime.GOOS == "windows" || strings.EqualFold(name, "mise") {
+		return nil, nil
+	}
+	target, err := filepath.EvalSymlinks(c.Path)
+	if err != nil || !strings.EqualFold(filepath.Base(target), "mise") {
+		return nil, nil
+	}
+
+	// Offline mode also suppresses mise's on-launch tool updates.
+	env := []string{"MISE_OFFLINE=true", "MISE_AUTO_INSTALL=false", "MISE_NOT_FOUND_AUTO_INSTALL=false"}
+	manager := Command{Path: target, probeDir: c.probeDir, logger: c.logger}
+	cmd := manager.exec(ctx, "which", "--", name)
+	cmd.Env = append(cmd.Environ(), env...)
+	if err := runOwned(cmd, c.logger); err != nil {
+		return nil, fmt.Errorf("mise could not resolve an installed %s: %w", name, err)
+	}
+	return env, nil
+}
+
 // newRuntimeCmd applies the process-lifecycle defaults every runtime process in
 // this package gets. It runs at construction because both of them have to be in
 // place before the process exists.
@@ -186,8 +212,9 @@ func (c Command) withProbeDirectory() (Command, func(), error) {
 // A backend that wants a graceful shutdown instead of an immediate kill assigns
 // its own cmd.Cancel after construction and wins; claude, dsh and deveco do,
 // because they drive SIGTERM → grace → SIGKILL themselves.
-func newRuntimeCmd(cmd *exec.Cmd) *exec.Cmd {
+func newRuntimeCmd(ctx context.Context, cmd *exec.Cmd) *exec.Cmd {
 	configureProcessGroup(cmd)
+	bindRunProcessCleanupContext(cmd, ctx)
 	cmd.Cancel = func() error {
 		signalProcessGroup(cmd, syscall.SIGKILL)
 		return nil
@@ -327,7 +354,7 @@ func (c Command) execVia(ctx context.Context, choose invocationChooser, lookedUp
 	argv0, cmdArgs := choose(c.Path, lookedUp, c.Argv(args...), logger)
 	cmd := exec.CommandContext(ctx, argv0, cmdArgs...)
 	cmd.Dir = c.probeDir
-	return newRuntimeCmd(cmd), argv0, cmdArgs
+	return newRuntimeCmd(ctx, cmd), argv0, cmdArgs
 }
 
 // withFilteredPrefix returns a copy of the command whose prefix has been

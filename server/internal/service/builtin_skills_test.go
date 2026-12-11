@@ -355,17 +355,21 @@ func TestPlatformSkillDescriptionNamesEveryDomain(t *testing.T) {
 		"references/issues.md":          "issue",
 		"references/metadata-delete.md": "metadata deletion",
 		"references/sub-issues.md":      "sub-issue",
-		"references/batch-changes.md":   "batch",
-		"references/mentions.md":        "mention",
-		"references/agents.md":          "agent",
-		"references/squads.md":          "squad",
-		"references/autopilots.md":      "autopilot",
-		"references/projects.md":        "project",
-		"references/runtimes.md":        "runtime",
-		"references/environments.md":    "local environment",
-		"references/skill-import.md":    "skill import",
-		"references/themes.md":          "theme",
-		"references/inbox.md":           "inbox",
+		// A dependency task arrives as an issue task ("make MUL-2 wait for
+		// MUL-1"), and the description has no room left under its cap.
+		"references/dependencies.md":  "issue",
+		"references/batch-changes.md": "batch",
+		"references/mentions.md":      "mention",
+		"references/agents.md":        "agent",
+		"references/squads.md":        "squad",
+		"references/autopilots.md":    "autopilot",
+		"references/projects.md":      "project",
+		"references/runtimes.md":      "runtime",
+		"references/environments.md":  "local environment",
+		"references/skill-import.md":  "skill import",
+		"references/themes.md":        "theme",
+		"references/inbox.md":         "inbox",
+		"references/docs.md":          "docs",
 	}
 
 	skill, ok := findSkill(t, PlatformSkillName)
@@ -443,6 +447,7 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 				"references/skill-import.md",
 				"references/themes.md",
 				"references/inbox.md",
+				"references/docs.md",
 				// Invariants deduplicated out of the eight merged bodies. Each
 				// was repeated in most of them; the router is now their only
 				// home, so losing one here loses it everywhere.
@@ -527,6 +532,9 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 			},
 			notWant: []string{
 				"--no-start",
+				// MUL-10694: long deliverables stay in the comment body, where
+				// they can be annotated and searched; no `.md` attachment routing.
+				"--attachment report.md",
 				// MUL-6966 phase 1: this reference must not teach the KV bag
 				// at all — not as a section, not as a command, and not as a
 				// named key inside a warning. A blanket ban on the vocabulary
@@ -572,7 +580,7 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 				// MUL-5442: the brief's Sub-issue Creation section is a
 				// one-line map pointing here. These anchors are the demoted
 				// playbook — if they leave, the brief pointer dangles.
-				"todo starts work now, backlog parks it",
+				"todo starts once unblocked, backlog parks it",
 				"--status backlog",
 				"`--stage <N>`",
 				"wakes the parent assignee when a stage",
@@ -584,6 +592,22 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 				"Slice by user-visible behavior, never by layer",
 				"A PR that is large to review is not a reason to split",
 				"`[Parent issue]` block",
+				// MUL-10260: sibling order has one recipe; --blocked-by is
+				// only for waits stages cannot express.
+				"Order sub-issues of one parent with stages, not with `--blocked-by` chains",
+			},
+		},
+		{
+			// MUL-10260: blockers apply to any issue, so their contract has
+			// its own reference instead of living only under sub-issues.
+			file: "references/dependencies.md",
+			want: []string{
+				"--blocked-by <issue>",
+				"--remove-blocked-by",
+				"issue list --blocked",
+				"`via: manual|stage`",
+				"Blockers never change issue status",
+				"use stages instead",
 			},
 		},
 		{
@@ -756,6 +780,24 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 			},
 		},
 		{
+			file: "references/docs.md",
+			want: []string{
+				"## When to create a doc",
+				"Do not use Docs as a default destination for task output",
+				"belong where\nyour task delivers its result: your issue comment, chat reply, doc\ndiscussion reply, or final output.",
+				"**Create a new doc or folder (`doc create`, `doc folder create`)** only when\n  the user or task instructions (issue, comment, or autopilot prompt)\n  explicitly ask for one.",
+				"Moves and folder commands do not take it",
+				"Prefer `doc edit` for a\ntargeted change",
+				"never retry the same body with a newer revision",
+				"multica doc comment list <doc-id>",
+				"Starting a thread, resolving, reopening and deleting are reserved for people",
+				"multica doc comment add <doc-id> --parent <comment-id>",
+				"multica doc restore <doc-id> --version 3 --base-revision <revision>",
+				"To undo one change and keep the rest, use `doc edit` instead",
+				"Deleting a doc or a folder answers `403`",
+			},
+		},
+		{
 			// MUL-9549: an agent manages only its triggering owner's inbox,
 			// cannot delete, and bulk sweeps need explicit confirmation.
 			file: "references/inbox.md",
@@ -794,6 +836,11 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 				"multica agent skills list <agent-id> --output json",
 				"replace-all",
 				"`set` is the replacement path",
+				// MUL-9874: shared skills are edited from a revision so one
+				// agent's save cannot silently erase another's.
+				"multica skill update <skill-id> --content-file ./SKILL.md --base-revision <revision>",
+				"revision_conflict",
+				"Do not drop `--base-revision` to force the write through",
 			},
 			notWant: []string{
 				"multica agent skills set <agent-id> --skill-ids <skill-id>",

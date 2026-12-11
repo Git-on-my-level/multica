@@ -91,6 +91,26 @@ WHERE indexrelid IN (
 );
 ```
 
+## Comment content search trigram index (fork migration 9033)
+
+`idx_comment_content_search_trgm` is a fork-only GIN on `LOWER(content)`
+for the indexable prefilter that `SearchIssues` now puts on its single
+workspace-first comment pass. It is not a repair of the indexes that 454 and
+455 retired: those were read through correlated or hashed subplans, while this
+one serves one bitmap scan inside the candidate-first plan, and only when the
+pattern is selective. Search transactions set
+`plan_cache_mode = force_custom_plan`, so a token that matches most comments
+still plans a sequential scan. It has its own name, so the rollback in 455 is
+unaffected.
+
+The build is `CREATE INDEX CONCURRENTLY` at backend startup. On multica-01
+(165k comments, 191 MB) expect about two minutes and an index about the size of
+the comment text. `concurrentIndexCleanups` removes an invalid leftover from an
+interrupted build. Rollback: `migrate down` to 9032, or run
+`DROP INDEX CONCURRENTLY IF EXISTS idx_comment_content_search_trgm;`. The
+query stays correct without the index; selective searches return to a
+sequential scan of the workspace's comments (about 0.6-0.9 s on multica-01).
+
 ## Comment content search index retirement
 
 Migrations 454 and 455 retire both historical comment-content search indexes:

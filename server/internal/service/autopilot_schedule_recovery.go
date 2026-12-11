@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/agentsecret"
 	"github.com/multica-ai/multica/server/internal/dispatch"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
@@ -72,9 +73,10 @@ func autopilotScheduleRevision(
 		Rule, Project, Assignee, Agent, Runtime, Trigger, TriggerOwner, AgentOwner       pgtype.UUID
 		AssigneeType, Title, Status, ExecutionMode, RuntimeMode, AgentName, Instructions string
 		Prompt, Cron, Timezone, Model, ThinkingLevel, ServiceTier, SystemKey             pgtype.Text
-		RuntimeConfig, CustomEnv, CustomArgs, MCPConfig, DisabledRuntimeSkills           []byte
-		ComposioToolkitAllowlist                                                         []string
-		WorkspaceMCPBindings                                                             []db.ListEnabledAgentMcpServersRow
+		RuntimeConfig, DisabledRuntimeSkills []byte
+		SecretColumnsFingerprint             [32]byte
+		ComposioToolkitAllowlist             []string
+		WorkspaceMCPBindings                 []db.ListEnabledAgentMcpServersRow
 	}{
 		Rule: heads[0].ID, Project: ap.ProjectID, Assignee: ap.AssigneeID,
 		Agent: agent.ID, Runtime: agent.RuntimeID, Trigger: trigger.ID, TriggerOwner: trigger.CreatedByID,
@@ -83,8 +85,8 @@ func autopilotScheduleRevision(
 		AgentName: agent.Name, Instructions: agent.Instructions, Prompt: ap.Description,
 		Cron: trigger.CronExpression, Timezone: trigger.Timezone, Model: agent.Model,
 		ThinkingLevel: agent.ThinkingLevel, ServiceTier: agent.ServiceTier, SystemKey: agent.SystemKey,
-		RuntimeConfig: agent.RuntimeConfig, CustomEnv: agent.CustomEnv, CustomArgs: agent.CustomArgs,
-		MCPConfig: agent.McpConfig, DisabledRuntimeSkills: agent.DisabledRuntimeSkills,
+		RuntimeConfig: agent.RuntimeConfig, SecretColumnsFingerprint: agentsecret.AgentColumnsFingerprint(agent),
+		DisabledRuntimeSkills:    agent.DisabledRuntimeSkills,
 		ComposioToolkitAllowlist: agent.ComposioToolkitAllowlist, WorkspaceMCPBindings: bindings,
 	}
 
@@ -263,7 +265,7 @@ func (s *AutopilotService) recoverAutopilotSchedule(ctx context.Context, origina
 	scoped := *s
 	scoped.Queries = q
 	scoped.TxStarter = tx // Quota commits a savepoint within the admission transaction.
-	scoped.afterRecoveryCommit = func(f func(*AutopilotService)) {
+	scoped.afterAdmissionCommit = func(f func(*AutopilotService)) {
 		afterCommit = append(afterCommit, f)
 	}
 	run, recoveryTask, err := scoped.admitAutopilotScheduleRecovery(ctx, current, original)

@@ -289,26 +289,53 @@ func autopilotPlansForScope(cache *autopilotScheduleCache) func(
 		default:
 			after = cfg.CreatedAt
 		}
-		// Enumerate only dispatchable history so the 1024-entry cap cannot
-		// hide recent occurrences after a long pause. Subtract 1ns because
-		// enumeration excludes `after`, but the lateness bound is inclusive.
-		if floor := now.Add(-maxAutopilotScheduleLateness); after.Before(floor) {
-			after = floor.Add(-time.Nanosecond)
-		}
-
-		occs, err := service.NextOccurrencesUTC(cfg.CronExpression, cfg.Timezone, after, now)
+		latestDue, found, err := latestAutopilotScheduleOccurrence(
+			cfg.CronExpression, cfg.Timezone, after, now,
+		)
 		if err != nil {
 			return nil, fmt.Errorf("autopilot plans: cron eval for trigger %s: %w", scope.ID, err)
 		}
-		if len(occs) == 0 {
+		if !found {
 			return nil, nil
 		}
-		// CatchUpLatestOnly: collapse missed fires to the most recent.
-		latestDue := occs[len(occs)-1]
-		if isAutopilotSchedulePlanStale(now, latestDue) {
-			return nil, nil
-		}
+		// Return a stale occurrence once as well. The handler records an explicit
+		// skipped result and advances only the display cursor; the audit row then
+		// becomes the anchor that prevents repeated skip writes.
 		return []time.Time{latestDue}, nil
+	}
+}
+
+// latestAutopilotScheduleOccurrence finds the latest occurrence after the
+// stored anchor without replaying older misses. The search starts at the
+// dispatch-lateness boundary and expands backwards only until it finds the
+// nearest occurrence. This preserves the 1024-entry enumerator cap for dense
+// crons while still making a lateness skip visible instead of silently
+// dropping it.
+func latestAutopilotScheduleOccurrence(
+	cronExpr, timezone string, after, now time.Time,
+) (time.Time, bool, error) {
+	window := maxAutopilotScheduleLateness
+	for {
+		start := after
+		// Cap the expansion before time.Duration can overflow. A final
+		// whole-anchor scan is cheaper than manufacturing a false occurrence.
+		if window < 100*365*24*time.Hour {
+			start = now.Add(-window).Add(-time.Nanosecond)
+			if after.After(start) {
+				start = after
+			}
+		}
+		occs, err := service.NextOccurrencesUTC(cronExpr, timezone, start, now)
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		if len(occs) > 0 {
+			return occs[len(occs)-1], true, nil
+		}
+		if !start.After(after) {
+			return time.Time{}, false, nil
+		}
+		window *= 2
 	}
 }
 
@@ -366,6 +393,34 @@ func autopilotHandler(
 			}}, nil
 		}
 
+		tz := DefaultAutopilotScheduleTimezone
+		if trigger.Timezone.Valid && trigger.Timezone.String != "" {
+			tz = trigger.Timezone.String
+		}
+		now := in.Now
+		if now.IsZero() {
+			now = time.Now()
+		}
+		if isAutopilotSchedulePlanStale(now, in.PlanTime) {
+			next, ok := advancedNextRun(trigger.CronExpression.String, tz, in.PlanTime, now)
+			if !ok {
+				return HandlerResult{}, fmt.Errorf("advance stale plan: invalid cron or timezone")
+			}
+			// A stale occurrence is an intentional skip, not a fire. Record the
+			// planned time in the scheduler audit and move only next_run_at;
+			// last_fired_at and autopilot_run remain truthful.
+			if err := queries.SetAutopilotTriggerNextRun(ctx, db.SetAutopilotTriggerNextRunParams{
+				ID:        trigger.ID,
+				NextRunAt: pgtype.Timestamptz{Time: next, Valid: !next.IsZero()},
+			}); err != nil {
+				return HandlerResult{}, fmt.Errorf("advance stale cursor: %w", err)
+			}
+			return HandlerResult{RowsAffected: 0, Result: map[string]any{
+				"skipped_reason": "stale_schedule",
+				"planned_at":     in.PlanTime.UTC().Format(time.RFC3339),
+			}}, nil
+		}
+
 		run, err := dispatcher.DispatchAutopilotForPlan(
 			ctx, autopilot, trigger.ID, "schedule", nil, in.PlanTime,
 		)
@@ -384,10 +439,6 @@ func autopilotHandler(
 		// next dispatch refreshes the value regardless; on a cron/timezone
 		// parse failure we fall back to the last_fired_at-only bump so the
 		// fire is still recorded.
-		tz := DefaultAutopilotScheduleTimezone
-		if trigger.Timezone.Valid && trigger.Timezone.String != "" {
-			tz = trigger.Timezone.String
-		}
 		if next, ok := advancedNextRun(trigger.CronExpression.String, tz, in.PlanTime, time.Now()); ok {
 			// The zero time means the cron has no further occurrence the
 			// library can find; store NULL rather than year 0001.

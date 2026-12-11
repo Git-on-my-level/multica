@@ -63,7 +63,16 @@ while IFS= read -r line; do
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_fake"}}\n' "$id"
         exec sleep 60
       fi
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_fake","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"opencode/default","options":[{"value":"opencode/default"},{"value":"opencode/picked"}]}]}}\n' "$id" ;;
+      case "$line" in
+        *'"method":"session/load"'*)
+          if [ "$FAKE_RESUME_ID" = "missing" ]; then
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id"
+          else
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":[]}}\n' "$id" "${FAKE_RESUME_ID:-ses_fake}"
+          fi ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_fake","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"opencode/default","options":[{"value":"opencode/default"},{"value":"opencode/picked"}]}]}}\n' "$id" ;;
+      esac ;;
     *'"method":"session/set_config_option"'*'"configId":"model"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"opencode/picked","options":[{"value":"opencode/picked"}]},{"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"high"},{"value":"default"}]}]}}\n' "$id" ;;
     *'"method":"session/set_config_option"'*'"configId":"effort"'*)
@@ -104,6 +113,143 @@ func newFakeOpencodeACP(t *testing.T, version, mode string) (Backend, string) {
 		t.Fatalf("new opencode backend: %v", err)
 	}
 	return backend, logPath
+}
+
+func TestOpenCodeCustomPinnedRetryVerifiesSessionBeforePrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		resumeResponse string
+		wantStatus     string
+		wantPrompts    int
+		wantRejected   bool
+	}{
+		{name: "confirmed original session", resumeResponse: "ses_fake", wantStatus: "completed", wantPrompts: 1},
+		{name: "missing session confirmation", resumeResponse: "missing", wantStatus: "failed"},
+		{name: "different session", resumeResponse: "ses_other", wantStatus: "failed", wantRejected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "custom-opencode")
+			writeTestExecutable(t, bin, []byte(fakeOpencodeACPScript()))
+			logPath := filepath.Join(dir, "requests.log")
+			backend, err := New("opencode", Config{
+				ExecutablePath: bin,
+				BuiltinRuntime: false,
+				Logger:         slog.Default(),
+				Env:            map[string]string{"FAKE_LOG": logPath, "FAKE_RESUME_ID": tc.resumeResponse},
+			})
+			if err != nil {
+				t.Fatalf("new custom opencode backend: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			session, err := backend.Execute(ctx, "continue only after session proof", ExecOptions{
+				Cwd: dir, ResumeSessionID: "ses_fake", RequireSameSession: true, Timeout: 15 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("execute: %v", err)
+			}
+			for range session.Messages {
+			}
+			result := <-session.Result
+			if result.Status != tc.wantStatus || result.ResumeRejected != tc.wantRejected {
+				t.Fatalf("result = %+v, want status %q rejected %v", result, tc.wantStatus, tc.wantRejected)
+			}
+			requests, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(string(requests), `"method":"session/prompt"`); got != tc.wantPrompts {
+				t.Fatalf("session/prompt count = %d, want %d; requests:\n%s", got, tc.wantPrompts, requests)
+			}
+			if got := strings.Count(string(requests), `"method":"session/load"`); got != 1 {
+				t.Fatalf("session/load count = %d, want 1; requests:\n%s", got, requests)
+			}
+		})
+	}
+}
+
+func TestOpenCodeCustomPinnedRetryRejectsRunTransportWithoutLaunch(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "custom-opencode")
+	launched := filepath.Join(dir, "launched")
+	writeTestExecutable(t, bin, []byte("#!/bin/sh\ntouch launched\n"))
+	backend := opencodeBackend{cfg: Config{
+		ExecutablePath: bin, BuiltinRuntime: false,
+		Logger: slog.Default(), Env: map[string]string{opencodeTransportEnv: "run"},
+	}}
+	session, err := backend.Execute(context.Background(), "do not send", ExecOptions{
+		Cwd: dir, ResumeSessionID: "ses_original", RequireSameSession: true,
+	})
+	if session != nil || err == nil || err.Error() != "automatic recovery cannot verify same-session resume with a custom runtime command" {
+		t.Fatalf("legacy custom transport returned session=%v error=%v", session, err)
+	}
+	if _, err := os.Stat(launched); !os.IsNotExist(err) {
+		t.Fatalf("legacy custom transport must never launch, marker stat: %v", err)
+	}
+}
+
+func TestOpenCodeCustomPinnedRetryRejectsAmbiguousMCPWithoutLaunch(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "custom-opencode")
+	launched := filepath.Join(dir, "launched")
+	writeTestExecutable(t, bin, []byte("#!/bin/sh\ntouch launched\n"))
+	backend := opencodeBackend{cfg: Config{ExecutablePath: bin, BuiltinRuntime: false, CLIVersion: "opencode v2.4.5", Logger: slog.Default()}}
+	session, err := backend.Execute(context.Background(), "do not send", ExecOptions{
+		Cwd: dir, ResumeSessionID: "ses_original", RequireSameSession: true,
+		McpConfig: []byte(`{"mcpServers":{"probe":{"command":"node","args":["server.js"]}}}`),
+	})
+	if session != nil || err == nil || err.Error() != customRuntimeSameSessionError {
+		t.Fatalf("custom recovery with ambiguous MCP returned session=%v error=%v", session, err)
+	}
+	if _, err := os.Stat(launched); !os.IsNotExist(err) {
+		t.Fatalf("ambiguous custom runtime must never launch, marker stat: %v", err)
+	}
+}
+
+func TestOpenCodeCustomProfileUsesACP(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "custom-opencode")
+	writeTestExecutable(t, bin, []byte(fakeOpencodeACPScript()))
+	logPath := filepath.Join(dir, "requests.log")
+	backend, err := New("opencode", Config{
+		ExecutablePath: bin,
+		BuiltinRuntime: false,
+		CLIVersion:     "opencode v2.4.5",
+		Logger:         slog.Default(),
+		Env:            map[string]string{"FAKE_LOG": logPath},
+	})
+	if err != nil {
+		t.Fatalf("new custom opencode backend: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session, err := backend.Execute(ctx, "run a long tool", ExecOptions{
+		Cwd:     dir,
+		Model:   "opencode/picked",
+		Timeout: 8 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	var toolUses int
+	for msg := range session.Messages {
+		if msg.Type == MessageToolUse {
+			toolUses++
+		}
+	}
+	result := <-session.Result
+	if result.Status != "completed" || toolUses != 1 {
+		t.Fatalf("result = %+v, tool uses = %d; custom OpenCode did not stream the executing tool over ACP", result, toolUses)
+	}
+	requests, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(requests), `"method":"session/new"`); got != 1 {
+		t.Fatalf("session/new count = %d, want one ACP session; requests:\n%s", got, requests)
+	}
 }
 
 func TestOpencodeACPStreamsToolStartAndSumsTurnUsage(t *testing.T) {

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -196,6 +198,41 @@ func TestWSHeartbeatFreshnessSuppressesHTTP(t *testing.T) {
 	}
 }
 
+// TestHeartbeatSkipIsSilent verifies that on this fork a fresh WS ack does NOT
+// suppress HTTP heartbeats (a half-open Tailscale TCP path can look freshly
+// acked while the server stops receiving frames), and that the tick completes
+// without logging the stale-WS disconnect notice when the WS ack is fresh.
+func TestHeartbeatSkipIsSilent(t *testing.T) {
+	var httpCalled atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalled.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	var logs bytes.Buffer
+	d := New(Config{
+		ServerBaseURL:     srv.URL,
+		HeartbeatInterval: 15 * time.Second,
+	}, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+
+	d.recordWSReceive()
+	d.recordWSHeartbeatAck("runtime-1")
+	if !d.wsHeartbeatRecentlyAcked("runtime-1") {
+		t.Fatalf("expected just-acked runtime to be fresh")
+	}
+
+	d.runHeartbeatTick(context.Background(), "runtime-1")
+
+	if !httpCalled.Load() {
+		t.Fatalf("fork requires HTTP heartbeat even when WS was recently acked")
+	}
+	if strings.Contains(logs.String(), "receive-silent") {
+		t.Fatalf("fresh WS heartbeat must not log stale disconnect, got: %q", logs.String())
+	}
+}
+
 func TestReadTaskWakeupMessagesAcceptsLargeRPCResponse(t *testing.T) {
 	overrideTaskWakeupTimings(t, time.Second, 100*time.Millisecond, taskWakeupBackoffResetAfter)
 
@@ -217,14 +254,20 @@ func TestReadTaskWakeupMessagesAcceptsLargeRPCResponse(t *testing.T) {
 	}
 
 	upgrader := websocket.Upgrader{WriteBufferSize: 1024}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newTaskWakeupReaderTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer conn.Close()
 
-		requestID := <-requestIDs
+		var requestID string
+		select {
+		case requestID = <-requestIDs:
+		case <-time.After(time.Second):
+			t.Error("server timed out waiting for claim RPC request ID")
+			return
+		}
 		claimFrame := mustProtocolFrame(t, protocol.Message{
 			Type: protocol.EventDaemonRPCResponse,
 			Payload: marshalRaw(protocol.RPCResponsePayload{
@@ -273,13 +316,11 @@ func TestReadTaskWakeupMessagesAcceptsLargeRPCResponse(t *testing.T) {
 		}
 		waitForClientWakeup(t, clientReceived)
 	}))
-	defer srv.Close()
 
 	conn, _, err := websocket.DefaultDialer.Dial(taskWakeupTestWSURL(srv.URL), nil)
 	if err != nil {
 		t.Fatalf("dial websocket: %v", err)
 	}
-	defer conn.Close()
 
 	d := New(Config{}, slog.Default())
 	d.wsRPC = newWSRPCClient(100 * time.Millisecond)
@@ -299,10 +340,7 @@ func TestReadTaskWakeupMessagesAcceptsLargeRPCResponse(t *testing.T) {
 	})
 
 	taskWakeups := make(chan taskWakeup, 1)
-	readerErrors := make(chan error, 1)
-	go func() {
-		readerErrors <- d.readTaskWakeupMessages(conn, taskWakeups)
-	}()
+	readerErrors := startTaskWakeupTestReader(t, d, conn, taskWakeups)
 
 	type callResult struct {
 		status int
@@ -421,6 +459,39 @@ func (t *closeCountingTransport) CloseIdleConnections() {
 	t.closeCount.Add(1)
 }
 
+// newTaskWakeupReaderTestServer joins handlers after closing the HTTP server.
+// Upgraded WebSocket connections are hijacked, so Server.Close does not wait
+// for their handlers to finish using the test or its timing overrides.
+func newTaskWakeupReaderTestServer(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	var handlers sync.WaitGroup
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		server.Close()
+		handlers.Wait()
+	})
+	return server
+}
+
+func startTaskWakeupTestReader(t *testing.T, d *Daemon, conn *websocket.Conn, wakeups chan<- taskWakeup) <-chan error {
+	t.Helper()
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		errCh <- d.readTaskWakeupMessages(conn, wakeups)
+	}()
+	t.Cleanup(func() {
+		_ = conn.Close()
+		<-done
+	})
+	return errCh
+}
+
 func overrideTaskWakeupTimings(t *testing.T, pongWait, writeWait, backoffResetAfter time.Duration) {
 	t.Helper()
 	oldPongWait := taskWakeupPongWait
@@ -508,7 +579,7 @@ func readTaskWakeupMessagesExtendsDeadlineOnServerPing(t *testing.T) {
 	})
 
 	upgrader := websocket.Upgrader{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newTaskWakeupReaderTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -528,20 +599,15 @@ func readTaskWakeupMessagesExtendsDeadlineOnServerPing(t *testing.T) {
 		}
 		waitForClientWakeup(t, clientReceived)
 	}))
-	defer srv.Close()
 
 	conn, _, err := websocket.DefaultDialer.Dial(taskWakeupTestWSURL(srv.URL), nil)
 	if err != nil {
 		t.Fatalf("dial websocket: %v", err)
 	}
-	defer conn.Close()
 
 	d := New(Config{}, slog.Default())
 	taskWakeups := make(chan taskWakeup, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- d.readTaskWakeupMessages(conn, taskWakeups)
-	}()
+	errCh := startTaskWakeupTestReader(t, d, conn, taskWakeups)
 
 	select {
 	case wakeup := <-taskWakeups:
@@ -573,7 +639,7 @@ func readTaskWakeupMessagesExtendsDeadlineOnApplicationMessage(t *testing.T) {
 	})
 
 	upgrader := websocket.Upgrader{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newTaskWakeupReaderTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -592,20 +658,15 @@ func readTaskWakeupMessagesExtendsDeadlineOnApplicationMessage(t *testing.T) {
 		}
 		waitForClientWakeup(t, clientReceived)
 	}))
-	defer srv.Close()
 
 	conn, _, err := websocket.DefaultDialer.Dial(taskWakeupTestWSURL(srv.URL), nil)
 	if err != nil {
 		t.Fatalf("dial websocket: %v", err)
 	}
-	defer conn.Close()
 
 	d := New(Config{}, slog.Default())
 	taskWakeups := make(chan taskWakeup, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- d.readTaskWakeupMessages(conn, taskWakeups)
-	}()
+	errCh := startTaskWakeupTestReader(t, d, conn, taskWakeups)
 
 	select {
 	case wakeup := <-taskWakeups:
@@ -631,7 +692,7 @@ func readTaskWakeupMessagesExtendsDeadlineOnPong(t *testing.T) {
 	})
 
 	upgrader := websocket.Upgrader{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newTaskWakeupReaderTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -650,20 +711,15 @@ func readTaskWakeupMessagesExtendsDeadlineOnPong(t *testing.T) {
 		}
 		waitForClientWakeup(t, clientReceived)
 	}))
-	defer srv.Close()
 
 	conn, _, err := websocket.DefaultDialer.Dial(taskWakeupTestWSURL(srv.URL), nil)
 	if err != nil {
 		t.Fatalf("dial websocket: %v", err)
 	}
-	defer conn.Close()
 
 	d := New(Config{}, slog.Default())
 	taskWakeups := make(chan taskWakeup, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- d.readTaskWakeupMessages(conn, taskWakeups)
-	}()
+	errCh := startTaskWakeupTestReader(t, d, conn, taskWakeups)
 
 	select {
 	case wakeup := <-taskWakeups:

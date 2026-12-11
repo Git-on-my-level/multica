@@ -124,9 +124,9 @@ func TestAutopilotPlansForScopeDoesNotRewindAnchor(t *testing.T) {
 	}
 }
 
-// TestAutopilotPlansForScopeKeepsLatenessGuard pins the stale catch-up rule
-// the fix must not loosen: the latest due occurrence fires only while it is
-// at most maxAutopilotScheduleLateness old.
+// TestAutopilotPlansForScopeKeepsLatenessGuard pins the stale catch-up rule:
+// the handler dispatches only through the inclusive five-minute boundary. A
+// later plan is still returned once so the handler can persist its skip.
 func TestAutopilotPlansForScopeKeepsLatenessGuard(t *testing.T) {
 	lastPlan := time.Date(2026, 9, 4, 15, 0, 0, 0, time.UTC)
 	due := time.Date(2026, 9, 4, 16, 0, 0, 0, time.UTC)
@@ -134,7 +134,7 @@ func TestAutopilotPlansForScopeKeepsLatenessGuard(t *testing.T) {
 	if plans := planAutopilotTrigger(t, "0 * * * *", lastPlan, due.Add(maxAutopilotScheduleLateness)); len(plans) != 1 || !plans[0].Equal(due) {
 		t.Fatalf("exactly at the lateness bound: plans = %v, want [%s]", plans, due.Format(time.RFC3339))
 	}
-	if plans := planAutopilotTrigger(t, "0 * * * *", lastPlan, due.Add(maxAutopilotScheduleLateness+time.Second)); len(plans) != 0 {
-		t.Fatalf("past the lateness bound: plans = %v, want none", plans)
+	if plans := planAutopilotTrigger(t, "0 * * * *", lastPlan, due.Add(maxAutopilotScheduleLateness+time.Second)); len(plans) != 1 || !plans[0].Equal(due) {
+		t.Fatalf("past the lateness bound: plans = %v, want one audited skip at [%s]", plans, due.Format(time.RFC3339))
 	}
 }

@@ -19,7 +19,7 @@ import { AutopilotDemo } from "@/components/demos/autopilot-demo";
 在側邊欄開啟**自動化**，選擇模板或從空白開始，然後配置：
 
 - **名稱**：說明這條自動化負責什麼；
-- **Runbook**：AI 代理每次執行時讀取的目標、背景、約束和步驟；
+- **Runbook**：AI 代理每次執行時讀取的目標、背景、約束和步驟（最多 65,536 個字元）；
 - **執行方**：一個 AI 代理或小隊；
 - **關聯專案**：可選，讓自動建立的任務進入指定專案；
 - **輸出模式**：建立任務，或僅執行；
@@ -28,7 +28,7 @@ import { AutopilotDemo } from "@/components/demos/autopilot-demo";
 
 儲存後自動化預設啟用。**立即執行**隨時手動執行一次完整流程，不用等時間表。
 
-下面是一條輸出模式為"建立任務"的自動化。點**立即執行**，或者快進到下次執行時間，看它建立任務、交給 AI 代理，再到這次執行完成。
+下面的錄影開啟一條輸出模式為「建立任務」的自動化（**Weekly dead-code audit**），點 **Run now** 立即觸發，並展示執行紀錄中自動建立並關聯的新任務。
 
 <AutopilotDemo />
 
@@ -46,6 +46,8 @@ import { AutopilotDemo } from "@/components/demos/autopilot-demo";
 ## 按時間執行
 
 時間表編輯器可以選擇執行時間、重複日期、時間視窗和時區，並預覽接下來的執行時間。一條自動化可以新增多個時間表；要修改或單獨啟停某個觸發器，點「觸發器」中該行的編輯按鈕，或用 CLI 的 `autopilot trigger-update`，引數見 [CLI 命令](/cli)。
+
+在**僅執行**模式下，同一時間表的新一次觸發成功進入佇列後，會取代仍在等待領取的較早觸發。執行記錄會將被取代的觸發標記為已略過。
 
 規則更復雜時，直接編輯標準 5 欄位 cron：
 
@@ -174,7 +176,7 @@ Multica 定期檢查近期執行是否持續失敗：過去 7 天內已完成或
 
 ## 管理權限
 
-- 任何工作區成員都可以建立自動化；
+- `owner`、`admin` 和 `member` 都可以建立自動化。
 - 建立者和工作區 owner/admin 可以編輯、執行、刪除及管理觸發器；
 - 建立者和 owner/admin 可以把協作者加入"管理訪問"；
 - 協作者可以編輯、執行和管理觸發器，但不能繼續授予其他人權限；
@@ -186,6 +188,7 @@ Multica 定期檢查近期執行是否持續失敗：過去 7 天內已完成或
 multica autopilot get <autopilot-id> --output json
 multica autopilot trigger <autopilot-id>
 multica autopilot runs <autopilot-id>
+multica autopilot deliveries <autopilot-id>
 multica autopilot trigger-rotate-url <autopilot-id> <trigger-id>
 ```
 
