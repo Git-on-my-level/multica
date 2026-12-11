@@ -105,7 +105,7 @@ func TestCaptureCursorBackgroundSurvivesRootExitDuringCapture(t *testing.T) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 	})
-	rootInfo, err := readCursorUnixProcessInfo(root.Process.Pid)
+	rootInfo, err := readUnixProcessInfo(root.Process.Pid)
 	if err != nil {
 		t.Fatal(err)
 	}

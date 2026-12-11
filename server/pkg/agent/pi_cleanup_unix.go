@@ -16,7 +16,7 @@ type piProcessIdentity interface {
 }
 
 type piTrackedProcess struct {
-	info cursorUnixProcessInfo
+	info unixProcessInfo
 	id   piProcessIdentity
 }
 
@@ -34,7 +34,7 @@ func newPiProcessTracker(cmd *exec.Cmd) piProcessTracker {
 const piCanObserveRuntimeExit = true
 
 func piRuntimeExited(cmd *exec.Cmd) bool {
-	info, err := readCursorUnixProcessInfo(cmd.Process.Pid)
+	info, err := readUnixProcessInfo(cmd.Process.Pid)
 	return piProcessMissing(cmd.Process.Pid, err) || (err == nil && info.zombie)
 }
 
@@ -45,11 +45,11 @@ func (p *piUnixProcessTracker) snapshot(toolInFlight bool) error {
 		p.observedDescendants = false
 		p.toolInFlight = toolInFlight
 	}
-	all, err := listCursorUnixProcessInfos()
+	all, err := listUnixProcessInfos()
 	if err != nil {
 		return fmt.Errorf("inspect runtime descendants: %w", err)
 	}
-	current := make(map[int]cursorUnixProcessInfo, len(all))
+	current := make(map[int]unixProcessInfo, len(all))
 	owned := make(map[int]bool)
 	for _, info := range all {
 		if info.zombie {
@@ -68,7 +68,7 @@ func (p *piUnixProcessTracker) snapshot(toolInFlight bool) error {
 			// Enumeration can omit an inaccessible process. Keep its retained
 			// handle unless a direct identity query proves that it exited.
 			var readErr error
-			info, readErr = readCursorUnixProcessInfo(pid)
+			info, readErr = readUnixProcessInfo(pid)
 			if readErr != nil && !piProcessMissing(pid, readErr) {
 				return fmt.Errorf("inspect retained process %d: %w", pid, readErr)
 			}
@@ -135,18 +135,18 @@ func (p *piUnixProcessTracker) snapshot(toolInFlight bool) error {
 
 // Revalidate the live ancestry before retaining a new identity. Enumeration is
 // not atomic: a parent PID from that snapshot may already have been reused.
-func (p *piUnixProcessTracker) belongsToRun(info cursorUnixProcessInfo) bool {
+func (p *piUnixProcessTracker) belongsToRun(info unixProcessInfo) bool {
 	seen := make(map[int]bool)
 	for info.pid > 1 && !seen[info.pid] {
 		if info.pid == p.root {
 			return true // The root is our own, still-unreaped exec.Cmd child.
 		}
 		seen[info.pid] = true
-		parent, err := readCursorUnixProcessInfo(info.ppid)
+		parent, err := readUnixProcessInfo(info.ppid)
 		if err != nil || parent.zombie {
 			return false
 		}
-		child, err := readCursorUnixProcessInfo(info.pid)
+		child, err := readUnixProcessInfo(info.pid)
 		if err != nil || child.start != info.start || child.ppid != parent.pid {
 			return false
 		}
@@ -171,7 +171,7 @@ func (p *piUnixProcessTracker) signal(sig syscall.Signal) error {
 func (p *piUnixProcessTracker) remaining() ([]int, error) {
 	var remaining []int
 	for pid, proc := range p.known {
-		current, err := readCursorUnixProcessInfo(pid)
+		current, err := readUnixProcessInfo(pid)
 		if piProcessMissing(pid, err) {
 			continue
 		}
