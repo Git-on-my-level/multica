@@ -5323,6 +5323,90 @@ func (h *Handler) ExtendTaskPrepareLease(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, taskToResponse(*updated, taskWorkspaceID))
 }
 
+// RequeueSameSessionRecoveryForDiscovery gives a pinned recovery one bounded
+// chance to rediscover its original session before launch. It neither creates
+// a task nor increments the existing attempt.
+func (h *Handler) RequeueSameSessionRecoveryForDiscovery(w http.ResponseWriter, r *http.Request) {
+	taskID := chi.URLParam(r, "taskId")
+	task, _, ok := h.requireDaemonTaskAccessWithWorkspace(w, r, taskID)
+	if !ok {
+		return
+	}
+	var req struct {
+		RuntimeID    string `json:"runtime_id"`
+		DispatchedAt string `json:"dispatched_at"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	runtimeID, ok := parseUUIDOrBadRequest(w, req.RuntimeID, "runtime_id")
+	if !ok {
+		return
+	}
+	generation, err := time.Parse(time.RFC3339Nano, req.DispatchedAt)
+	if err != nil || generation.Nanosecond()%1000 != 0 {
+		writeError(w, http.StatusBadRequest, "dispatched_at must be a PostgreSQL claim timestamp")
+		return
+	}
+	required, _ := service.SameSessionRetry(task)
+	if !required || task.RuntimeID != runtimeID {
+		writeError(w, http.StatusConflict, "task is not a same-session recovery on this runtime")
+		return
+	}
+	if service.SameSessionRecoveryRediscovery(task) && (task.Status == "queued" || task.Status == "deferred") {
+		// The requeue cleared dispatched_at. Its already-queued/deferred marker is
+		// the only safe idempotent replay of a response lost after that commit.
+		writeJSON(w, http.StatusOK, map[string]bool{"requeued": true})
+		return
+	}
+	// Fence both the first request and a marked replay against the CURRENT
+	// claim generation. Otherwise an old retry could receive false after a new
+	// claim already found the session, then fail that newer running task.
+	if !task.DispatchedAt.Valid || !task.DispatchedAt.Time.Equal(generation) {
+		writeError(w, http.StatusConflict, "task claim is stale")
+		return
+	}
+	if service.SameSessionRecoveryRediscovery(task) {
+		writeJSON(w, http.StatusOK, map[string]bool{"requeued": false})
+		return
+	}
+	if _, err := h.TaskService.RequeueSameSessionRecoveryForDiscovery(r.Context(), task); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			current, readErr := h.Queries.GetAgentTask(r.Context(), parseUUID(taskID))
+			if readErr != nil {
+				slog.Error("read same-session recovery after requeue miss failed", "task_id", taskID, "error", readErr)
+				writeError(w, http.StatusInternalServerError, "failed to confirm same-session recovery claim")
+				return
+			}
+			if service.SameSessionRecoveryRediscovery(current) && (current.Status == "queued" || current.Status == "deferred") {
+				// A concurrent request may have committed the one requeue after our
+				// initial read. Preserve the lost-response replay contract.
+				writeJSON(w, http.StatusOK, map[string]bool{"requeued": true})
+				return
+			}
+			currentRequired, _ := service.SameSessionRetry(current)
+			if !currentRequired || current.RuntimeID != runtimeID || !current.DispatchedAt.Valid ||
+				!current.DispatchedAt.Time.Equal(generation) || current.StartedAt.Valid ||
+				(current.Status != "dispatched" && current.Status != "waiting_local_directory") {
+				writeError(w, http.StatusConflict, "task claim is stale")
+				return
+			}
+			if service.SameSessionRecoveryRediscovery(current) {
+				writeJSON(w, http.StatusOK, map[string]bool{"requeued": false})
+				return
+			}
+			// This is still the same unstarted claim, so treating a failed
+			// requeue as a stale claim would silently abandon its recovery.
+			writeError(w, http.StatusInternalServerError, "same-session recovery was not requeued")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to requeue same-session recovery")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"requeued": true})
+}
+
 // StartTask marks a dispatched task as running.
 func (h *Handler) StartTask(w http.ResponseWriter, r *http.Request) {
 	taskID := chi.URLParam(r, "taskId")

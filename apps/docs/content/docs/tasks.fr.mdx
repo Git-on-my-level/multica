@@ -93,6 +93,8 @@ Les erreurs renvoyées par l'agent lui-même ne sont généralement pas relancé
 
 Le mode **Exécution seule** d'une automatisation ne relance pas automatiquement, pour éviter tout chevauchement avec la prochaine exécution planifiée. Le mode **Créer une tâche** produit des exécutions de tâche ordinaires, donc les défaillances d'infrastructure sont toujours relancées selon les règles ci-dessus. Les deux modes affichent leur résultat final dans l'historique des exécutions de l'automatisation.
 
+Si une récupération automatique dans la même session ne trouve pas le magasin de la session d'origine avant le lancement, Multica remet cette même tentative en file une fois pour redécouvrir la session, sans consommer de tentative supplémentaire. Si elle reste indisponible, l'exécution échoue avec une erreur de récupération bornée ; relancez manuellement à zéro pour autoriser une nouvelle session.
+
 Un refus de sécurité définitif de Codex suspend également l'automatisation concernée. Examinez et modifiez sa consigne de travail avant de la reprendre explicitement.
 
 Lorsqu'une tâche n'a aucune autre exécution active et aucune nouvelle relance en attente, un échec fait repasser une tâche `in_progress` à `todo`.

@@ -277,6 +277,79 @@ func TestRetryEligibleDaemonShutdownPreservesUnlaunchedChild(t *testing.T) {
 	}
 }
 
+func TestSameSessionRecoveryDiscoveryRequeuePreservesAttempt(t *testing.T) {
+	ctx := context.Background()
+	pool := sharedTestPool(t)
+	bootstrap := testutil.New(pool, "", "")
+	suffix := time.Now().UnixNano()
+	user := bootstrap.User(t, "recovery-discovery", fmt.Sprintf("recovery-discovery-%d@example.com", suffix))
+	workspace := bootstrap.Workspace(t, "recovery discovery", fmt.Sprintf("recovery-discovery-%d", suffix))
+	fx := testutil.New(pool, workspace, user)
+	fx.Member(t, workspace, user, "owner")
+	runtime := fx.Runtime(t, "recovery runtime", testutil.Cols{"metadata": sameSessionRetryCapabilities})
+	agent := fx.Agent(t, "recovery agent", runtime)
+	issue := fx.Issue(t, "interrupted recovery")
+	parent := fx.Task(t, agent, testutil.Cols{
+		"runtime_id": runtime, "issue_id": issue, "status": "running", "attempt": 1, "max_attempts": 2,
+	})
+	fx.Cleanup(t, `DELETE FROM agent_task_queue WHERE parent_task_id = $1`, parent)
+	q := db.New(pool)
+	svc := NewTaskService(q, pool, nil, events.New())
+	if _, err := svc.FailTask(ctx, util.MustParseUUID(parent), daemonShutdownDuringTurn, "original-session", "/tmp/original-work", "", "runtime_recovery", false, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	var childID pgtype.UUID
+	if err := pool.QueryRow(ctx, `SELECT id FROM agent_task_queue WHERE parent_task_id = $1`, parent).Scan(&childID); err != nil {
+		t.Fatal(err)
+	}
+	fx.Exec(t, `UPDATE agent_task_queue SET fire_at = now() - interval '1 second' WHERE id = $1`, childID)
+	if err := svc.PromoteDueDeferredTasksForRuntime(ctx, util.MustParseUUID(runtime)); err != nil {
+		t.Fatal(err)
+	}
+	params := db.ClaimAgentTaskParams{AgentID: util.MustParseUUID(agent), RuntimeID: util.MustParseUUID(runtime), PrepareLeaseSecs: 60, RuntimeStaleSecs: 30}
+	claimed, err := q.ClaimAgentTask(ctx, params)
+	if err != nil || claimed.ID != childID {
+		t.Fatalf("claim recovery = %+v, %v", claimed, err)
+	}
+
+	requeued, err := svc.RequeueSameSessionRecoveryForDiscovery(ctx, claimed)
+	if err != nil {
+		t.Fatalf("requeue lost original session: %v", err)
+	}
+	if requeued.ID != childID || requeued.Status != "deferred" || !requeued.FireAt.Valid || requeued.Attempt != 2 || requeued.MaxAttempts != 2 ||
+		requeued.IssueID != claimed.IssueID || requeued.RetryOfTaskID != claimed.RetryOfTaskID ||
+		requeued.SessionID.String != "original-session" || requeued.WorkDir.String != "/tmp/original-work" ||
+		!SameSessionRecoveryRediscovery(*requeued) {
+		t.Fatalf("rediscovery changed recovery identity or budget: %+v", requeued)
+	}
+	if required, session := SameSessionRetry(*requeued); !required || session != "original-session" {
+		t.Fatalf("rediscovery lost session custody: required=%v session=%q", required, session)
+	}
+	original, err := q.GetAgentTask(ctx, util.MustParseUUID(parent))
+	if err != nil || original.Status != "failed" || original.FailureReason.String != "runtime_recovery" {
+		t.Fatalf("original failure was not preserved: %+v, %v", original, err)
+	}
+
+	// The same row can be reclaimed with its original budget after the bounded
+	// discovery grace. A second loss cannot requeue it again, which bounds
+	// discovery without a terminal row on the first transient miss.
+	fx.Exec(t, `UPDATE agent_task_queue SET fire_at = now() - interval '1 second' WHERE id = $1`, childID)
+	if err := svc.PromoteDueDeferredTasksForRuntime(ctx, util.MustParseUUID(runtime)); err != nil {
+		t.Fatal(err)
+	}
+	secondClaim, err := q.ClaimAgentTask(ctx, params)
+	if err != nil || secondClaim.ID != childID || secondClaim.Attempt != 2 {
+		t.Fatalf("reclaim after rediscovery = %+v, %v", secondClaim, err)
+	}
+	if _, err := svc.RequeueSameSessionRecoveryForDiscovery(ctx, secondClaim); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("second rediscovery error = %v, want pgx.ErrNoRows", err)
+	}
+	var children int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM agent_task_queue WHERE parent_task_id = $1`, parent).Scan(&children); err != nil || children != 1 {
+		t.Fatalf("recovery children = %d, %v; want one unchanged task", children, err)
+	}
+}
+
 func TestRetryEligibleDaemonShutdownChatOrdering(t *testing.T) {
 	for _, release := range []string{"promote", "cancel", "expire", "startup"} {
 		t.Run(release, func(t *testing.T) {

@@ -585,6 +585,27 @@ func (c *Client) StartTask(ctx context.Context, task Task, capabilities ...strin
 	return err == nil && negotiated, err
 }
 
+// RequeueSameSessionRecoveryForDiscovery asks the server to return an
+// unlaunched pinned recovery to the queue once. false means its sole
+// rediscovery was already used and the daemon must fail with a bounded reason.
+func (c *Client) RequeueSameSessionRecoveryForDiscovery(ctx context.Context, task Task) (bool, error) {
+	if !task.StartClaimSupported || task.RuntimeID == "" || task.DispatchedAt == "" {
+		return false, errors.New("same-session recovery rediscovery requires a current start-claim generation")
+	}
+	var response struct {
+		Requeued bool `json:"requeued"`
+	}
+	err := c.postJSONWithRetry(ctx, fmt.Sprintf("/api/daemon/tasks/%s/requeue-same-session-recovery", task.ID), map[string]any{
+		"runtime_id":    task.RuntimeID,
+		"dispatched_at": task.DispatchedAt,
+	}, &response, startTaskRetrySchedule)
+	var reqErr *requestError
+	if errors.As(err, &reqErr) && reqErr.StatusCode == http.StatusConflict {
+		return false, fmt.Errorf("%w: %w", errStartClaimRejected, err)
+	}
+	return response.Requeued, err
+}
+
 // MarkTaskWaitingLocalDirectory parks a freshly-dispatched task in the
 // waiting_local_directory state on the server. The daemon calls this after
 // it has claimed a task whose project carries a local_directory resource

@@ -6473,6 +6473,10 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot *taskSlotLease)
 	default:
 	}
 
+	if errors.Is(err, errSameSessionRecoveryRequeued) {
+		taskLog.Info("same-session recovery returned to the queue for one session rediscovery")
+		return
+	}
 	if err != nil {
 		taskLog.Error("task failed", "error", err)
 		d.checkFailedLauncher(finalCtx, rt, taskRunFailureReason(err))
@@ -8621,6 +8625,8 @@ func qualifyTaskModel(
 	return qualified
 }
 
+var errSameSessionRecoveryRequeued = errors.New("same-session recovery requeued for session rediscovery")
+
 func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot int, taskLog *slog.Logger) (taskResult TaskResult, returnErr error) {
 	phaseRecorder := taskPhaseRecorderFromContext(ctx)
 	phaseRecorder.Mark(taskPhasePrepareStarted)
@@ -9505,6 +9511,63 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// other errors use its existing FailTask + taskfailure.Classify path with the same
 	// "start task failed: <…>" string and the same failure_reason
 	// taxonomy as before — see MUL-2946 for the classifier contract.
+	// A pinned recovery may be claimed before the restarted host has finished
+	// exposing the original session store. Decide its bounded rediscovery before
+	// StartTask so the server can requeue the exact attempt and so no provider
+	// process can duplicate work from the interrupted turn.
+	// gateRecoveryResume runs the transcript relocation and resume-reachability
+	// gates once. usesCustomProfileCommand is the same provenance the backend
+	// receives as agent.Config.BuiltinRuntime: it separates the provider's own
+	// discovered binary from an arbitrary command speaking its protocol. Reused
+	// here so the gate and the backend cannot disagree about which one is
+	// running. The transcript config lookup needs only the inherited environment
+	// plus allowed custom_env (and Qoder's custom_args, plus the pooled Claude
+	// account's CLAUDE_CONFIG_DIR); taskMulticaEnvironment below does not
+	// override config or home variables. Apply the same blocklist as the
+	// eventual child env.
+	piResumeRelocation := false
+	gateRecoveryResume := func() bool {
+		transcriptMigrated := false
+		if store, ok := worktreeTranscriptStore(provider, !usesCustomProfileCommand, taskAccount.claudeLookupEnv(sanitizeAgentEnv(agentEnvOverrides)), agentCustomArgs); ok {
+			transcriptMigrated = migrateWorktreeTranscript(store, env, task.PriorSessionID, env.WorkDir, task.PriorWorkDir, taskLog)
+		}
+		piResumeRelocation = piWorktreeResumeEligible(provider, !usesCustomProfileCommand, env, task.PriorSessionID, taskCtx)
+		reachable := gateResumeToReachableSession(
+			&task, &taskCtx, provider, env.WorkDir,
+			sessionHomeReachable(provider, env, envReused),
+			providerRefusesMissingSessionCwd(provider, !usesCustomProfileCommand) && !piResumeRelocation,
+			provider == "codex" && codexWorktreeResumeEligible(env, execenv.CodexSessionStorePath(d.cfg.Profile, taskCtx)),
+			transcriptMigrated,
+			taskLog,
+		)
+		// A reachable workdir or continued local worktree is not sufficient for a
+		// Codex resume: the prior thread's rollout must be in this task's CODEX_HOME
+		// sessions (MUL-4424 isolates them). Drop the resume before the brief is
+		// generated below if it isn't, so we never tell the agent it is continuing a
+		// conversation Codex will silently restart from scratch.
+		if reachable {
+			gateCodexResumeToRolloutPresence(&task, &taskCtx, provider, env.CodexHome, taskLog)
+		}
+		return reachable
+	}
+	recoverySessionChecked := false
+	resumeReachable := false
+	if task.RequireSameSession {
+		recoverySessionChecked = true
+		taskCtx = execenv.ApplyPreparedSkillNames(taskCtx, env.PreparedSkillNames)
+		resumeReachable = gateRecoveryResume()
+		if task.PriorSessionID == "" {
+			requeued, err := d.client.RequeueSameSessionRecoveryForDiscovery(prepareCtx, task)
+			if err != nil {
+				return TaskResult{}, fmt.Errorf("requeue recovery for session rediscovery: %w", err)
+			}
+			if requeued {
+				return TaskResult{}, errSameSessionRecoveryRequeued
+			}
+			return TaskResult{}, errors.New("automatic recovery original session is unavailable after one session-discovery retry; manual fresh rerun is required")
+		}
+	}
+
 	var taskCapabilities []string
 	if provider == "pi" || provider == "omp" {
 		taskCapabilities = append(taskCapabilities, protocol.DaemonCapabilityPiProcessCleanupV1)
@@ -9573,39 +9636,12 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}(ctx)
 
 	taskCtx = execenv.ApplyPreparedSkillNames(taskCtx, env.PreparedSkillNames)
-	// usesCustomProfileCommand is the same provenance the backend receives as
-	// agent.Config.BuiltinRuntime: it separates the provider's own discovered
-	// binary from an arbitrary command speaking its protocol. Reused here so
-	// the gate and the backend cannot disagree about which one is running.
-	// The transcript config lookup needs only the inherited environment plus
-	// allowed custom_env (and Qoder's custom_args, plus the pooled Claude
-	// account's CLAUDE_CONFIG_DIR); taskMulticaEnvironment below does not
-	// override config or home variables. Apply the same blocklist as the
-	// eventual child env.
-	transcriptMigrated := false
-	if store, ok := worktreeTranscriptStore(provider, !usesCustomProfileCommand, taskAccount.claudeLookupEnv(sanitizeAgentEnv(agentEnvOverrides)), agentCustomArgs); ok {
-		transcriptMigrated = migrateWorktreeTranscript(store, env, task.PriorSessionID, env.WorkDir, task.PriorWorkDir, taskLog)
-	}
-	piResumeRelocation := piWorktreeResumeEligible(provider, !usesCustomProfileCommand, env, task.PriorSessionID, taskCtx)
-	resumeReachable := gateResumeToReachableSession(
-		&task, &taskCtx, provider, env.WorkDir,
-		sessionHomeReachable(provider, env, envReused),
-		providerRefusesMissingSessionCwd(provider, !usesCustomProfileCommand) && !piResumeRelocation,
-		provider == "codex" && codexWorktreeResumeEligible(env, execenv.CodexSessionStorePath(d.cfg.Profile, taskCtx)),
-		transcriptMigrated,
-		taskLog,
-	)
-	// A reachable workdir or continued local worktree is not sufficient for a
-	// Codex resume: the prior thread's rollout must be in this task's CODEX_HOME
-	// sessions (MUL-4424 isolates them). Drop the resume before the brief is
-	// generated below if it isn't, so we never tell the agent it is continuing a
-	// conversation Codex will silently restart from scratch.
-	if resumeReachable {
-		gateCodexResumeToRolloutPresence(&task, &taskCtx, provider, env.CodexHome, taskLog)
-	}
+	if !recoverySessionChecked {
+		resumeReachable = gateRecoveryResume()
 
-	if (task.RequireSameSession || task.RequireCursorResume) && task.PriorSessionID == "" {
-		return TaskResult{}, errors.New("automatic recovery cannot reach the original session")
+		if task.RequireCursorResume && task.PriorSessionID == "" {
+			return TaskResult{}, errors.New("automatic recovery cannot reach the original session")
+		}
 	}
 
 	// Build the runtime brief and inject it into the provider-specific
