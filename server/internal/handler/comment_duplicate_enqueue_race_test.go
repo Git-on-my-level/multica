@@ -886,3 +886,86 @@ func TestReconcileBlockedReplayNeverFoldsIntoDifferentHeadQueuedBlocker(t *testi
 		t.Fatalf("blocker head_sha = %q, want unchanged %q", bHead, dupRaceHeadA)
 	}
 }
+
+func TestExplicitMentionBurst(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	for i, tc := range []struct {
+		name    string
+		running bool
+	}{
+		{name: "empty"},
+		{name: "running predecessor", running: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			agentID, issueID, _ := dupRaceFixture(t, "explicit-burst-"+tc.name, 999390+i)
+			agent, err := testHandler.Queries.GetAgent(ctx, util.MustParseUUID(agentID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			issue, err := testHandler.Queries.GetIssue(ctx, util.MustParseUUID(issueID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var predecessor pgtype.UUID
+			if tc.running {
+				comment := dbfx.Comment(t, issueID, "previous instruction", nil)
+				task, err := testHandler.TaskService.EnqueueTaskForMention(ctx, issue, agent.ID, util.MustParseUUID(comment), service.OriginNamed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				predecessor = task.ID
+				dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'running' WHERE id = $1`, predecessor)
+			}
+
+			// Each top-level comment has a different pending index key.
+			// Force all requests down the enqueue path with a stale empty snapshot.
+			var comments [4]string
+			start := make(chan struct{})
+			outcomes := make(chan DispatchStatus, len(comments))
+			for i := range comments {
+				comments[i] = dbfx.Comment(t, issueID, "new instruction", nil)
+				go func(commentID string) {
+					<-start
+					status, _ := testHandler.resolveCommentTriggerEnqueue(ctx, issue,
+						commentAgentTrigger{Agent: agent, Source: commentTriggerSourceMentionAgent},
+						util.MustParseUUID(commentID))
+					outcomes <- status
+				}(comments[i])
+			}
+			close(start)
+			var queued int
+			for range comments {
+				switch status := <-outcomes; status {
+				case DispatchQueued:
+					queued++
+				case DispatchCoalesced:
+				default:
+					t.Errorf("mention dispatch returned %q", status)
+				}
+			}
+			if queued != 1 {
+				t.Fatalf("created %d queued tasks, want 1", queued)
+			}
+			var count int
+			dbfx.QueryRow(t, `SELECT count(*) FROM agent_task_queue WHERE issue_id = $1 AND agent_id = $2 AND status = 'queued'`, issueID, agentID).Scan(&count)
+			if count != 1 {
+				t.Fatalf("persisted %d queued tasks, want 1", count)
+			}
+			for _, commentID := range comments {
+				if !commentCovered(t, issueID, agentID, commentID, "queued") {
+					t.Errorf("queued task is missing comment %s", commentID)
+				}
+			}
+			if tc.running {
+				var status string
+				dbfx.QueryRow(t, `SELECT status FROM agent_task_queue WHERE id = $1`, predecessor).Scan(&status)
+				if status != "running" {
+					t.Errorf("predecessor status is %q, want running", status)
+				}
+			}
+		})
+	}
+}

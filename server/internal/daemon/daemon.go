@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log/slog"
 	"math/rand"
 	"net"
@@ -37,6 +38,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/util"
 	"github.com/multica-ai/multica/server/pkg/agent"
 	"github.com/multica-ai/multica/server/pkg/awakeclock"
+	"github.com/multica-ai/multica/server/pkg/httptransport"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 	"github.com/multica-ai/multica/server/pkg/redact"
 	"github.com/multica-ai/multica/server/pkg/skillbundle"
@@ -179,6 +181,10 @@ func taskScopedAuthToken(task Task) (string, error) {
 	return token, nil
 }
 
+// taskMessageFlushInterval bounds how often live transcript chunks are batched
+// to the server. First visible output still flushes immediately via firstVisible.
+var taskMessageFlushInterval = 150 * time.Millisecond
+
 func taskMulticaEnvironment(task Task, provider, agentName, token, configRoot, workspacesRoot, serverURL string, healthPort, slot int, tempDir string) map[string]string {
 	env := map[string]string{
 		"MULTICA_TOKEN":        token,
@@ -194,6 +200,12 @@ func taskMulticaEnvironment(task Task, provider, agentName, token, configRoot, w
 		"TMPDIR":               tempDir,
 		"TMP":                  tempDir,
 		"TEMP":                 tempDir,
+	}
+	// The daemon's own API clients trust MULTICA_CA_BUNDLE, but providers strip
+	// inherited MULTICA_* variables from the run, so the CLI the agent calls
+	// would lose it. Forward it explicitly (MUL-10770).
+	if bundle := os.Getenv(httptransport.CABundleEnv); bundle != "" {
+		env[httptransport.CABundleEnv] = bundle
 	}
 	if task.QuickCreatePrompt != "" {
 		assigneeType, assigneeID := "agent", task.AgentID
@@ -277,6 +289,8 @@ type terminalTaskReport struct {
 	durableWorkDir        string
 	failureReason         string
 	overloadWithoutOutput bool
+	// noToolCallsStarted accompanies a verified Trae prompt failure.
+	noToolCallsStarted bool
 	// sessionRolloutMissing is true when the daemon withheld this task's Codex
 	// session because its rollout was not in the store (MUL-5305). The server
 	// clears the resume pointer and flags the continuity gap for the next claim.
@@ -293,23 +307,76 @@ type terminalReportSendFunc func(context.Context, terminalTaskReport, []time.Dur
 type executionEnvironmentCommand func() ([]string, error)
 
 // cursorSupplementHookCommand returns the hook relay a steerable Cursor run
-// installs in .cursor/hooks.json. That file lands in the workdir, so steering
-// is offered only for daemon-managed workdirs, never inside a user's own
-// directory or worktree, and only when the workdir has no hooks.json of its
-// own. Windows is excluded because Cursor runs hooks there through PowerShell,
-// whose quoting the relay command is not verified against.
+// installs in .cursor/hooks.json. Windows is excluded because Cursor runs hooks
+// there through PowerShell, whose quoting the relay command is not verified
+// against.
 func cursorSupplementHookCommand(env *execenv.Environment) ([]string, bool) {
-	if runtime.GOOS == "windows" || env == nil || env.LocalDirectory || env.LocalWorktree != nil {
+	return workdirSupplementHookCommand(env, agent.CursorHooksInstallable, agent.CursorHookHelperArg)
+}
+
+// antigravitySupplementHookCommand returns the hook relay a steerable
+// Antigravity run installs in .agents/hooks.json. Windows is excluded because
+// agy runs hooks there through cmd /c, whose quoting the relay command is not
+// verified against.
+func antigravitySupplementHookCommand(env *execenv.Environment) ([]string, bool) {
+	return workdirSupplementHookCommand(env, agent.AntigravityHooksInstallable, agent.AntigravityHookHelperArg)
+}
+
+// workdirSupplementHookCommand gates hook-based steering. The provider's hooks
+// file lands in the workdir, so steering is offered for daemon-managed workdirs
+// and for a local worktree run from the worktree root, never inside a user's
+// own directory, and only when the workdir has no hooks file of its own.
+//
+// The worktree is a disposable checkout inside the env root. The hooks file
+// stays out of the agent's commits through the agent's git excludes, and is
+// removed before Finalize commits (removeLocalWorktreeSupplementHooks). A cwd
+// below the worktree root (a resource pointing at a subdirectory) stays
+// excluded: there the CLI may look for project hooks at the repository root.
+func workdirSupplementHookCommand(env *execenv.Environment, installable func(string) error, helperArg string) ([]string, bool) {
+	if runtime.GOOS == "windows" || env == nil || env.LocalDirectory {
 		return nil, false
 	}
-	if agent.CursorHooksInstallable(env.WorkDir) != nil {
+	if wt := env.LocalWorktree; wt != nil && (wt.Path == "" || filepath.Clean(env.WorkDir) != filepath.Clean(wt.Path)) {
+		return nil, false
+	}
+	if installable(env.WorkDir) != nil {
 		return nil, false
 	}
 	executable, err := resolveSelfExecutable()
 	if err != nil {
 		return nil, false
 	}
-	return []string{executable, agent.CursorHookHelperArg}, true
+	return []string{executable, helperArg}, true
+}
+
+// localWorktreeSupplementHooksFile returns the managed hooks file, relative to
+// the worktree root, that a steerable run installs in a local worktree, or ""
+// when the run installs none there. workdirSupplementHookCommand guarantees the
+// run's cwd is the worktree root.
+func localWorktreeSupplementHooksFile(provider string, env *execenv.Environment, hookCommand []string) string {
+	if len(hookCommand) == 0 || env == nil || env.LocalWorktree == nil {
+		return ""
+	}
+	switch provider {
+	case "cursor":
+		return agent.CursorHooksFile
+	case "antigravity":
+		return agent.AntigravityHooksFile
+	}
+	return ""
+}
+
+// removeLocalWorktreeSupplementHooks deletes the managed hooks file before
+// Finalize commits the worktree. The provider removes it when its process
+// exits, but a run whose provider has not returned by the drain deadline
+// reaches Finalize first, and Finalize's `git add -A` does not use the agent's
+// excludes. The gate refused any hooks file of the repository's own, so the
+// file at this path is the run's.
+func removeLocalWorktreeSupplementHooks(workDir, hooksFile string) error {
+	if err := os.Remove(filepath.Join(workDir, filepath.FromSlash(hooksFile))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func defaultExecutionEnvironmentCommand() ([]string, error) {
@@ -455,6 +522,7 @@ type Daemon struct {
 	client     *Client
 	repoCache  repoCacheBackend
 	skillCache *SkillBundleCache
+	warmPool   *agent.WarmSessionPool
 	logger     *slog.Logger
 
 	// gitCALastErr is the last applyGitCACerts failure, so a persistent one
@@ -668,6 +736,15 @@ type Daemon struct {
 	forceRecheckMu       sync.Mutex
 	forceRecheckRuntimes map[string]struct{} // runtime_id -> woken since last claim
 
+	// claimRecoveryMu guards heldTasks and claimRecoveryPending (GH #12028).
+	// heldTasks is every task the poller handed to handleTask that has not
+	// returned yet. claimRecoveryPending is set when a claim may have committed
+	// tasks whose response the daemon never processed; the next claim then
+	// carries the held list so the server redelivers the rest immediately.
+	claimRecoveryMu      sync.Mutex
+	heldTasks            map[string]struct{}
+	claimRecoveryPending bool
+
 	cancelFunc context.CancelFunc // set by Run(); called by triggerRestart
 	rootCtx    context.Context    // set by Run(); used by long-running recoveries that must survive per-runtime ctx cancellation
 	// restartMu guards restartBinary. Two goroutines can reach triggerRestart —
@@ -684,6 +761,10 @@ type Daemon struct {
 	brewInstall    bool        // resolved once: was this binary installed via brew?
 	brewPrefix     string      // Homebrew prefix when brewInstall and it resolved; the stable path is derived per call by cli.StableExecutablePath
 	updating       atomic.Bool // prevents concurrent update attempts
+	// queuedUpdate is a deferrable update held until the daemon is idle; see
+	// queued_update.go. Guarded by queuedUpdateMu.
+	queuedUpdateMu sync.Mutex
+	queuedUpdate   *queuedServerUpdate
 	// activeTasks is the ownership-safe count of tasks currently in handleTask.
 	// It deliberately includes preparation and local-directory waiters because
 	// restart/update barriers must not kill any claimed task.
@@ -809,6 +890,7 @@ func New(cfg Config, logger *slog.Logger) *Daemon {
 		client:                      client,
 		repoCache:                   repocache.New(cacheRoot, logger),
 		skillCache:                  NewSkillBundleCache(skillCacheRoot),
+		warmPool:                    agent.NewWarmSessionPoolFromEnv(logger),
 		logger:                      logger,
 		terminalReports:             newTerminalReportStore(cfg),
 		terminalReportWakeup:        make(chan struct{}, 1),
@@ -2163,6 +2245,11 @@ func (d *Daemon) run(ctx context.Context, healthLn net.Listener) error {
 		}
 	}
 	defer healthLn.Close()
+	defer func() {
+		if d.warmPool != nil && !d.warmPool.Close() {
+			d.cleanupUnconfirmed.Store(true)
+		}
+	}()
 
 	agentNames := make([]string, 0, len(d.agents()))
 	for name := range d.agents() {
@@ -5145,7 +5232,8 @@ func (d *Daemon) handleModelList(ctx context.Context, rt Runtime, requestID stri
 		// Additive field: the models are still worth rendering, but the server
 		// must not persist them as this runtime's real catalog (MUL-5549).
 		// Older servers ignore it and keep the previous behaviour.
-		"fallback": catalog.Fallback,
+		"fallback":                    catalog.Fallback,
+		"effort_discovery_incomplete": catalog.EffortDiscoveryIncomplete,
 	})
 }
 
@@ -5160,7 +5248,15 @@ func (d *Daemon) handleLocalSkillList(ctx context.Context, rt Runtime, requestID
 		})
 		return
 	}
-	mcpServers, mcpSupported, err := listRuntimeLocalMcpServers(rt.Provider)
+	var cliVersion string
+	if rt.Provider == "opencode" {
+		if spec, ok := d.customProfileLaunchForRuntime(rt.ID); ok {
+			cliVersion = spec.version
+		} else if rt.ProfileID == "" {
+			cliVersion = d.agentVersion(rt.Provider)
+		}
+	}
+	mcpServers, mcpSupported, err := listRuntimeLocalMcpServers(rt.Provider, cliVersion)
 	if err != nil {
 		d.logger.Warn("runtime local MCP discovery failed", "runtime_id", rt.ID, "provider", rt.Provider, "error", err)
 		mcpServers = []runtimeLocalMcpServerSummary{}
@@ -5304,6 +5400,10 @@ func (d *Daemon) handleUpdate(ctx context.Context, runtimeID string, update *Pen
 		})
 		return
 	}
+	if update.Deferrable {
+		d.handleQueuedUpdate(ctx, runtimeID, update)
+		return
+	}
 
 	switch d.tryBeginServerUpdate(ctx) {
 	case serverUpdateAlreadyRunning:
@@ -5321,6 +5421,16 @@ func (d *Daemon) handleUpdate(ctx context.Context, runtimeID string, update *Pen
 		})
 		return
 	}
+	d.logger.Info("CLI update requested", "runtime_id", runtimeID, "update_id", update.ID, "target_version", update.TargetVersion)
+	d.reportUpdateResult(ctx, runtimeID, update.ID, map[string]any{
+		"status": "running",
+	})
+	d.runAcquiredServerUpdate(ctx, runtimeID, update.ID, update.TargetVersion)
+}
+
+// runAcquiredServerUpdate installs targetVersion and restarts. The caller has
+// won tryBeginServerUpdate and already reported "running".
+func (d *Daemon) runAcquiredServerUpdate(ctx context.Context, runtimeID, updateID, targetVersion string) {
 	restarting := false
 	defer func() {
 		if !restarting {
@@ -5329,17 +5439,10 @@ func (d *Daemon) handleUpdate(ctx context.Context, runtimeID string, update *Pen
 		}
 	}()
 
-	d.logger.Info("CLI update requested", "runtime_id", runtimeID, "update_id", update.ID, "target_version", update.TargetVersion)
-
-	// Report running status.
-	d.reportUpdateResult(ctx, runtimeID, update.ID, map[string]any{
-		"status": "running",
-	})
-
-	output, err := d.runUpdateFn(update.TargetVersion)
+	output, err := d.runUpdateFn(targetVersion)
 	if err != nil {
 		d.logger.Error("CLI update failed", "error", err, "output", output)
-		d.reportUpdateResult(ctx, runtimeID, update.ID, map[string]any{
+		d.reportUpdateResult(ctx, runtimeID, updateID, map[string]any{
 			"status": "failed",
 			"error":  err.Error(),
 		})
@@ -5347,9 +5450,9 @@ func (d *Daemon) handleUpdate(ctx context.Context, runtimeID string, update *Pen
 	}
 
 	d.logger.Info("CLI update completed successfully", "output", output)
-	d.reportUpdateResult(ctx, runtimeID, update.ID, map[string]any{
+	d.reportUpdateResult(ctx, runtimeID, updateID, map[string]any{
 		"status": "completed",
-		"output": fmt.Sprintf("Updated to %s", update.TargetVersion),
+		"output": fmt.Sprintf("Updated to %s", targetVersion),
 	})
 
 	// Trigger daemon restart with the new binary.
@@ -5441,13 +5544,15 @@ func (d *Daemon) runUpdate(targetVersion string) (string, error) {
 // Overridable for tests to avoid real sleeps.
 var updateReportBackoffs = []time.Duration{0, 500 * time.Millisecond, 2 * time.Second, 4 * time.Second}
 
-func (d *Daemon) reportUpdateResult(ctx context.Context, runtimeID, updateID string, payload map[string]any) {
-	d.reportUpdateResultWithRetry(ctx, runtimeID, updateID, func(ctx context.Context) error {
+func (d *Daemon) reportUpdateResult(ctx context.Context, runtimeID, updateID string, payload map[string]any) error {
+	return d.reportUpdateResultWithRetry(ctx, runtimeID, updateID, func(ctx context.Context) error {
 		return d.client.ReportUpdateResult(ctx, runtimeID, updateID, payload)
 	})
 }
 
-func (d *Daemon) reportUpdateResultWithRetry(ctx context.Context, runtimeID, updateID string, fn func(context.Context) error) {
+// reportUpdateResultWithRetry returns nil once a report is accepted, or the
+// last error.
+func (d *Daemon) reportUpdateResultWithRetry(ctx context.Context, runtimeID, updateID string, fn func(context.Context) error) error {
 	var lastErr error
 	for attempt, wait := range updateReportBackoffs {
 		if wait > 0 {
@@ -5456,7 +5561,7 @@ func (d *Daemon) reportUpdateResultWithRetry(ctx context.Context, runtimeID, upd
 				d.logger.Error("CLI update report cancelled",
 					"runtime_id", runtimeID, "update_id", updateID,
 					"attempt", attempt, "error", ctx.Err())
-				return
+				return ctx.Err()
 			case <-time.After(wait):
 			}
 		}
@@ -5468,7 +5573,7 @@ func (d *Daemon) reportUpdateResultWithRetry(ctx context.Context, runtimeID, upd
 					"runtime_id", runtimeID, "update_id", updateID,
 					"attempt", attempt+1)
 			}
-			return
+			return nil
 		}
 		lastErr = err
 
@@ -5477,7 +5582,7 @@ func (d *Daemon) reportUpdateResultWithRetry(ctx context.Context, runtimeID, upd
 			d.logger.Error("CLI update report rejected — not retrying",
 				"runtime_id", runtimeID, "update_id", updateID,
 				"status", reqErr.StatusCode, "error", err)
-			return
+			return err
 		}
 
 		d.logger.Warn("CLI update report failed — will retry",
@@ -5486,6 +5591,7 @@ func (d *Daemon) reportUpdateResultWithRetry(ctx context.Context, runtimeID, upd
 	}
 	d.logger.Error("CLI update report exhausted retries",
 		"runtime_id", runtimeID, "update_id", updateID, "error", lastErr)
+	return lastErr
 }
 
 // tryEnterClaim records the intent to call ClaimTask. Returns true if the
@@ -5661,6 +5767,9 @@ func (d *Daemon) pollLoop(ctx context.Context, taskWakeups <-chan taskWakeup) er
 			// taskWG.Wait at a zero counter.
 			<-pollerDone
 			d.waitForTaskCleanup(&taskWG, 30*time.Second)
+			if d.warmPool != nil && !d.warmPool.Close() {
+				d.cleanupUnconfirmed.Store(true)
+			}
 			return ctx.Err()
 		case <-runtimeSetCh:
 			// The batch poller re-derives claimableRuntimeIDs() each cycle; nudge it to
@@ -5784,7 +5893,13 @@ func (d *Daemon) runBatchPoller(pollerCtx, parentCtx context.Context, sem chan i
 			if taskTarget == "" && t.ChatSessionID != "" {
 				taskTarget = "chat:" + t.ChatSessionID
 			}
+			if taskTarget == "" && t.DocID != "" {
+				taskTarget = "doc:" + t.DocID
+			}
 			d.logger.Info("task received", "task", t.ID, "target", taskTarget)
+			// Held before the next claim can run, so a recovery claim never
+			// asks the server to redeliver a task this process already has.
+			d.holdTask(t.ID)
 			taskWG.Add(1)
 			d.activeTasks.Add(1)
 			if cache, ok := d.repoCache.(interface{ CancelMaintenance() }); ok {
@@ -5795,8 +5910,9 @@ func (d *Daemon) runBatchPoller(pollerCtx, parentCtx context.Context, sem chan i
 				cache.CancelMaintenance()
 			}
 			go func(t Task, slot int) {
+				defer d.releaseHeldTask(t.ID)
 				defer taskWG.Done()
-				defer d.activeTasks.Add(-1)
+				defer d.finishActiveTask()
 				executionSlot := newTaskSlotLease(sem, slot, wakeup)
 				defer executionSlot.release()
 				d.handleTask(parentCtx, t, executionSlot)
@@ -6302,7 +6418,7 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot *taskSlotLease)
 		}
 	}()
 
-	result, err := d.runner.run(runCtx, task, provider, slot.index, taskLog)
+	result, err := d.runner.run(withTaskSlotLease(runCtx, slot), task, provider, slot.index, taskLog)
 	task.admission.release()
 	if errors.Is(err, errStartClaimRejected) {
 		// The row belongs to another claim (or is terminal). A task-id-only
@@ -6602,7 +6718,8 @@ func withoutWorktreePreserved(err error) error {
 //
 //  1. The project_resource JSON is structurally broken — fail the task fast.
 //  2. The path fails validation (missing, not a directory, no R/W, system
-//     blacklist) — fail the task fast with a user-facing reason.
+//     blacklist) — fail the task fast with a user-facing reason; a missing
+//     directory gets its own local_directory_missing reason.
 //  3. The mutex is held by another task — call MarkTaskWaitingLocalDirectory
 //     so the row flips to waiting_local_directory while we block on the
 //     lock, returning execution capacity during the wait. Reacquire capacity
@@ -6645,16 +6762,23 @@ func (d *Daemon) acquireLocalDirectoryLockIfNeeded(ctx context.Context, task Tas
 		}
 		return nil, true
 	}
-	if err := validateLocalPath(assignment.AbsPath); err != nil {
+	reportInvalidPath := func(err error) {
 		taskLog.Error("local_directory: path validation failed", "error", err)
+		failureReason := "local_directory_error"
+		if errors.Is(err, errLocalDirectoryMissing) {
+			failureReason = taskfailure.ReasonLocalDirectoryMissing.String()
+		}
 		if failErr := d.reportTerminalTask(ctx, terminalTaskReport{
 			kind:          terminalTaskReportFail,
 			taskID:        task.ID,
 			errorMessage:  err.Error(),
-			failureReason: "local_directory_error",
+			failureReason: failureReason,
 		}); failErr != nil {
 			taskLog.Error("fail task after local_directory validation error", "error", failErr)
 		}
+	}
+	if err := validateLocalPath(assignment.AbsPath); err != nil {
+		reportInvalidPath(err)
 		return nil, true
 	}
 
@@ -6827,6 +6951,15 @@ func (d *Daemon) acquireLocalDirectoryLockIfNeeded(ctx context.Context, task Tas
 		}
 		return nil, true
 	}
+	// The linked directory can move while this task is queued. Check again
+	// before execution setup creates context files at the old path.
+	if waitCounted {
+		if err := validateLocalPath(assignment.AbsPath); err != nil {
+			release()
+			reportInvalidPath(err)
+			return nil, true
+		}
+	}
 	taskLog.Info("local_directory: lock acquired")
 	return release, false
 }
@@ -6898,6 +7031,7 @@ func (d *Daemon) reportTaskResult(ctx context.Context, taskID string, result Tas
 			branchName:            result.BranchName,
 			failureReason:         failureReason,
 			overloadWithoutOutput: result.AutopilotOverloadWithoutOutput,
+			noToolCallsStarted:    result.NoToolCallsStarted,
 			sessionRolloutMissing: result.SessionRolloutMissing,
 			retiredSessionID:      result.RetiredSessionID,
 		}); err != nil {
@@ -7006,7 +7140,7 @@ func (d *Daemon) sendTerminalTaskReport(ctx context.Context, report terminalTask
 				"error": protocol.LauncherUnavailableDetail, "failure_reason": "runtime_offline", "launcher_claim": report.launcherClaim,
 			}, nil, schedule)
 		}
-		return d.client.failTaskWithRetrySchedule(ctx, report.taskID, report.errorMessage, report.sessionID, report.workDir, report.branchName, report.failureReason, report.sessionRolloutMissing, report.retiredSessionID, report.durableWorkDir, report.overloadWithoutOutput, schedule)
+		return d.client.failTaskWithRetrySchedule(ctx, report, schedule)
 	default:
 		return fmt.Errorf("unsupported terminal task report kind %d", report.kind)
 	}
@@ -7029,6 +7163,9 @@ func gcMetaForTask(task Task) (execenv.GCMeta, bool) {
 	case task.AutopilotRunID != "":
 		meta.Kind = execenv.GCKindAutopilotRun
 		meta.AutopilotRunID = task.AutopilotRunID
+	case task.DocID != "":
+		meta.Kind = execenv.GCKindDoc
+		meta.DocID = task.DocID
 	case task.IssueID != "":
 		meta.Kind = execenv.GCKindIssue
 		meta.IssueID = task.IssueID
@@ -7154,13 +7291,24 @@ func providerNeedsInlineSystemPrompt(provider string) bool {
 // Requiring the prior cwd as well would discard reachable history whenever a
 // local_directory task gets a new worktree (#9062). An empty or unavailable
 // store must still drop the resume, even when the cwd matches (#6806).
+// Antigravity keeps every conversation under its global app data directory
+// (<app data dir>/brain/<conversation id>), so the session id itself remains
+// loadable after a worktree change (#11316). Its command runner does not:
+// run_command stays bound to the conversation's original workspace, and
+// neither process cwd nor --add-dir re-anchors it. Resuming in a replacement
+// worktree then fails with "no such directory" for the finalized prior path
+// (#12153). The gate therefore requires the same existing directory; the
+// usual continuity notice covers a dropped resume. If agy cannot load a
+// same-cwd id after all, the run reports no session and the fresh-session
+// retry covers it.
 // Codex also has a conversation-scoped store for local_directory tasks. A
 // continued worktree may use a new cwd while retaining its branch and rollout.
 // Managed Codex tasks still require the same existing directory.
-// Claude is cwd-keyed and has no conversation-scoped store, but a continued
-// worktree can bring the prior transcript with it: when the transcript has
-// been migrated into this run's encoded projects directory (#9731), the same
-// relaxed rule applies. Everywhere else Claude keeps the strict rule.
+// Claude and native Qoder are cwd-keyed and have no conversation-scoped store,
+// but a continued worktree can bring the prior transcript with it: when
+// migrateWorktreeTranscript has put it into this run's encoded projects
+// directory (#9731, #11816), the same relaxed rule applies. Everywhere else
+// they keep the strict rule.
 // sameExistingDir reports whether two paths name the same existing directory.
 // False when either cannot be stat'd, which is the safe answer for cwd-keyed
 // providers: an absent prior workdir means there is nothing to resume from.
@@ -7187,14 +7335,28 @@ func codexWorktreeResumeEligible(env *execenv.Environment, store string) bool {
 	return env != nil && env.LocalWorktree != nil && env.LocalWorktree.Continued && env.CodexHome != "" && store != ""
 }
 
-// encodeClaudeCwd mirrors Claude Code's on-disk projects directory naming: it
-// flattens the task's cwd by replacing every non-alphanumeric character with a
-// dash, so /home/u/repo resolves to ~/.claude/projects/-home-u-repo. The
-// mapping is lossy (two cwds can flatten to the same name), which is fine —
-// the CLI resolves sessions through the same mapping.
+// piWorktreeResumeEligible permits the backend to move a native Pi session's
+// recorded cwd to this conversation's prepared worktree. The server's session
+// policy has already selected the prior session; unlike Codex, Pi's history is
+// in an independent file and does not require a branch to find its conversation.
+func piWorktreeResumeEligible(provider string, builtin bool, env *execenv.Environment, sessionID string, taskCtx execenv.TaskContextForEnv) bool {
+	if provider != "pi" || !builtin || env == nil || env.LocalWorktree == nil ||
+		(taskCtx.IssueID == "" && taskCtx.ChatSessionID == "") || !agent.IsManagedPiSessionPath(sessionID) {
+		return false
+	}
+	cwd, hasHeader := piSessionRecordedCwd(sessionID)
+	return hasHeader && cwd != ""
+}
+
+// encodeTranscriptCwd mirrors the projects directory naming Claude Code and
+// Qoder share: it flattens the task's cwd by replacing every non-alphanumeric
+// character with a dash, so /home/u/repo resolves to
+// <config-dir>/projects/-home-u-repo. The mapping is lossy (two cwds can
+// flatten to the same name), which is fine — the CLI resolves sessions
+// through the same mapping.
 // Long-path truncation/hashing and Windows drive-letter normalization are not
 // modeled here; paths requiring them may fall back to a fresh session.
-func encodeClaudeCwd(cwd string) string {
+func encodeTranscriptCwd(cwd string) string {
 	return strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
 			return r
@@ -7203,59 +7365,103 @@ func encodeClaudeCwd(cwd string) string {
 	}, cwd)
 }
 
-// migrateClaudeWorktreeTranscript copies the prior session's transcript into
-// this run's encoded projects directory so Claude Code can resolve it from the
-// continued worktree's new cwd (#9731). Claude Code looks sessions up under
-// <config-dir>/projects/<encoded-cwd>/ and only falls back to a global search
-// when the local directory misses; copying the transcript in makes the resume
-// take the primary path instead of depending on that fallback. Idempotent: a
-// transcript already present from an earlier migration is left as-is. Reports
-// whether this run's directory now holds the transcript — anything else
-// (changed cwd outside a continued worktree, missing source, unwritable
-// destination) reports false and the gate keeps the strict same-directory
-// rule. The copy left behind in the prior task's directory is orphaned until
-// the operator or a future GC pass reclaims it.
-func migrateClaudeWorktreeTranscript(env *execenv.Environment, sessionID, envWorkDir, priorWorkDir string, childEnv map[string]string, taskLog *slog.Logger) bool {
+// cwdTranscriptStore locates a CLI's cwd-keyed session transcripts at
+// <configDir(cwd)>/projects/<encodeTranscriptCwd(cwd)>/<session id>.jsonl.
+// The config directory is resolved per cwd because a relative override
+// resolves against each worktree.
+type cwdTranscriptStore struct {
+	provider  string
+	configDir func(cwd string) (string, error)
+}
+
+// worktreeTranscriptStore reports where a provider keeps cwd-keyed
+// transcripts that a continued worktree can carry over. Claude Code (#9731)
+// and the built-in Qoder CLI (#11816) qualify; Qoder CN and custom Qoder
+// commands are not known to share that layout and keep the strict rule.
+// childEnv and customArgs must be what the CLI will launch with, so the
+// migration and the CLI agree on the config directory.
+func worktreeTranscriptStore(provider string, builtin bool, childEnv map[string]string, customArgs []string) (cwdTranscriptStore, bool) {
+	switch {
+	case provider == "claude":
+		return cwdTranscriptStore{provider: provider, configDir: func(cwd string) (string, error) {
+			return agent.ClaudeConfigDir(childEnv, cwd)
+		}}, true
+	case provider == "qoder" && builtin:
+		return cwdTranscriptStore{provider: provider, configDir: func(cwd string) (string, error) {
+			return agent.QoderConfigDir(childEnv, customArgs, cwd)
+		}}, true
+	default:
+		return cwdTranscriptStore{}, false
+	}
+}
+
+// migrateWorktreeTranscript copies the prior session's transcript into this
+// run's encoded projects directory so the CLI can resolve it from the
+// continued worktree's new cwd. Claude Code would otherwise depend on a global
+// search fallback, and Qoder has none.
+//
+// It reports whether this run's directory now holds a non-empty transcript.
+// Anything else — changed cwd outside a continued worktree, a missing or empty
+// source, an unwritable destination — reports false and the gate keeps the
+// strict same-directory rule, which starts a fresh session with the
+// continuity notice rather than resuming an empty conversation. An existing
+// destination is never overwritten: a non-empty one comes from an earlier
+// migration and is reused, an empty one is left alone and reported false.
+// The copy is staged in a temporary file and renamed into place, so an
+// interrupted migration cannot leave a truncated transcript that a later run
+// would resume. The copy left behind in the prior task's directory is orphaned
+// until the operator or a future GC pass reclaims it.
+func migrateWorktreeTranscript(store cwdTranscriptStore, env *execenv.Environment, sessionID, envWorkDir, priorWorkDir string, taskLog *slog.Logger) bool {
 	if env == nil || env.LocalWorktree == nil || !env.LocalWorktree.Continued {
 		return false
 	}
-	if sessionID == "" || priorWorkDir == "" || envWorkDir == "" || priorWorkDir == envWorkDir {
+	// The same directory needs no migration; the gate's strict rule resumes it.
+	if sessionID == "" || priorWorkDir == "" || envWorkDir == "" || sameExistingDir(priorWorkDir, envWorkDir) {
 		return false
 	}
 	if sessionID == "." || sessionID == ".." || strings.ContainsAny(sessionID, "/\\:\x00") {
-		taskLog.Debug("claude: invalid session id for transcript migration")
+		taskLog.Debug(store.provider + ": invalid session id for transcript migration")
 		return false
 	}
-	priorConfigDir, err := agent.ClaudeConfigDir(childEnv, priorWorkDir)
+	priorConfigDir, err := store.configDir(priorWorkDir)
 	if err != nil {
-		taskLog.Debug("claude: cannot resolve prior transcript config directory", "error", err)
+		taskLog.Debug(store.provider+": cannot resolve prior transcript config directory", "error", err)
 		return false
 	}
-	configDir, err := agent.ClaudeConfigDir(childEnv, envWorkDir)
+	configDir, err := store.configDir(envWorkDir)
 	if err != nil {
-		taskLog.Debug("claude: cannot resolve transcript config directory", "error", err)
+		taskLog.Debug(store.provider+": cannot resolve transcript config directory", "error", err)
 		return false
 	}
-	src := filepath.Join(priorConfigDir, "projects", encodeClaudeCwd(priorWorkDir), sessionID+".jsonl")
-	dstDir := filepath.Join(configDir, "projects", encodeClaudeCwd(envWorkDir))
+	src := filepath.Join(priorConfigDir, "projects", encodeTranscriptCwd(priorWorkDir), sessionID+".jsonl")
+	dstDir := filepath.Join(configDir, "projects", encodeTranscriptCwd(envWorkDir))
 	dst := filepath.Join(dstDir, sessionID+".jsonl")
-	if info, err := os.Stat(dst); err == nil && info.Mode().IsRegular() {
-		return true
+	if info, err := os.Stat(dst); err == nil {
+		if info.Mode().IsRegular() && info.Size() > 0 {
+			return true
+		}
+		taskLog.Debug(store.provider+": existing transcript is empty or not a regular file", "path", dst)
+		return false
 	}
-	data, err := os.ReadFile(src)
+	in, err := os.Open(src)
 	if err != nil {
-		taskLog.Debug("claude: cannot read prior session transcript", "path", src, "error", err)
+		taskLog.Debug(store.provider+": cannot read prior session transcript", "path", src, "error", err)
+		return false
+	}
+	defer in.Close()
+	if info, err := in.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		taskLog.Debug(store.provider+": prior session transcript is empty or unreadable", "path", src, "error", err)
 		return false
 	}
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
-		taskLog.Debug("claude: cannot create transcript directory", "path", dstDir, "error", err)
+		taskLog.Debug(store.provider+": cannot create transcript directory", "path", dstDir, "error", err)
 		return false
 	}
-	if err := os.WriteFile(dst, data, 0o600); err != nil {
-		taskLog.Debug("claude: cannot write migrated transcript", "path", dst, "error", err)
+	if err := copyFileAtomically(dst, in); err != nil {
+		taskLog.Debug(store.provider+": cannot write migrated transcript", "path", dst, "error", err)
 		return false
 	}
-	taskLog.Info("claude: migrated prior session transcript into the continued worktree cwd",
+	taskLog.Info(store.provider+": migrated prior session transcript into the continued worktree cwd",
 		"session_id", sessionID,
 		"prior_workdir", priorWorkDir,
 		"workdir", envWorkDir,
@@ -7263,15 +7469,41 @@ func migrateClaudeWorktreeTranscript(env *execenv.Environment, sessionID, envWor
 	return true
 }
 
-func gateResumeToReachableSession(task *Task, taskCtx *execenv.TaskContextForEnv, provider, envWorkDir string, sessionHomeReachable, refusesMissingSessionCwd, codexWorktreeResumeEligible, claudeResumeReady bool, taskLog *slog.Logger) bool {
+// copyFileAtomically streams r into a 0600 temporary file beside dst and
+// renames it into place once it is fully written and synced, so dst is either
+// absent or complete.
+func copyFileAtomically(dst string, r io.Reader) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := io.Copy(tmp, r); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), dst)
+}
+
+func gateResumeToReachableSession(task *Task, taskCtx *execenv.TaskContextForEnv, provider, envWorkDir string, sessionHomeReachable, refusesMissingSessionCwd, codexWorktreeResumeEligible, transcriptMigrated bool, taskLog *slog.Logger) bool {
 	var reachable bool
 	if providerUsesPiSessionFile(provider) {
 		reachable = piSessionResumable(task.PriorSessionID, refusesMissingSessionCwd)
 	} else if provider == "hermes" {
 		reachable = sessionHomeReachable
+	} else if provider == "antigravity" {
+		// Session metadata is global, but tools keep the original workspace.
+		reachable = sessionHomeReachable && sameExistingDir(envWorkDir, task.PriorWorkDir)
 	} else if provider == "codex" && codexWorktreeResumeEligible {
 		reachable = sessionHomeReachable
-	} else if provider == "claude" && claudeResumeReady {
+	} else if transcriptMigrated {
 		reachable = sessionHomeReachable
 	} else {
 		// Compare the directories, not the spelling. Reuse runs in the canonical
@@ -7397,8 +7629,8 @@ func piSessionFilePresent(sessionID string) bool {
 // Note this says nothing about WHICH directory the resumed run will use. Pi
 // adopts the recorded cwd, so a session whose recorded cwd still exists but is
 // not this task's workdir resumes into the older directory. That is a separate
-// defect with a separate fix; this predicate deliberately keeps the existing
-// behaviour there rather than widening a crash fix into a semantic change.
+// case handled by managed worktree relocation before launching native Pi.
+// Other session sources retain this existence-only predicate.
 func piSessionCwdPresent(sessionID string) bool {
 	cwd, ok := piSessionRecordedCwd(sessionID)
 	if !ok || cwd == "" {
@@ -7527,7 +7759,7 @@ func shouldReusePriorWorkdir(task Task, localAssignment *localDirectoryAssignmen
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] != "workdir" {
 		return "", false
 	}
-	if task.AgentID == "" || (task.IssueID == "" && task.ChatSessionID == "") {
+	if task.AgentID == "" || (task.IssueID == "" && task.ChatSessionID == "" && task.DocID == "") {
 		return "", false
 	}
 	// Managed-env provenance is written only for non-local resumable envs, so
@@ -7549,6 +7781,7 @@ func shouldReusePriorWorkdir(task Task, localAssignment *localDirectoryAssignmen
 		AgentID       string `json:"agent_id"`
 		IssueID       string `json:"issue_id"`
 		ChatSessionID string `json:"chat_session_id"`
+		DocID         string `json:"doc_id"`
 	}
 	if json.Unmarshal(data, &marker) != nil {
 		return "", false
@@ -7558,6 +7791,12 @@ func shouldReusePriorWorkdir(task Task, localAssignment *localDirectoryAssignmen
 	}
 	if task.IssueID != "" {
 		if prov.IssueID != task.IssueID || marker.IssueID != task.IssueID {
+			return "", false
+		}
+		return workdir, true
+	}
+	if task.DocID != "" {
+		if prov.DocID != task.DocID || marker.DocID != task.DocID {
 			return "", false
 		}
 		return workdir, true
@@ -8489,11 +8728,14 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if !ok {
 		return TaskResult{}, fmt.Errorf("no agent configured for provider %q", provider)
 	}
-	// Fork: pick the subscription account before anything reads the resume
-	// pointer, so a task moving accounts builds a cold prompt (account_pool_fork.go).
-	if task.RequireSameSession && usesCustomProfileCommand {
+	// Only custom OpenCode has a pinned recovery transport that proves session
+	// identity before prompt delivery. Other custom commands may check identity
+	// only after reading the prompt or executing tools, so they remain refused.
+	if task.RequireSameSession && usesCustomProfileCommand && provider != "opencode" {
 		return TaskResult{}, errors.New("automatic recovery cannot verify same-session resume with a custom runtime command")
 	}
+	// Fork: pick the subscription account before anything reads the resume
+	// pointer, so a task moving accounts builds a cold prompt (account_pool_fork.go).
 	taskAccount := d.selectTaskAccount(provider, &task, usesCustomProfileCommand, taskLog)
 	if task.RequireSameSession && task.PriorSessionID == "" {
 		return TaskResult{}, errors.New("automatic recovery cannot use the original session's account")
@@ -8505,7 +8747,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	defer taskAccount.persist()
 
 	stopPrepareLease := d.startTaskPrepareLeaseExtender(prepareCtx, task, taskLog)
-	defer stopPrepareLease()
+	defer func() {
+		stopPrepareLease()
+	}()
 
 	if err := d.ensureTaskSkillBundles(prepareCtx, &task); err != nil {
 		return TaskResult{}, err
@@ -8547,8 +8791,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		ProjectArchived:                  task.ProjectArchived,
 		ProjectResources:                 convertProjectResourcesForEnv(task.ProjectResources),
 		ChatSessionID:                    task.ChatSessionID,
+		DocID:                            task.DocID,
 		ChatChannelType:                  task.ChatChannelType,
 		ChatChannelDeliversFiles:         task.ChatChannelDeliversFiles,
+		DocsEnabled:                      task.DocsEnabled,
 		AutopilotRunID:                   task.AutopilotRunID,
 		AutopilotID:                      task.AutopilotID,
 		AutopilotTitle:                   task.AutopilotTitle,
@@ -8567,6 +8813,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		IssueStatuses:                    convertIssueStatusesForEnv(task.IssueStatuses),
 		IssueStatusesOmitted:             task.IssueStatusesOmitted,
 		HasProjectWorkflow:               taskHasProjectWorkflow(task),
+		ProjectWorkflowStatusMap:         taskHasProjectWorkflow(task) && task.ProjectWorkflow.StatusMap,
 		ConnectedApps:                    task.ConnectedApps,
 	}
 
@@ -8719,7 +8966,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if task.Agent != nil {
 		agentMcpConfig = task.Agent.McpConfig
 		effectiveMcpConfig = agentMcpConfig
-		if merged, mergeErr := mergeRuntimeAndAgentMcpConfig(provider, agentMcpConfig); mergeErr != nil {
+		if merged, mergeErr := mergeRuntimeAndAgentMcpConfig(provider, resolvedVersion, agentMcpConfig); mergeErr != nil {
 			taskLog.Warn("mcp_config: runtime merge failed; using agent configuration only",
 				"provider", provider,
 				"error", mergeErr,
@@ -8953,6 +9200,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			Task:                  taskCtx,
 		}
 		if localAssignment.UsesWorktree() {
+			if err := prepareCtx.Err(); err != nil {
+				return TaskResult{}, err
+			}
 			prepParams.LocalWorktree = &execenv.LocalWorktreeParams{LocalPath: localAssignment.AbsPath}
 			// Take the per-path mutex for the snapshot alone, then hand it
 			// straight back — long enough to read a consistent tree, short
@@ -8965,54 +9215,115 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			// Snapshotting underneath a running in_place task would capture a
 			// half-written tree plus that task's in-flight sidecars.
 			//
-			// The wait gets the same visibility plumbing as the in-place
-			// acquire in acquireLocalDirectoryLockIfNeeded, because the holder
-			// can be an in-place task that runs for hours: without the status
-			// update the user sees a bare "preparing" with no hint the task is
-			// queued behind the directory, and without the poller a task the
-			// user cancels keeps its daemon slot pinned until the prepare
-			// timeout — the run-phase cancellation watcher only starts after
-			// launch. The prepare-lease extender is already running for this
-			// whole phase, so only status, accounting, and cancellation are
-			// mirrored here.
-			waitCtx, waitCancel := context.WithCancel(prepareCtx)
-			defer waitCancel()
-			pollInterval := d.cancelPollInterval
-			if pollInterval == 0 {
-				pollInterval = 5 * time.Second
-			}
-			// LocalPathLocker invokes onWait synchronously, in this goroutine,
-			// at most once per Acquire — see the in-place call site.
-			waitCounted := false
-			release, lockErr := d.localPathLocks.Acquire(waitCtx, localAssignment.RealPath, task.ID, func(holder string) {
+			// Because an in_place holder can run for tens of minutes, waiting
+			// inside prepareCtx would fail the worktree task at
+			// taskPrepareTimeout (5m) and burn its retries while holding an
+			// execution slot. Park outside prepareCtx instead: disarm the
+			// pre-wait prepare deadline on contention, release the execution
+			// slot while parked, keep the server-side prepare lease alive only
+			// while parked, and start a fresh prepare deadline and lease
+			// extender once the snapshot lock and execution slot are held.
+			//
+			// Cancellation reuses ctx directly — handleTask already runs
+			// watchTaskCancellation on runCtx before invoking runTask, so
+			// starting a second watcher here would keep polling alongside it
+			// and race on server-side cancellation.
+			slotLease := taskSlotLeaseFromContext(ctx)
+			var (
+				waitCounted   bool
+				stopWaitLease func()
+				release       func()
+				lockErr       error
+			)
+			defer func() {
+				if stopWaitLease != nil {
+					stopWaitLease()
+				}
+			}()
+			onWait := func(holder string) {
+				// Retrying the path after capacity becomes available can
+				// contend again. Keep one wait lifecycle while returning the
+				// slot on every conflict.
+				if waitCounted {
+					if slotLease != nil {
+						slotLease.release()
+					}
+					return
+				}
+				// Extend the prepare lease for the parked wait before disarming
+				// the pre-wait prepare deadline so there is no gap in lease
+				// renewal while parked, while ordinary unparked prepare steps
+				// still stop renewing at taskPrepareTimeout.
+				stopWaitLease = d.startTaskPrepareLeaseExtender(ctx, task, taskLog)
+				cancelPrepare()
+				stopPrepareLease()
 				d.resourceWaitTasks.Add(1)
 				waitCounted = true
+				if slotLease != nil {
+					slotLease.release()
+				}
 				reason := fmt.Sprintf("local_directory %s", localAssignment.AbsPath)
 				if holder != "" {
 					reason = fmt.Sprintf("%s (held by task %s)", reason, shortID(holder))
 				}
 				taskLog.Info("local_directory: worktree snapshot waiting for holder",
 					"holder", holder)
-				if waitErr := d.client.MarkTaskWaitingLocalDirectory(waitCtx, task.ID, reason); waitErr != nil {
+				if waitErr := d.client.MarkTaskWaitingLocalDirectory(ctx, task.ID, reason); waitErr != nil {
 					// Non-fatal: the wait still happens, the UI just won't
 					// show the explicit "waiting" badge.
 					taskLog.Warn("local_directory: mark waiting status failed", "error", waitErr)
 				}
-				cancelled := d.watchTaskCancellation(waitCtx, task.ID, pollInterval, taskLog)
-				go func() {
-					select {
-					case <-cancelled:
-						waitCancel()
-					case <-waitCtx.Done():
-					}
-				}()
-			})
+			}
+			for {
+				release, lockErr = d.localPathLocks.Acquire(ctx, localAssignment.RealPath, task.ID, onWait)
+				if lockErr != nil {
+					break
+				}
+				if slotLease == nil {
+					break
+				}
+				acquired, acquireErr := slotLease.tryAcquire(ctx)
+				if acquireErr != nil {
+					release()
+					release = nil
+					lockErr = acquireErr
+					break
+				}
+				if acquired {
+					slot = slotLease.index
+					break
+				}
+				// Never hold the path lock while blocking on execution capacity.
+				release()
+				release = nil
+				taskLog.Debug("local_directory: worktree snapshot waiting for execution capacity")
+				if lockErr = slotLease.acquire(ctx); lockErr != nil {
+					break
+				}
+			}
 			if waitCounted {
 				d.resourceWaitTasks.Add(-1)
 			}
 			if lockErr != nil {
+				if stopWaitLease != nil {
+					stopWaitLease()
+				}
 				return TaskResult{}, fmt.Errorf("local_directory worktree: wait for a consistent snapshot of %s: %w",
 					localAssignment.AbsPath, lockErr)
+			}
+			if waitCounted {
+				// Start a fresh prepare budget and prepare-scoped lease
+				// extender now that the snapshot lock and execution capacity
+				// are actually held, then stop the parked-wait lease extender.
+				var freshCancel context.CancelFunc
+				prepareCtx, freshCancel = context.WithTimeoutCause(ctx, prepareTimeout, errTaskPrepareTimeout)
+				defer freshCancel()
+				cancelPrepare = freshCancel
+				stopPrepareLease = d.startTaskPrepareLeaseExtender(prepareCtx, task, taskLog)
+				if stopWaitLease != nil {
+					stopWaitLease()
+					stopWaitLease = nil
+				}
 			}
 			env, err = d.prepareExecutionEnvironment(prepareCtx, prepParams)
 			release()
@@ -9201,10 +9512,32 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if provider == "museapp" {
 		taskCapabilities = append(taskCapabilities, protocol.DaemonCapabilityMuseAppProcessCleanupV1)
 	}
-	var cursorHookCommand []string
+	var supplementHookCommand []string
 	supplementSupported := agent.SupportsTaskSupplement(provider, resolvedVersion) && (task.IssueID != "" || task.ChatSessionID != "")
-	if supplementSupported && provider == "cursor" {
-		cursorHookCommand, supplementSupported = cursorSupplementHookCommand(env)
+	if supplementSupported {
+		switch provider {
+		case "hermes":
+			// The version floor describes Hermes Agent. Other CLIs speaking
+			// the Hermes protocol family, such as jcode, have no `/steer`.
+			supplementSupported = !usesCustomProfileCommand
+		case "cursor":
+			supplementHookCommand, supplementSupported = cursorSupplementHookCommand(env)
+		case "antigravity":
+			supplementHookCommand, supplementSupported = antigravitySupplementHookCommand(env)
+		}
+	}
+	localWorktreeHooksFile := localWorktreeSupplementHooksFile(provider, env, supplementHookCommand)
+	if localWorktreeHooksFile != "" {
+		// Registered after the Finalize defer, so LIFO removes the hooks file
+		// before Finalize commits. A failure aborts the delivery like a failed
+		// sidecar cleanup does.
+		defer func() {
+			if err := removeLocalWorktreeSupplementHooks(env.WorkDir, localWorktreeHooksFile); err != nil {
+				d.logger.Warn("execenv: remove steering hooks file failed", "error", err)
+				env.LocalWorktree.AbortWithReason(fmt.Errorf(
+					"could not remove the steering hooks file from the worktree before committing: %w", err))
+			}
+		}()
 	}
 	if supplementSupported {
 		taskCapabilities = append(taskCapabilities, protocol.DaemonCapabilityTaskSupplementV1)
@@ -9225,25 +9558,41 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	stopPrepareLease()
 	prepareComplete = true
 	cancelPrepare()
-	_ = d.client.ReportProgress(ctx, task.ID, fmt.Sprintf("Launching %s", provider), 1, 2)
+	// Run best-effort pre-launch progress and context-receipt HTTP reports off
+	// the critical launch path so the provider process starts immediately
+	// without waiting for two synchronous API round trips (~1-1.5s). Wait for
+	// them to drain before runTask returns so they never outlive the task.
+	var preLaunchWG sync.WaitGroup
+	defer preLaunchWG.Wait()
+	preLaunchWG.Add(1)
+	go func(reqCtx context.Context) {
+		defer preLaunchWG.Done()
+		progressCtx, progressCancel := context.WithTimeout(reqCtx, 5*time.Second)
+		defer progressCancel()
+		_ = d.client.ReportProgress(progressCtx, task.ID, fmt.Sprintf("Launching %s", provider), 1, 2)
+	}(ctx)
 
 	taskCtx = execenv.ApplyPreparedSkillNames(taskCtx, env.PreparedSkillNames)
 	// usesCustomProfileCommand is the same provenance the backend receives as
 	// agent.Config.BuiltinRuntime: it separates the provider's own discovered
 	// binary from an arbitrary command speaking its protocol. Reused here so
 	// the gate and the backend cannot disagree about which one is running.
-	// Claude's config lookup needs only the inherited environment plus allowed
-	// custom_env; taskMulticaEnvironment below does not override its config or
-	// home variables. Apply the same blocklist as the eventual child env.
-	claudeResumeReady := provider == "claude" && migrateClaudeWorktreeTranscript(
-		env, task.PriorSessionID, env.WorkDir, task.PriorWorkDir, taskAccount.claudeLookupEnv(sanitizeAgentEnv(agentEnvOverrides)), taskLog,
-	)
+	// The transcript config lookup needs only the inherited environment plus
+	// allowed custom_env (and Qoder's custom_args, plus the pooled Claude
+	// account's CLAUDE_CONFIG_DIR); taskMulticaEnvironment below does not
+	// override config or home variables. Apply the same blocklist as the
+	// eventual child env.
+	transcriptMigrated := false
+	if store, ok := worktreeTranscriptStore(provider, !usesCustomProfileCommand, taskAccount.claudeLookupEnv(sanitizeAgentEnv(agentEnvOverrides)), agentCustomArgs); ok {
+		transcriptMigrated = migrateWorktreeTranscript(store, env, task.PriorSessionID, env.WorkDir, task.PriorWorkDir, taskLog)
+	}
+	piResumeRelocation := piWorktreeResumeEligible(provider, !usesCustomProfileCommand, env, task.PriorSessionID, taskCtx)
 	resumeReachable := gateResumeToReachableSession(
 		&task, &taskCtx, provider, env.WorkDir,
 		sessionHomeReachable(provider, env, envReused),
-		providerRefusesMissingSessionCwd(provider, !usesCustomProfileCommand),
+		providerRefusesMissingSessionCwd(provider, !usesCustomProfileCommand) && !piResumeRelocation,
 		provider == "codex" && codexWorktreeResumeEligible(env, execenv.CodexSessionStorePath(d.cfg.Profile, taskCtx)),
-		claudeResumeReady,
+		transcriptMigrated,
 		taskLog,
 	)
 	// A reachable workdir or continued local worktree is not sufficient for a
@@ -9264,6 +9613,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	runtimeBrief, err := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx)
 	runtimeBriefWritten := err == nil
 	if err != nil {
+		if execenv.RuntimeBriefInRuleFiles(provider) {
+			return TaskResult{}, fmt.Errorf("write runtime brief rule files: %w", err)
+		}
 		d.logger.Warn("execenv: inject runtime config failed (non-fatal)", "error", err)
 	}
 	if env.LocalWorktree != nil {
@@ -9389,6 +9741,21 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if err := taskAccount.applyEnv(agentEnv, env.CodexHome); err != nil {
 		return TaskResult{}, err
 	}
+	// In the user's repository, keep the runtime brief's rule files and the
+	// steering hooks file out of the agent's own `git add -A`. After custom
+	// env, which may carry its own GIT_CONFIG_* entries.
+	var agentGitExcludes []string
+	if execenv.RuntimeBriefInRuleFiles(provider) && (env.LocalDirectory || env.LocalWorktree != nil) {
+		agentGitExcludes = append(agentGitExcludes, execenv.AntigravityRuleFilesGitExcludePattern)
+	}
+	if localWorktreeHooksFile != "" {
+		agentGitExcludes = append(agentGitExcludes, "/"+localWorktreeHooksFile)
+	}
+	if len(agentGitExcludes) > 0 {
+		if err := execenv.ExcludeRuntimeFilesFromGit(agentEnv, env.WorkDir, env.RootDir, agentGitExcludes...); err != nil {
+			return TaskResult{}, fmt.Errorf("exclude runtime files from git: %w", err)
+		}
+	}
 	if provider == "reasonix" {
 		reasonixStateHome, err := prepareReasonixTaskStateHome(d.cfg.Profile, task.RuntimeID, task.AgentID)
 		if err != nil {
@@ -9404,7 +9771,19 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		agentEnv["MULTICA_DSH_SESSION_ROOT"] = dshSessionRoot
 		agentEnv["DSH_TELEMETRY_DISABLED"] = "1"
 	}
-	if err := configureCodexTaskShellEnvironment(provider, env.CodexHome, os.Environ(), agentEnv, agentCustomEnv, d.logger); err != nil {
+	taskWarmPool := selectTaskWarmPool(d.warmPool, usesCustomProfileCommand, env.LocalWorktree != nil)
+	codexShellEnv := agentEnv
+	if provider == "codex" && taskWarmPool != nil {
+		// Ensure Codex's managed shell_environment_policy allowlist permits
+		// MULTICA_TASK_ENV_FILE so warm pooled sessions can deliver fresh
+		// per-turn credentials to `multica` CLI subprocesses.
+		codexShellEnv = make(map[string]string, len(agentEnv)+1)
+		for k, v := range agentEnv {
+			codexShellEnv[k] = v
+		}
+		codexShellEnv[agent.TaskEnvFileEnv] = "1"
+	}
+	if err := configureCodexTaskShellEnvironment(provider, env.CodexHome, os.Environ(), codexShellEnv, agentCustomEnv, d.logger); err != nil {
 		return TaskResult{}, err
 	}
 	// The overlay is authoritative once built, so nothing on the command line
@@ -9438,6 +9817,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		DaemonVersion:  d.cfg.CLIVersion,
 		CodexVersion:   codexVersion,
 		BuiltinRuntime: !usesCustomProfileCommand,
+		WarmPool:       taskWarmPool,
 	}
 	if hermesOverlayActive {
 		// Retire an owner left by a crashed/interrupted daemon before it can
@@ -9552,7 +9932,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	execOpts := agent.ExecOptions{
 		SkillInvocation:            skillInvocation,
 		EnableTaskSupplement:       taskSupplementNegotiated,
-		CursorHookCommand:          cursorHookCommand,
+		SupplementHookCommand:      supplementHookCommand,
 		Cwd:                        env.WorkDir,
 		PiSkillPaths:               env.PiSkillPaths,
 		Model:                      model,
@@ -9567,6 +9947,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		ResumeSessionID:            task.PriorSessionID,
 		RequireCursorResume:        task.RequireCursorResume,
 		RequireSameSession:         task.RequireSameSession,
+		RelocatePiSessionCwd:       piResumeRelocation,
 		// Post-gate intent: PriorSessionID here already reflects the pre-flight
 		// resume gates (a dropped resume is surfaced via the prompt instead). If it
 		// survived to here, the backend must disclose the loss when the live
@@ -9592,6 +9973,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		OpenclawModelOverride:  openclawModelOverride,
 		ClaudeSettingsPath:     env.ClaudeSettingsPath,
 		QwenpawWorkspace:       env.QwenpawWorkspace,
+		WarmPoolBriefHash:      agent.HashWarmBrief(runtimeBrief),
 	}
 	if task.admission != nil {
 		execOpts.OpenCodeAttempt = task.admission.countAttempt
@@ -9666,7 +10048,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		"inline_system_prompt", execOpts.SystemPrompt != "",
 		"resume_session", execOpts.ResumeSessionID != "",
 		"timeout", execOpts.Timeout,
-		"idle_watchdog", execOpts.IdleWatchdogTimeout,
+		"idle_watchdog_override", execOpts.IdleWatchdogTimeout,
 	)
 
 	// MUL-9013: record what this run is being handed, before it starts, so a
@@ -9687,7 +10069,14 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		Skills:               env.SkillReceipts(provider, taskCtx.AgentSkills),
 		ExistingInstructions: execenv.ExistingRuntimeConfigContent(env.WorkDir, provider),
 	}
-	d.reportContextReceipt(ctx, task.ID, buildContextReceipt(receiptInput), taskLog)
+	initialReceipt := buildContextReceipt(receiptInput)
+	preLaunchWG.Add(1)
+	go func(reqCtx context.Context) {
+		defer preLaunchWG.Done()
+		receiptCtx, receiptCancel := context.WithTimeout(reqCtx, 5*time.Second)
+		defer receiptCancel()
+		d.reportContextReceipt(receiptCtx, task.ID, initialReceipt, taskLog)
+	}(ctx)
 
 	// Shared across the resume-retry below so the retry's transcript rows
 	// keep ascending seq values for the same task.
@@ -9715,6 +10104,8 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			pendingCursorLoginCheck = &check
 		}
 	}
+	stopCursorMcpAuthMirror := startCursorMcpAuthMirror(env.CursorMcpAuthMirror, cursorMcpAuthSyncInterval, taskLog)
+	defer stopCursorMcpAuthMirror()
 	outputObserver := &taskOutputObserver{}
 	if task.AutopilotObserveOverload && task.AutopilotRunID != "" {
 		outputObserver.autopilot = &autopilotOutputEvidence{}
@@ -9755,7 +10146,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// prepareColdRetry rebuilds a cold-session prompt, runtime brief and context
 	// receipt for a re-run that cannot resume the prior conversation; see the
 	// fresh-session retry below. resumeUnavailable adds the continuity notice.
-	prepareColdRetry := func(resumeUnavailable bool) string {
+	prepareColdRetry := func(resumeUnavailable bool) (string, error) {
+		if taskWarmPool != nil && task.PriorSessionID != "" {
+			taskWarmPool.Evict(provider, task.PriorSessionID)
+		}
 		execOpts.ResumeSessionID = ""
 		task.PriorSessionID = ""
 		if resumeUnavailable {
@@ -9765,6 +10159,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		taskCtx.PriorSessionResumed = false
 		runtimeBriefWritten = false
 		freshBrief, briefErr := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx)
+		if briefErr != nil && execenv.RuntimeBriefInRuleFiles(provider) {
+			return "", fmt.Errorf("rewrite runtime brief rule files for fresh retry: %w", briefErr)
+		}
 		if briefErr != nil {
 			taskLog.Warn("execenv: re-inject cold runtime config for fresh retry failed (non-fatal)", "error", briefErr)
 		} else {
@@ -9776,6 +10173,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		}
 		freshPrompt, freshSkills := buildRuntimePrompt(task, provider, env.SkillDirectories, promptOptions...)
 		execOpts.SkillInvocation = freshSkills
+		execOpts.WarmPoolBriefHash = agent.HashWarmBrief(runtimeBrief)
 
 		receiptInput.Prompt = freshPrompt
 		receiptInput.RuntimeBrief = freshBrief
@@ -9790,16 +10188,26 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		receiptInput.TaskCtx = taskCtx
 		receiptInput.Skills = env.SkillReceipts(provider, taskCtx.AgentSkills)
 		receiptInput.ExistingInstructions = execenv.ExistingRuntimeConfigContent(env.WorkDir, provider)
-		d.reportContextReceipt(ctx, task.ID, buildContextReceipt(receiptInput), taskLog)
-		return freshPrompt
+		retryReceipt := buildContextReceipt(receiptInput)
+		preLaunchWG.Add(1)
+		go func(reqCtx context.Context) {
+			defer preLaunchWG.Done()
+			receiptCtx, receiptCancel := context.WithTimeout(reqCtx, 5*time.Second)
+			defer receiptCancel()
+			d.reportContextReceipt(receiptCtx, task.ID, retryReceipt, taskLog)
+		}(ctx)
+		return freshPrompt, nil
 	}
 
+	// A later repair or fresh-session turn cannot certify the original prompt.
+	noToolCallsStarted := result.NoToolCallsStarted && tools == 0
 	lastAttempt := result
 	if task.RequireSameSession && result.Status == "failed" && result.ResumeRejected && !result.ResumeRejectedTransient {
 		retiredSessionID = task.PriorSessionID
 		result.SessionID = ""
 	}
 	if !task.RequireSameSession && !task.RequireCursorResume && shouldRetryWithFreshSession(result, task.PriorSessionID, tools, provider) {
+		noToolCallsStarted = false
 		firstResult := result
 		firstUsage := result.Usage
 		firstTools := tools
@@ -9826,7 +10234,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		//     paragraph twice.
 		// task and taskCtx are local (runTask takes task by value), so these
 		// mutations only affect the retry.
-		freshPrompt := prepareColdRetry(true)
+		freshPrompt, err := prepareColdRetry(true)
+		if err != nil {
+			return TaskResult{}, err
+		}
 
 		retryResult, retryTools, retryErr := d.executeAndDrain(ctx, backend, freshPrompt, withPriorTaskUsage(execOpts, firstUsage), taskLog, task.ID, env.CodexHome, &msgSeq)
 		if retryErr != nil {
@@ -9868,7 +10279,11 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			break
 		}
 		backend = switched
-		freshPrompt := prepareColdRetry(hadSession)
+		noToolCallsStarted = false
+		freshPrompt, err := prepareColdRetry(hadSession)
+		if err != nil {
+			return TaskResult{}, err
+		}
 		execOpts.OnRateLimits = taskAccount.observeRateLimits(observeRateLimits)
 		taskAccount.attempted = true
 		retryResult, retryTools, retryErr := d.executeAndDrain(ctx, backend, freshPrompt, withPriorTaskUsage(execOpts, firstUsage), taskLog, task.ID, env.CodexHome, &msgSeq)
@@ -9893,6 +10308,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}
 	phaseRecorder.Mark(taskPhaseTurnCompleted)
 
+	stopCursorMcpAuthMirror()
 	// Cursor records a server's OAuth challenge only after connecting to it, so
 	// an agent's first run can only learn about a missing login here.
 	if pendingCursorLoginCheck != nil {
@@ -10134,7 +10550,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			// fact.
 			failureReason = taskfailure.Classify(errMsg).String()
 		}
-		if provider == "codex" && strings.TrimSpace(errMsg) == taskfailure.CodexSafetyRefusalDiagnostic {
+		if taskfailure.IsCodexSafetyRefusal(provider, errMsg) {
 			failureReason = taskfailure.ReasonCodexSafetyRefusal.String()
 			retiredSessionID = result.SessionID
 			if retiredSessionID == "" {
@@ -10160,6 +10576,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			FailureReason: failureReason,
 			AutopilotOverloadWithoutOutput: result.AutopilotOverloadWithoutOutput &&
 				outputObserver.autopilot.confirmsOverload(errMsg, result.Output),
+			NoToolCallsStarted: noToolCallsStarted,
 		}, nil
 	}
 }
@@ -10382,7 +10799,8 @@ func reconcileFreshRetryResult(first agent.Result, firstUsage map[string]agent.T
 // freshSessionMayHelp reports whether restarting the conversation could
 // plausibly fix errText. It answers "is this failure about the session at
 // all?", so every reason with a defined non-session remedy — wait, back off,
-// top up, re-auth, fix the config, install the binary — is excluded. Those
+// top up, re-auth, fix the config, install the binary, change the request — is
+// excluded. Those
 // keep the session pointer so the platform's own retry can resume the
 // truncated conversation.
 //
@@ -10394,6 +10812,7 @@ func reconcileFreshRetryResult(first agent.Result, firstUsage map[string]agent.T
 func freshSessionMayHelp(errText string) bool {
 	switch taskfailure.Classify(errText) {
 	case taskfailure.ReasonAgentProviderNetwork,
+		taskfailure.ReasonAgentProviderContentFilter,
 		taskfailure.ReasonAgentProviderCapacityOrRateLimit,
 		taskfailure.ReasonAgentProviderQuotaLimit,
 		taskfailure.ReasonAgentProviderServerError,
@@ -10531,6 +10950,32 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 	// drain, leaving the subprocess running.
 	agentCtx, agentCancel := context.WithCancel(ctx)
 	defer agentCancel()
+	var processCleanupMu sync.Mutex
+	var processCleanupErr error
+	agentCtx = agent.WithRunProcessCleanupReporter(agentCtx, func(err error) {
+		processCleanupMu.Lock()
+		processCleanupErr = errors.Join(processCleanupErr, err)
+		processCleanupMu.Unlock()
+	})
+	processCleanupError := func() error {
+		processCleanupMu.Lock()
+		defer processCleanupMu.Unlock()
+		return processCleanupErr
+	}
+	withProcessCleanupResult := func(result agent.Result) agent.Result {
+		cleanupErr := agent.WaitForRunProcessCleanup(agentCtx, runProcessCleanupWaitBudget)
+		cleanupErr = errors.Join(cleanupErr, processCleanupError())
+		if cleanupErr != nil {
+			result.Status = "cleanup_unconfirmed"
+			detail := "run-owned process cleanup was not confirmed: " + cleanupErr.Error()
+			if result.Error != "" {
+				result.Error += "; " + detail
+			} else {
+				result.Error = detail
+			}
+		}
+		return result
+	}
 
 	outputObserver := taskOutputObserverFromContext(ctx)
 	var autopilotEvidence *autopilotOutputEvidence
@@ -10549,6 +10994,13 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 		// each backend (MUL-6164).
 		err = agent.ExplainExecError(err)
 		taskLog.Debug("backend execute returned error", "error", err)
+		cleanupErr := errors.Join(agent.WaitForRunProcessCleanup(agentCtx, runProcessCleanupWaitBudget), processCleanupError())
+		if cleanupErr != nil {
+			return agent.Result{
+				Status: "cleanup_unconfirmed",
+				Error:  "run-owned process cleanup was not confirmed: " + cleanupErr.Error(),
+			}, 0, nil
+		}
 		return agent.Result{}, 0, err
 	}
 	// This counter intentionally starts at the narrower provider-session
@@ -10652,6 +11104,7 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 	watchdogCtx, stopWatchdog := context.WithCancel(agentCtx)
 	defer stopWatchdog()
 	if idleWindow > 0 {
+		taskLog.Debug("idle watchdog armed", "window", idleWindow)
 		go d.runIdleWatchdog(watchdogCtx, idleWindow, d.cfg.AgentToolWatchdog, &lastActivityAt, watchdogToolCount, &idleWatchdogFired, &idleWatchdogThreshold, agentCancel, session.Messages, session.InterruptBackgroundTools, terminalObserved, taskLog)
 	}
 
@@ -10737,7 +11190,7 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 			}
 		}
 
-		ticker := time.NewTicker(500 * time.Millisecond)
+		ticker := time.NewTicker(taskMessageFlushInterval)
 		defer ticker.Stop()
 
 		done := make(chan struct{})
@@ -10988,7 +11441,7 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 			if !ok {
 				return agent.Result{}, false, false
 			}
-			return result, true, terminalObserved()
+			return withProcessCleanupResult(result), true, terminalObserved()
 		case <-timer.C:
 			if trigger == "idle_watchdog" {
 				taskLog.Warn("backend did not hand over a result within the budget; classifying by liveness",
@@ -11002,17 +11455,17 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 		}
 	}
 	cleanupUnconfirmed := func() (agent.Result, int32, error) {
-		return agent.Result{
+		return withProcessCleanupResult(agent.Result{
 			Status: "cleanup_unconfirmed",
 			Error:  "Runtime did not confirm process cleanup; background processes may still be running. Check them before manually rerunning this task.",
-		}, toolCount.Load(), nil
+		}), toolCount.Load(), nil
 	}
 
 	select {
 	case result, ok := <-session.Result:
 		stopWatchdog()
 		waitForDrain()
-		if !ok && session.CleanupRequired {
+		if !ok && (session.CleanupRequired || processCleanupError() != nil) {
 			return cleanupUnconfirmed()
 		}
 		// terminalObserved outranks a watchdog that fired anyway: if the backend
@@ -11029,7 +11482,7 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 				result.Error = idleWatchdogReason(time.Duration(idleWatchdogThreshold.Load()))
 			}
 		}
-		return result, toolCount.Load(), nil
+		return withProcessCleanupResult(result), toolCount.Load(), nil
 	case <-drainCtx.Done():
 		// The drain loop is exiting on this same Done signal; wait for its
 		// final flush so the timeout/watchdog/cancel terminals below cannot
@@ -11071,13 +11524,13 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 				}
 				return result, toolCount.Load(), nil
 			}
-			if session.CleanupRequired {
+			if session.CleanupRequired || processCleanupError() != nil {
 				return cleanupUnconfirmed()
 			}
-			return agent.Result{
+			return withProcessCleanupResult(agent.Result{
 				Status: "idle_watchdog",
 				Error:  idleWatchdogReason(time.Duration(idleWatchdogThreshold.Load())),
-			}, toolCount.Load(), nil
+			}), toolCount.Load(), nil
 		}
 		// Distinguish external cancellation (e.g. server-initiated cancel
 		// because the issue was reassigned, or the user invoked CancelTask)
@@ -11087,25 +11540,25 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 		if errors.Is(drainCtx.Err(), context.Canceled) {
 			if result, delivered, authoritative := awaitTerminalResult("upstream_context"); authoritative || (delivered && result.Status == "cleanup_unconfirmed") {
 				return result, toolCount.Load(), nil
-			} else if session.CleanupRequired && !delivered {
+			} else if (session.CleanupRequired || processCleanupError() != nil) && !delivered {
 				return cleanupUnconfirmed()
 			}
-			return agent.Result{
+			return withProcessCleanupResult(agent.Result{
 				Status: "cancelled",
 				Error:  "task cancelled by upstream context (server cancel or daemon shutdown)",
-			}, toolCount.Load(), nil
+			}), toolCount.Load(), nil
 		}
-		if session.CleanupRequired {
+		if session.CleanupRequired || processCleanupError() != nil {
 			agentCancel()
 			if result, delivered, _ := awaitTerminalResult("drain_timeout"); delivered {
 				return result, toolCount.Load(), nil
 			}
 			return cleanupUnconfirmed()
 		}
-		return agent.Result{
+		return withProcessCleanupResult(agent.Result{
 			Status: "timeout",
 			Error:  "agent did not produce result within drain timeout",
-		}, toolCount.Load(), nil
+		}), toolCount.Load(), nil
 	}
 }
 
@@ -11127,6 +11580,11 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 // channel wakes it immediately rather than at the next tick, so it adds
 // nothing to this ceiling.
 const terminalResultHandoffBudget = 30 * time.Second
+
+// Run-process owners wait through the longest runtime WaitDelay (10s) and the
+// bounded TERM/KILL cleanup (5s), with room for scheduling and pipe closure.
+// This stays below the daemon's 30s task-shutdown drain bound.
+const runProcessCleanupWaitBudget = 20 * time.Second
 
 // idleWatchdogReason formats the human-facing explanation surfaced on
 // idle_watchdog dispositions. Centralised so the result-arrival branch and the
@@ -11910,6 +12368,29 @@ func codexShellAuthorizedCustomEnvNames(customEnv map[string]string) []string {
 		names = append(names, key)
 	}
 	return names
+}
+
+// selectTaskWarmPool returns the daemon's warm session pool only for built-in
+// runtimes on durable workdirs. Custom runtime profile commands (wrappers,
+// version-pinned shims, sandbox launchers) always launch cold so startup
+// wrappers can read per-task variables such as MULTICA_TOKEN and
+// MULTICA_TASK_ID directly from the process environment.
+//
+// Worktree-mode local_directory tasks never pool either, and not only because
+// the reuse is impossible: every turn prepares a fresh env root, so the
+// worktree path in the warm fingerprint never matches a continuation turn and
+// the parked process would never be re-acquired anyway. What the parking does
+// do is keep the provider process alive — app-server and MCP subprocesses
+// included — with its working directory inside the worktree that Finalize is
+// about to remove. Unix tolerates removing a tree underneath a process;
+// Windows does not: the unlink of the process's cwd fails with a sharing
+// violation, `git worktree remove --force` errors out, the removal fallback
+// fails too, and the task is failed after its delivery already succeeded.
+func selectTaskWarmPool(pool *agent.WarmSessionPool, usesCustomProfileCommand, worktreeMode bool) *agent.WarmSessionPool {
+	if usesCustomProfileCommand || worktreeMode {
+		return nil
+	}
+	return pool
 }
 
 // configureCodexTaskShellEnvironment writes the managed shell policy only

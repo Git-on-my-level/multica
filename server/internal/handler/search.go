@@ -20,8 +20,10 @@ import (
 // depends on pg_bigm / pg_trgm GIN indexes (see migrations 032, 033, 036,
 // 137–142). SearchIssues instead deliberately uses a candidate-first plan that
 // scans each selected workspace's issues and comments once, avoiding repeated
-// global GIN/hashed-subplan work at the cost of giving up content-index
-// selectivity. Missing extensions or an unexpectedly large workspace can
+// global GIN/hashed-subplan work. Its single comment pass carries an indexable
+// LOWER(c.content) LIKE prefilter, which the fork's comment trigram index
+// (migration 9033) serves for selective queries; common tokens still scan the
+// workspace's comments. Missing extensions or an unexpectedly large workspace can
 // therefore still make either path slow enough that the frontend appears to
 // hang ("搜索卡死没有任何反应", MUL-4059).
 //
@@ -141,6 +143,15 @@ func runSearchQuery(
 		if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL work_mem = '%s'", workMem)); err != nil {
 			return fmt.Errorf("set search work_mem: %w", err)
 		}
+	}
+	// Search patterns are bind parameters and pgx caches prepared statements,
+	// so after five executions PostgreSQL may switch to a generic plan that
+	// guesses LIKE selectivity instead of reading the pattern. With a trigram
+	// index on LOWER(comment.content) that guess decides between an index scan
+	// and a sequential scan, so always plan with the real pattern; planning a
+	// search costs single-digit milliseconds.
+	if _, err := tx.Exec(ctx, "SET LOCAL plan_cache_mode = force_custom_plan"); err != nil {
+		return fmt.Errorf("set search plan_cache_mode: %w", err)
 	}
 	// The read-only mode is applied here rather than via TxOptions so we
 	// keep the txStarter interface signature (Begin only) intact. It's

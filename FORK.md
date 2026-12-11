@@ -45,6 +45,7 @@ Current isolated overlays:
 | Host-local Devin ACP | `server/pkg/agent/devin.go` + BuiltinRuntimes `devin` (`devin acp`; no cloud Devin; no root `--permission-mode`) |
 | ZCode (Z.ai) ACP family | `server/pkg/agent/zcode.go` + probe for `zcode-acp-server`; migration `9018` (port of upstream #6987, which numbers it 469) |
 | Subscription account pools | `server/internal/daemon/account_pool_fork.go` (+ hooks in `runTask`), `server/internal/daemon/account_pool_facts_fork.go` (`drain_before_reset` and `soonest_reset` fallback), `server/internal/cli/account_pools_fork.go`, `multica runtime accounts` (`cmd_runtime_accounts_fork.go`), `account`/`accounts` on rate-limit snapshots and the runtime Limits section |
+| Issue-search comment prefilter | Migration `9033` (`idx_comment_content_search_trgm`); the comment prefilter and boolean `matched_comments` layer in `buildSearchQuery` (`server/internal/handler/issue.go`); `plan_cache_mode` in `runSearchQuery` (`search.go`). On a sync that rewrites issue search, keep one indexable `LOWER(c.content) LIKE` prefilter and keep lowered text out of the aggregate sort, or drop `9033` in the same change. See `server/cmd/migrate/README.md`. |
 
 The durable workspace event stream is **retired** (ruling R24, 2026-11-16), not
 paused: `multica event list|watch` returns nothing after the 2026-09-13 capture
@@ -92,6 +93,37 @@ showing the fork behind upstream). Do not rebase, force-push, mutate tags, or
 delete an overlay unless upstream fully supersedes it and focused tests prove
 the fork behavior remains. Run the relevant Go/TypeScript tests plus
 `make check`, then push the merge normally.
+
+### Automated weekly PR-gated sync (`oss-01`)
+
+`oss-multica-upstream-sync.timer` runs weekly on `oss-01` (Wednesdays `02:00 UTC`,
+staggered from the Hermes Tuesday sync) via
+`scripts/ops/oss_multica_upstream_sync.py`. Unlike Hermes, Multica carries
+stateful `9xxx` Postgres migrations and `multica-01` auto-deploys `main` hourly,
+so the job **never pushes or auto-merges `main`**:
+
+1. Fetches `upstream/main` and `fork/main` with `--no-tags` into an isolated
+   scratch worktree under `/var/lib/oss-multica-upstream-sync/`.
+2. Merges `upstream/main` (`--no-ff`), delegating conflict resolution to Hermes
+   (with git/gh env and config vars stripped to prevent accidental remote writes
+   on the single-user `isolated-dev` `oss-01` VM; SSH keys are hidden via
+   `InaccessiblePaths`), and verifies both parents are ancestors of `HEAD`.
+3. Runs migration integrity checks (no newly introduced duplicate migration
+   versions, no deleted `9xxx` overlays) plus required local fork contract tests
+   (`scripts/install-fork.test.sh` and `scripts/selfhost-fork-env.test.sh`).
+4. Pushes `sync/upstream-<run_id>`, opens a review PR against `main` listing all
+   new SQL migrations, waits for Multica `CI` (with at most one protected-gate
+   CI-fix round), and notifies via `/home/ubuntu/oss-maintainer/bin/notify`.
+5. Operators review and merge the PR with a **merge commit** (never squash).
+
+Install on `oss-01` (root shell):
+
+```bash
+sudo /usr/bin/python3 /path/to/multica/scripts/ops/oss_multica_upstream_sync.py install
+sudo systemctl daemon-reload
+sudo systemctl enable --now oss-multica-upstream-sync.timer
+sudo /usr/bin/python3 /usr/local/lib/oss-multica-upstream-sync/oss_multica_upstream_sync.py check-install
+```
 
 ## Releases
 

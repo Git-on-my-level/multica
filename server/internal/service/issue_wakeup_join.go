@@ -351,6 +351,13 @@ func (s *IssueWakeupService) reserveForRun(ctx context.Context, q *db.Queries, i
 // same agent, run as the same person, who may still use the agent. It returns
 // the instruction the run gets.
 func (s *IssueWakeupService) mayJoin(ctx context.Context, q *db.Queries, issue db.Issue, task db.AgentTaskQueue, w db.IssueWakeup) (string, bool, error) {
+	var condition WakeupCondition
+	_ = json.Unmarshal(w.Condition, &condition)
+	if condition.Type == "merge_return" {
+		// This input must use its own guarded dispatch and CheckClaim. A
+		// generic carrier does not have the rule's custody context.
+		return "", false, nil
+	}
 	agent, err := q.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{ID: task.AgentID, WorkspaceID: w.WorkspaceID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
@@ -385,7 +392,7 @@ func (s *IssueWakeupService) mayJoin(ctx context.Context, q *db.Queries, issue d
 	if ws, err := q.GetWorkspace(ctx, issue.WorkspaceID); err == nil {
 		settings = ws.Settings
 	}
-	return ChildDoneInstruction(w.Instruction, settings), true, nil
+	return systemWakeupInstruction(w, settings), true, nil
 }
 
 // takenRun is a run that took some of a rule's inputs along and has started.

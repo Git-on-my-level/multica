@@ -92,6 +92,14 @@ func TestIssueCurrentStateFullSnapshotAndIssueGet(t *testing.T) {
 	if legacyDelete.Code != http.StatusBadRequest {
 		t.Fatalf("generic deleter removed structured current state: status=%d body=%s", legacyDelete.Code, legacyDelete.Body.String())
 	}
+
+	conditionalDelete := httptest.NewRecorder()
+	conditionalDeleteReq := newRequest("POST", "/api/issues/"+issueID+"/metadata/current_state/conditional-delete", json.RawMessage(`{"expected_value":"old-client-value"}`))
+	conditionalDeleteReq = withURLParams(conditionalDeleteReq, "id", issueID, "key", issueCurrentStateMetadataKey)
+	testHandler.DeleteIssueMetadataKeyConditional(conditionalDelete, conditionalDeleteReq)
+	if conditionalDelete.Code != http.StatusConflict {
+		t.Fatalf("conditional delete against structured current state: status=%d body=%s, want 409", conditionalDelete.Code, conditionalDelete.Body.String())
+	}
 }
 
 func TestIssueCurrentStateReadWithoutRecordAndValidation(t *testing.T) {
@@ -110,6 +118,7 @@ func TestIssueCurrentStateReadWithoutRecordAndValidation(t *testing.T) {
 		`{"state":"blocked","blocker":"x","next_action":"y","owner":"z","expiry":"tomorrow"}`,
 		`{"state":" ","blocker":"x","next_action":"y","owner":"z","expiry":null}`,
 		`{"state":"blocked","blocker":"x","next_action":"y","owner":"z","expiry":null,"extra":true}`,
+		`{"state":1e400,"blocker":"x","next_action":"y","owner":"z","expiry":null}`,
 	} {
 		w := httptest.NewRecorder()
 		req := newRequest("PUT", "/api/issues/"+issueID+"/current-state", json.RawMessage(body))

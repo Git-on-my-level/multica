@@ -74,6 +74,7 @@ const (
 	ExitAuth       = 3 // 401 / 403
 	ExitNotFound   = 4 // 404
 	ExitValidation = 5 // 400 / 422
+	ExitConflict   = 6 // 409
 )
 
 // IsNetwork reports whether the kind is a transport-layer failure.
@@ -161,8 +162,9 @@ func (e *NetworkError) Unwrap() error { return e.Err }
 // It preserves Unwrap(), so ExitCodeFor still classifies by the underlying
 // typed error and --debug still prints the full original chain.
 type UserMessageError struct {
-	Msg string
-	Err error
+	Msg      string
+	Err      error
+	ExitCode int
 }
 
 func (e *UserMessageError) Error() string {
@@ -737,10 +739,14 @@ func debugEnabled() bool {
 
 // ExitCodeFor maps an error onto a tiered process exit code so callers can
 // branch in scripts: network=2, auth(401/403)=3, not-found(404)=4,
-// validation(400/422)=5, everything else=1.
+// validation(400/422)=5, command-classified conflicts=6, everything else=1.
 func ExitCodeFor(err error) int {
 	if err == nil {
 		return 0
+	}
+	var userMessageErr *UserMessageError
+	if errors.As(err, &userMessageErr) && userMessageErr.ExitCode != 0 {
+		return userMessageErr.ExitCode
 	}
 
 	var netErr *NetworkError

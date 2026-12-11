@@ -11,6 +11,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
@@ -130,7 +131,12 @@ func TestFailTaskCursorTransientLaunchRecovery(t *testing.T) {
 				pool.Exec(context.Background(), "DELETE FROM agent_task_queue WHERE parent_task_id = $1 OR id = $1", parentID)
 			})
 			before := time.Now()
-			_, transitioned, err := svc.FailTaskWithTransition(ctx, parentID, header+witness, "requested-session", "/tmp/cursor-fixture", "", "agent_error.process_failure", false, "", "", false)
+			_, transitioned, err := svc.FailTaskWithTransition(ctx, parentID, protocol.TaskFailRequest{
+				Error:         header + witness,
+				SessionID:     "requested-session",
+				WorkDir:       "/tmp/cursor-fixture",
+				FailureReason: "agent_error.process_failure",
+			})
 			if err != nil || !transitioned {
 				t.Fatalf("FailTaskWithTransition: transitioned=%v, err=%v", transitioned, err)
 			}
@@ -148,7 +154,11 @@ func TestFailTaskCursorTransientLaunchRecovery(t *testing.T) {
 				t.Fatalf("incorrect recovery child: %+v", child)
 			}
 			// A duplicate terminal report must not create another deferred child.
-			if _, changed, err := svc.FailTaskWithTransition(ctx, parentID, header+witness, "requested-session", "/tmp/cursor-fixture", "", "", false, "", "", false); err != nil || changed {
+			if _, changed, err := svc.FailTaskWithTransition(ctx, parentID, protocol.TaskFailRequest{
+				Error:     header + witness,
+				SessionID: "requested-session",
+				WorkDir:   "/tmp/cursor-fixture",
+			}); err != nil || changed {
 				t.Fatalf("duplicate failure report: changed=%v, err=%v", changed, err)
 			}
 			var n int
@@ -160,7 +170,11 @@ func TestFailTaskCursorTransientLaunchRecovery(t *testing.T) {
 			if _, err := pool.Exec(ctx, "UPDATE agent_task_queue SET status = 'running', error = NULL, session_id = NULL WHERE id = $1", childID); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := svc.FailTaskWithTransition(ctx, childID, header+witness, "requested-session", "/tmp/cursor-fixture", "", "", false, "", "", false); err != nil {
+			if _, _, err := svc.FailTaskWithTransition(ctx, childID, protocol.TaskFailRequest{
+				Error:     header + witness,
+				SessionID: "requested-session",
+				WorkDir:   "/tmp/cursor-fixture",
+			}); err != nil {
 				t.Fatal(err)
 			}
 			if err := pool.QueryRow(ctx, "SELECT count(*) FROM agent_task_queue WHERE parent_task_id = $1", childID).Scan(&n); err != nil || n != 0 {
@@ -245,7 +259,11 @@ func TestCursorRecoveryRetryInsertionCustody(t *testing.T) {
 							t.Fatal(err)
 						}
 					} else {
-						_, transitioned, err := svc.FailTaskWithTransition(ctx, parentID, tc.errorText, tc.session, "/tmp/cursor-fixture", "", "", false, "", "", false)
+						_, transitioned, err := svc.FailTaskWithTransition(ctx, parentID, protocol.TaskFailRequest{
+							Error:     tc.errorText,
+							SessionID: tc.session,
+							WorkDir:   "/tmp/cursor-fixture",
+						})
 						if err != nil || !transitioned {
 							t.Fatalf("failure did not commit: transitioned=%v, err=%v", transitioned, err)
 						}

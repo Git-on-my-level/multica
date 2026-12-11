@@ -1,0 +1,24 @@
+[Unit]
+Description=Prepare weekly PR-gated merge of multica-ai/multica main into fork
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/var/lib/oss-multica-upstream-sync
+ExecStart=/usr/bin/python3 /usr/local/lib/oss-multica-upstream-sync/oss_multica_upstream_sync.py run --provider zai-coding-plan --model glm-5.3 --max-turns 500 --notify-cmd /home/ubuntu/oss-maintainer/bin/notify
+StateDirectory=oss-multica-upstream-sync
+StateDirectoryMode=0700
+TimeoutStartSec=8h
+TimeoutStopSec=5min
+UMask=0077
+NoNewPrivileges=true
+InaccessiblePaths=/home/ubuntu/.ssh
+Environment=HOME=/home/ubuntu
+Environment=PATH=/usr/local/go/bin:/home/ubuntu/go/bin:/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

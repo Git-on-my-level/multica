@@ -58,9 +58,11 @@ import (
 // group, so a group signal alone does not reach the tools.
 //
 // The run transport is kept as a fallback for everything this file cannot vouch
-// for: custom runtime profiles, versions older than the ones checked, agents
-// with custom_args (they are `opencode run` flags), and anyone who sets
-// MULTICA_OPENCODE_TRANSPORT=run.
+// for: versions older than the ones checked, custom commands with MCP or
+// unknown versions on ordinary turns, agents with custom_args (they are
+// `opencode run` flags), and anyone who sets MULTICA_OPENCODE_TRANSPORT=run.
+// A pinned recovery may probe ACP on a custom command because it sends no
+// prompt until session/load confirms the exact original session ID.
 
 // opencodeTransportEnv selects the OpenCode transport. "run" forces the
 // `opencode run --format json` path; anything else lets the backend choose.
@@ -98,11 +100,24 @@ func opencodeUsesACP(cfg Config, opts ExecOptions) (bool, string) {
 	if strings.EqualFold(strings.TrimSpace(opencodeTransportSetting(cfg)), "run") {
 		return false, opencodeTransportEnv + "=run"
 	}
-	// A custom profile wraps a binary this package did not choose, so its
-	// version string does not establish which protocol it speaks — the same
-	// rule opencodeUsesV2Contract applies.
-	if !cfg.BuiltinRuntime || len(cfg.LaunchPrefix) != 0 {
-		return false, "custom runtime profile"
+	// custom_args are `opencode run` flags (--agent, --attach, …); `opencode
+	// acp` would reject or ignore them, so honour them on the transport they
+	// were written for. A pinned recovery refuses this transport before launch.
+	if len(opts.CustomArgs) != 0 {
+		return false, "agent has custom_args for `opencode run`"
+	}
+	customCommand := !cfg.BuiltinRuntime || len(cfg.LaunchPrefix) != 0
+	// Only a pinned recovery gets to discover ACP dynamically on a custom
+	// command: executeACP requires positive session identity confirmation
+	// before it submits any owner work, regardless of the reported version.
+	if customCommand && opts.RequireSameSession && opts.ResumeSessionID != "" {
+		return true, ""
+	}
+	// A custom wrapper's version cannot establish which configuration path it
+	// honors. Keep custom MCP runs on their configured transport; built-in
+	// runtimes and custom commands without MCP can use ACP normally.
+	if customCommand && len(bytes.TrimSpace(opts.McpConfig)) != 0 {
+		return false, "custom runtime profile with MCP"
 	}
 	version, err := parseSemver(strings.TrimSpace(cfg.CLIVersion))
 	if err != nil {
@@ -115,12 +130,6 @@ func opencodeUsesACP(cfg Config, opts ExecOptions) (bool, string) {
 		return false, "OpenCode older than 1.x"
 	case version.Major >= 2 && version.lessThan(opencodeACPMinV2):
 		return false, "unrecognised OpenCode version"
-	}
-	// custom_args are `opencode run` flags (--agent, --attach, …); `opencode
-	// acp` would reject or ignore them, so honour them on the transport they
-	// were written for.
-	if len(opts.CustomArgs) != 0 {
-		return false, "agent has custom_args for `opencode run`"
 	}
 	return true, ""
 }
@@ -298,7 +307,19 @@ func acpNameValues(v any) []map[string]any {
 }
 
 func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt string, opts ExecOptions) (*Session, error) {
-	usesV2 := opencodeUsesV2Contract(b.cfg)
+	usesV2 := OpenCodeVersionIsV2OrLater(b.cfg.CLIVersion)
+	if (!b.cfg.BuiltinRuntime || len(b.cfg.LaunchPrefix) != 0) && opts.RequireSameSession {
+		servers, err := opencodeACPMcpServers(opts.McpConfig, b.cfg)
+		if err != nil {
+			return nil, err
+		}
+		// A custom wrapper's reported version need not match the OpenCode it
+		// executes. Do not prove the session dynamically and then silently run
+		// its owner with MCP sent through the wrong major's configuration path.
+		if len(servers) != 0 {
+			return nil, errors.New(customRuntimeSameSessionError)
+		}
+	}
 	cwd := opts.Cwd
 	if cwd == "" {
 		cwd = "."
@@ -537,6 +558,14 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 			if err != nil {
 				status, errText, rejected := classifyACPResumeFailure(runCtx, "opencode", "session/load", err, timeout, b.cfg.Logger)
 				result(status, errText, "", rejected)
+				return
+			}
+			if opts.RequireSameSession && extractACPSessionID(loaded) == "" {
+				errText := "OpenCode session/load did not confirm the original session"
+				if !b.cfg.BuiltinRuntime {
+					errText = customRuntimeSameSessionError
+				}
+				result("failed", errText, "", false)
 				return
 			}
 			var changed bool

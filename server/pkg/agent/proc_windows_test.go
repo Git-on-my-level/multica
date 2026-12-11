@@ -5,6 +5,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -237,6 +238,26 @@ func TestStartOwnedProcessTreeLeavesNoSuspendedChild(t *testing.T) {
 	}
 }
 
+func TestStartOwnedProcessTreeFailsClosedWhenOwnershipIsUnavailable(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran.txt")
+	cmd := exec.Command("cmd.exe", "/c", "echo ran > "+marker)
+	hideAgentWindow(cmd)
+	err := startOwnedProcessTreeWithOwner(cmd, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		func(*exec.Cmd) error { return errors.New("simulated job assignment failure") })
+	if err == nil {
+		t.Fatal("startOwnedProcessTree should reject a child without process-tree ownership")
+	}
+	if cmd.ProcessState == nil {
+		t.Fatal("failed launch did not reap the suspended child")
+	}
+	if cmd.ProcessState.Success() {
+		t.Fatal("child ran even though process-tree ownership failed")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unowned child executed its command: stat error = %v", err)
+	}
+}
+
 // jobTotalProcesses reports how many processes the command's job has ever
 // accounted for, which is what proves membership regardless of whether a
 // descendant has already exited.
@@ -410,8 +431,8 @@ func main() {
 	if elapsed := time.Since(started); elapsed > 3*time.Second {
 		t.Fatalf("cleanup exceeded bound: %s", elapsed)
 	}
-	if result.Status != "failed" || !strings.Contains(result.Error, "thread/start") {
-		t.Fatalf("expected thread/start failure, got %+v", result)
+	if result.Status != "timeout" || !strings.Contains(result.Error, "thread/start") {
+		t.Fatalf("expected confirmed-cleanup thread/start timeout, got %+v", result)
 	}
 	entries := parseJSONLogEntries(t, logs.String())
 	failure := findCodexLifecyclePhase(t, entries, "thread_start_failure")

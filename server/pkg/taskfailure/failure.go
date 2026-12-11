@@ -27,7 +27,8 @@
 //     runtime_recovery, timeout, iteration_limit, agent_blocked,
 //     api_invalid_request, skill_bundle_unavailable,
 //     runtime_cli_timeout, environment_prepare_failed,
-//     invalid_task_identity, runtime_access_denied
+//     local_directory_missing, invalid_task_identity,
+//     runtime_access_denied
 //
 //   - 14 agent-side values (with `agent_error.` prefix) produced by
 //     Classify(rawError) when the agent process surfaced an error string.
@@ -183,6 +184,23 @@ const (
 	// session was touched.
 	ReasonEnvironmentPrepareFailed Reason = "environment_prepare_failed"
 
+	// ReasonLocalDirectoryMissing: the project links a local_directory to
+	// the daemon that claimed the task, and that directory no longer exists
+	// on the machine — the user deleted or moved it after linking it. The
+	// agent process is never launched.
+	//
+	// Split out of the daemon's generic local_directory_error because it is
+	// the one local-directory failure whose fix the user can name from the
+	// label alone: restore the folder, or link a new one (or remove the stale
+	// one) in the project's resources. "Local directory error" hid that, and
+	// retrying reproduces it identically.
+	//
+	// Deliberately NOT retryable: nothing changes until the user acts.
+	// Resume-safe, because no session was touched. Written by
+	// acquireLocalDirectoryLockIfNeeded in daemon/daemon.go; older daemons'
+	// reports are upgraded by NormalizeDaemonReason.
+	ReasonLocalDirectoryMissing Reason = "local_directory_missing"
+
 	// ReasonInvalidTaskIdentity: the daemon refused a claimed task because
 	// the task row's authoritative agent_id was absent or disagreed with the
 	// nested agent payload. The agent process is never launched. This is
@@ -237,6 +255,11 @@ const (
 	// ReasonCodexSafetyRefusal is a terminal refusal explicitly reported by Codex.
 	ReasonCodexSafetyRefusal Reason = "agent_error.codex_safety_refusal"
 
+	// ReasonAgentProviderContentFilter: the provider's content policy blocked
+	// the prompt or response. Not retryable: repeating the same request gets
+	// the same verdict, so it must not ride provider_network's retries.
+	ReasonAgentProviderContentFilter Reason = "agent_error.provider_content_filter"
+
 	// ReasonAgentProcessFailure: agent subprocess exited non-zero,
 	// crashed, or returned an unexpected signal. Runner / backend
 	// quality issue.
@@ -284,7 +307,7 @@ const (
 	ReasonAgentUnknown Reason = "agent_error.unknown"
 )
 
-// allReasons is the canonical ordered list of the 27 reasons. Order is
+// allReasons is the canonical ordered list of reasons. Order is
 // stable so callers (e.g. Prometheus collectors that pre-warm series via
 // AllReasons) can build deterministic label sets across restarts.
 //
@@ -309,6 +332,7 @@ var allReasons = []Reason{
 	ReasonSkillBundleUnavailable,
 	ReasonRuntimeCLITimeout,
 	ReasonEnvironmentPrepareFailed,
+	ReasonLocalDirectoryMissing,
 	ReasonInvalidTaskIdentity,
 	ReasonRuntimeAccessDenied,
 
@@ -319,6 +343,7 @@ var allReasons = []Reason{
 	ReasonAgentProviderServerError,
 	ReasonAgentProviderNetwork,
 	ReasonCodexSafetyRefusal,
+	ReasonAgentProviderContentFilter,
 
 	// Agent process side: agent / runner errors.
 	ReasonAgentProcessFailure,
@@ -368,3 +393,24 @@ func AllReasons() []Reason {
 
 // CodexSafetyRefusalDiagnostic is the exact provider diagnostic for this disposition.
 const CodexSafetyRefusalDiagnostic = "This request was blocked by our safety systems. Reason: Potentially unintended activity."
+
+// CodexSafetyRefusalFlaggedDiagnostic is Codex's complete flagged-content
+// diagnostic. Match the full message so quoted provider text in prose or tool
+// output cannot arm the causal refusal fence.
+const CodexSafetyRefusalFlaggedDiagnostic = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying."
+
+// IsCodexSafetyRefusal reports whether Codex returned a complete diagnostic
+// whose payload must remain terminal until a member changes the work order.
+func IsCodexSafetyRefusal(provider, raw string) bool {
+	if provider != "codex" {
+		return false
+	}
+	normalized := strings.NewReplacer("’", "'").Replace(strings.ToLower(strings.TrimSpace(raw)))
+	for _, diagnostic := range []string{CodexSafetyRefusalDiagnostic, CodexSafetyRefusalFlaggedDiagnostic} {
+		canonical := strings.NewReplacer("’", "'").Replace(strings.ToLower(diagnostic))
+		if normalized == canonical {
+			return true
+		}
+	}
+	return false
+}
