@@ -225,6 +225,12 @@ func (s *IssueWakeupService) refuseMergeReturn(ctx context.Context, tx pgx.Tx, q
 	changed := issue.Status == "in_progress" && issue.AssigneeType.String == "agent" && util.UUIDToString(issue.AssigneeID) == c.AgentID
 	var err error
 	if changed {
+		// This park is a real blocker for the issue's human owner, not a
+		// scheduled wait: exempt it from the typed-wait entry rule (migration
+		// 9036) for this transaction only.
+		if _, err = tx.Exec(ctx, "SELECT set_config('multica.typed_wait_exempt', 'merge_return_refusal', true)"); err != nil {
+			return err
+		}
 		issue, err = q.UpdateIssueStatus(ctx, db.UpdateIssueStatusParams{ID: issue.ID, WorkspaceID: issue.WorkspaceID, Status: "blocked"})
 		if err != nil {
 			return err

@@ -227,6 +227,7 @@ type RuntimeRecoveryNotifier interface {
 }
 
 type Handler struct {
+	anxWaitWebhook         anxWaitWebhook
 	InboxReads             *inboxread.Guard
 	InboxTrimmer           *inbox.Trimmer // nil leaves inboxes untrimmed
 	Queries                *db.Queries

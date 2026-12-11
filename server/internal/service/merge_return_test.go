@@ -320,3 +320,35 @@ func TestMergeReturnPreObservationRulingIsNotOrdinaryHistory(t *testing.T) {
 		}
 	}
 }
+
+// With the typed-wait entry policy active (an active waiting status), the
+// custody refusal still parks the issue in blocked and commits its evidence.
+func TestMergeReturnRefusalParksWithTypedWaitPolicyActive(t *testing.T) {
+	f, s, issue, in, _ := mergeReturnFixture(t)
+	var status string
+	if err := f.Pool.QueryRow(context.Background(), `INSERT INTO issue_status(workspace_id,key,name,description,category,color)
+		VALUES($1,'waiting','waiting','','started','#123456') RETURNING id`, f.WorkspaceID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	f.Cleanup(t, "DELETE FROM issue_status WHERE id=$1", status)
+	w := wakeCreate(t, f, s, issue, in)
+	f.Comment(t, issueString(issue), "OWNER: do not resume this repair")
+	if err := s.dispatch(context.Background(), w); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.q.LocklessWakeup(context.Background(), w.ID)
+	if err != nil || got.Enabled || !got.LastError.Valid {
+		t.Fatalf("refusal evidence missing: %+v %v", got, err)
+	}
+	i, err := f.q.GetIssue(context.Background(), issue)
+	if err != nil || i.Status != "blocked" {
+		t.Fatalf("refusal did not park the issue: %+v %v", i, err)
+	}
+	// The exemption is transaction-local: a bare blocked write still fails.
+	if _, err := f.Pool.Exec(context.Background(), "UPDATE issue SET status='in_progress' WHERE id=$1", issue); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Pool.Exec(context.Background(), "UPDATE issue SET status='blocked' WHERE id=$1", issue); err == nil {
+		t.Fatal("a bare blocked write bypassed the typed-wait entry rule")
+	}
+}

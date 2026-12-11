@@ -29,6 +29,7 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"agent_skill":                        workspaceDelete,
 	"agent_task_queue":                   workspaceDelete,
 	"agent_to_label":                     workspaceDelete,
+	"anx_issue_outcome":                  workspaceDelete, // Removed by the workspace foreign key cascade.
 	"attachment":                         workspaceDelete,
 	"autopilot":                          workspaceDelete,
 	"autopilot_collaborator":             workspaceDelete,

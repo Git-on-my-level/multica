@@ -51,12 +51,14 @@ type WakeupCondition struct {
 	// closing. Only the platform sets it.
 	EachStage bool `json:"each_stage,omitempty"`
 	// pull_request: checks_finished | merged | conflicts
-	Event string `json:"event,omitempty"`
+	Event         string `json:"event,omitempty"`
+	PullRequestID string `json:"pull_request_id,omitempty"`
 	// other_issue: the watched issue and done | ended | in_review | blocked. The
 	// identifier is recorded for display; clients never set it.
 	IssueID    string `json:"issue_id,omitempty"`
 	State      string `json:"state,omitempty"`
 	Identifier string `json:"identifier,omitempty"`
+	AskID      string `json:"ask_id,omitempty"`
 }
 
 var errBadCondition = errors.New("invalid condition")
@@ -200,6 +202,21 @@ func validateCondition(ctx context.Context, tx pgx.Tx, issue db.Issue, raw json.
 			return nil, nil, badCondition("event must be checks_finished, merged or conflicts")
 		}
 		out = WakeupCondition{Type: c.Type, Event: c.Event}
+		if c.PullRequestID != "" {
+			id, err := uuidArg(c.PullRequestID, "pull_request_id")
+			if err != nil {
+				return nil, nil, err
+			}
+			linked, err := exists(`SELECT 1 FROM issue_pull_request WHERE issue_id=$1 AND pull_request_id=$2
+				UNION ALL SELECT 1 FROM issue_vcs_pull_request WHERE issue_id=$1 AND pull_request_id=$2`, issue.ID, id)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !linked {
+				return nil, nil, badCondition("the named pull request must be linked to this issue")
+			}
+			out.PullRequestID = util.UUIDToString(id)
+		}
 	case "other_issue":
 		id, err := uuidArg(c.IssueID, "issue_id")
 		if err != nil {
@@ -237,8 +254,13 @@ func validateCondition(ctx context.Context, tx pgx.Tx, issue db.Issue, raw json.
 			return nil, nil, err
 		}
 		out = WakeupCondition{Type: c.Type, IssueID: util.UUIDToString(id), Identifier: identifier}
+	case "anx_outcome":
+		if !ValidANXAskID(c.AskID) {
+			return nil, nil, badCondition("anx waits require a canonical event: ask ID")
+		}
+		out = WakeupCondition{Type: c.Type, AskID: c.AskID}
 	default:
-		return nil, nil, badCondition("type must be issue_field, children_done, pull_request, other_issue, other_issue_changes or merge_return")
+		return nil, nil, badCondition("type must be issue_field, children_done, pull_request, other_issue, other_issue_changes, merge_return or anx_outcome")
 	}
 	normalized, _ := json.Marshal(out)
 	return normalized, events, nil
@@ -339,7 +361,8 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 		previous := prConditionKeys(w.ConditionState)
 		rows, err := tx.Query(ctx, `SELECT pr.pr_number,pr.state,COALESCE(pr.snapshot_head_sha,''),COALESCE(pr.checks_rollup_state,''),pr.head_sha,COALESCE(pr.api_mergeable,''),pr.id::text,
 				(SELECT COUNT(*) FROM github_pull_request_check_run cr WHERE cr.pr_id=pr.id AND cr.head_sha=pr.snapshot_head_sha)
-			FROM github_pull_request pr JOIN issue_pull_request ipr ON ipr.pull_request_id=pr.id WHERE ipr.issue_id=$1`, w.IssueID)
+			FROM github_pull_request pr JOIN issue_pull_request ipr ON ipr.pull_request_id=pr.id
+			WHERE ipr.issue_id=$1 AND ($2 = '' OR pr.id::text = $2)`, w.IssueID, c.PullRequestID)
 		if err != nil {
 			return false, "", nil, err
 		}
@@ -366,7 +389,8 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 					continue
 				}
 				// A snapshot from an older head says nothing about the pushed one.
-				if head == "" || (currentHead != "" && head != currentHead) {
+				// A typed wait on one named PR also requires a known current head.
+				if head == "" || (currentHead != "" && head != currentHead) || (c.PullRequestID != "" && head != currentHead) {
 					missingSnapshot = true
 					continue
 				}
@@ -409,8 +433,8 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 			FROM vcs_pull_request pr
 			JOIN issue_vcs_pull_request ipr ON ipr.pull_request_id=pr.id
 			LEFT JOIN vcs_commit_status cs ON cs.connection_id=pr.connection_id AND cs.sha=pr.head_sha AND pr.head_sha<>''
-			WHERE ipr.issue_id=$1
-			GROUP BY pr.id`, w.IssueID)
+			WHERE ipr.issue_id=$1 AND ($2 = '' OR pr.id::text = $2)
+			GROUP BY pr.id`, w.IssueID, c.PullRequestID)
 		if err != nil {
 			return false, "", nil, err
 		}
@@ -508,6 +532,19 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 			met = status == "blocked"
 		}
 		return met, "issue:" + status, map[string]any{"issue_id": c.IssueID, "status": status}, nil
+	case "anx_outcome":
+		var status, responseID, outcome string
+		err := tx.QueryRow(ctx, `SELECT status, response_event_id, outcome FROM anx_issue_outcome
+			WHERE workspace_id=$1 AND ask_id=$2`, w.WorkspaceID, c.AskID).Scan(&status, &responseID, &outcome)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, "", nil, nil
+		}
+		if err != nil {
+			return false, "", nil, err
+		}
+		return true, "anx:" + responseID, map[string]any{
+			"ask_id": c.AskID, "status": status, "response_event_id": responseID, "outcome": outcome,
+		}, nil
 	case "other_issue_changes":
 		var status string
 		var currentState []byte
@@ -670,6 +707,11 @@ func (s *IssueWakeupService) pollCondition(ctx context.Context, tx pgx.Tx, q *db
 		state = ""
 	}
 	next := pgtype.Timestamptz{Time: now.Add(conditionPollInterval), Valid: true}
+	if c.Type == "anx_outcome" {
+		// Registration checks once. A matching signed delivery schedules
+		// the remaining evaluation, so an open ask needs no polling.
+		next = pgtype.Timestamptz{}
+	}
 	return next, q.SetWakeupConditionState(ctx, db.SetWakeupConditionStateParams{ID: w.ID, ConditionState: state, NextFireAt: next})
 }
 
