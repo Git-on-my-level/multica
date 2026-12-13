@@ -22,7 +22,7 @@ func assertCursorTestProcessGone(t *testing.T, pid int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		info, err := readCursorUnixProcessInfo(pid)
+		info, err := readUnixProcessInfo(pid)
 		if err != nil || info.zombie {
 			return
 		}

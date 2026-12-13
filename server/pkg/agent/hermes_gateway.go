@@ -124,6 +124,7 @@ func StopHermesTaskGateway(cfg Config, home string) error {
 	if !found {
 		return nil
 	}
+	reap := prepareHermesTaskGatewayReap(home)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	stop := func(interrupt bool) ([]byte, error) {
@@ -146,7 +147,7 @@ func StopHermesTaskGateway(cfg Config, home string) error {
 		_, err = stop(false)
 	}
 	if err != nil {
-		return fmt.Errorf("stop task Hermes gateway: %w", err)
+		err = fmt.Errorf("stop task Hermes gateway: %w", err)
 	}
-	return nil
+	return errors.Join(err, reap())
 }

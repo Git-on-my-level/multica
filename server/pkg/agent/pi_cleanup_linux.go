@@ -17,12 +17,12 @@ func piProcessMissing(_ int, err error) bool {
 	return errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrNotExist)
 }
 
-func capturePiProcessIdentity(info cursorUnixProcessInfo) (piProcessIdentity, error) {
+func capturePiProcessIdentity(info unixProcessInfo) (piProcessIdentity, error) {
 	fd, err := unix.PidfdOpen(info.pid, 0)
 	if err != nil {
 		return nil, err
 	}
-	current, err := readCursorUnixProcessInfo(info.pid)
+	current, err := readUnixProcessInfo(info.pid)
 	if err != nil || current.start != info.start {
 		_ = unix.Close(fd)
 		if piProcessMissing(info.pid, err) {

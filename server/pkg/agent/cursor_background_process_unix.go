@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-type cursorUnixProcessInfo struct {
+type unixProcessInfo struct {
 	pid    int
 	ppid   int
 	pgid   int
@@ -31,11 +31,11 @@ func captureCursorUnixBackgroundProcess(cmd *exec.Cmd, pid int, retainGroup func
 	if cmd == nil || cmd.Process == nil || pid <= 0 || pid == cmd.Process.Pid {
 		return nil, errCursorBackgroundProcessInvalid
 	}
-	root, err := readCursorUnixProcessInfo(cmd.Process.Pid)
+	root, err := readUnixProcessInfo(cmd.Process.Pid)
 	if err != nil {
 		return nil, fmt.Errorf("read Cursor process: %w", err)
 	}
-	target, err := readCursorUnixProcessInfo(pid)
+	target, err := readUnixProcessInfo(pid)
 	if err != nil || target.zombie || target.pid != pid {
 		return nil, errCursorBackgroundProcessInvalid
 	}
@@ -45,7 +45,7 @@ func captureCursorUnixBackgroundProcess(cmd *exec.Cmd, pid int, retainGroup func
 	if !cursorUnixIsDescendant(pid, root) {
 		return nil, errCursorBackgroundProcessInvalid
 	}
-	leader, err := readCursorUnixProcessInfo(target.pgid)
+	leader, err := readUnixProcessInfo(target.pgid)
 	if err != nil || leader.pid != target.pgid || leader.pgid != target.pgid || leader.start != target.start {
 		return nil, errCursorBackgroundProcessInvalid
 	}
@@ -56,7 +56,7 @@ func captureCursorUnixBackgroundProcess(cmd *exec.Cmd, pid int, retainGroup func
 	// The ancestry above proves where this process came from. The Cursor root
 	// may now exit and reparent it; retain the claim while the target identity
 	// is unchanged, without requiring its original parent to remain alive.
-	leader, err = readCursorUnixProcessInfo(pid)
+	leader, err = readUnixProcessInfo(pid)
 	if err != nil || leader.pid != target.pid || leader.start != target.start || leader.zombie || leader.pgid != target.pgid {
 		group.close()
 		return nil, errCursorBackgroundProcessInvalid
@@ -101,7 +101,7 @@ func (p *cursorUnixBackgroundProcess) terminate() error {
 func (p *cursorUnixBackgroundProcess) close() { p.group.close() }
 
 func (p *cursorUnixBackgroundProcess) groupOwned() (bool, error) {
-	leader, leaderErr := readCursorUnixProcessInfo(p.pgid)
+	leader, leaderErr := readUnixProcessInfo(p.pgid)
 	if leaderErr == nil && !leader.zombie && leader.pid == p.pgid && leader.pgid == p.pgid {
 		if leader.start != p.leaderStart {
 			return false, errCursorBackgroundProcessIdentity
@@ -123,7 +123,7 @@ func (p *cursorUnixBackgroundProcess) groupOwned() (bool, error) {
 }
 
 func listCursorUnixProcessGroup(pgid int) (map[int]uint64, error) {
-	all, err := listCursorUnixProcessInfos()
+	all, err := listUnixProcessInfos()
 	if err != nil {
 		return nil, err
 	}

@@ -34,7 +34,7 @@ func captureCursorUnixGroup(pgid int) (*cursorUnixGroupHandle, error) {
 }
 
 func (g *cursorUnixGroupHandle) signal(sig syscall.Signal) error {
-	all, err := listCursorUnixProcessInfos()
+	all, err := listUnixProcessInfos()
 	if err != nil {
 		return err
 	}
@@ -50,7 +50,7 @@ func (g *cursorUnixGroupHandle) signal(sig syscall.Signal) error {
 			}
 			return err
 		}
-		current, err := readCursorUnixProcessInfo(info.pid)
+		current, err := readUnixProcessInfo(info.pid)
 		if err != nil || current.zombie || current.start != info.start || current.pgid != g.pgid {
 			continue
 		}
@@ -105,12 +105,12 @@ func (g *cursorUnixGroupHandle) signal(sig syscall.Signal) error {
 }
 func (g *cursorUnixGroupHandle) close() { g.known = nil }
 
-func cursorUnixIsDescendant(pid int, root cursorUnixProcessInfo) bool {
+func cursorUnixIsDescendant(pid int, root unixProcessInfo) bool {
 	rootIdentity, err := readCursorDarwinIdentity(root.pid)
 	if err != nil {
 		return false
 	}
-	currentRoot, err := readCursorUnixProcessInfo(root.pid)
+	currentRoot, err := readUnixProcessInfo(root.pid)
 	if err != nil || currentRoot.start != root.start {
 		return false
 	}
@@ -127,7 +127,7 @@ func cursorUnixIsDescendant(pid int, root cursorUnixProcessInfo) bool {
 			return true
 		}
 		seen[identity.unique] = true
-		info, err := readCursorUnixProcessInfo(pid)
+		info, err := readUnixProcessInfo(pid)
 		if err != nil {
 			return false
 		}
@@ -175,12 +175,12 @@ func signalCursorDarwinIdentity(pid int, version uint32, sig syscall.Signal) err
 // not export SZOMB on all supported Darwin architectures.
 const cursorDarwinZombieState = 5
 
-func readCursorUnixProcessInfo(pid int) (cursorUnixProcessInfo, error) {
+func readUnixProcessInfo(pid int) (unixProcessInfo, error) {
 	proc, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
 	if err != nil {
-		return cursorUnixProcessInfo{}, err
+		return unixProcessInfo{}, err
 	}
-	return cursorUnixProcessInfo{
+	return unixProcessInfo{
 		pid:    int(proc.Proc.P_pid),
 		ppid:   int(proc.Eproc.Ppid),
 		pgid:   int(proc.Eproc.Pgid),
@@ -189,14 +189,14 @@ func readCursorUnixProcessInfo(pid int) (cursorUnixProcessInfo, error) {
 	}, nil
 }
 
-func listCursorUnixProcessInfos() ([]cursorUnixProcessInfo, error) {
+func listUnixProcessInfos() ([]unixProcessInfo, error) {
 	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
 		return nil, err
 	}
-	infos := make([]cursorUnixProcessInfo, 0, len(procs))
+	infos := make([]unixProcessInfo, 0, len(procs))
 	for _, proc := range procs {
-		infos = append(infos, cursorUnixProcessInfo{
+		infos = append(infos, unixProcessInfo{
 			pid:    int(proc.Proc.P_pid),
 			ppid:   int(proc.Eproc.Ppid),
 			pgid:   int(proc.Eproc.Pgid),

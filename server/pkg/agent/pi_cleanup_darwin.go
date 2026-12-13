@@ -32,12 +32,12 @@ func piProcessMissing(pid int, err error) bool {
 	return false
 }
 
-func capturePiProcessIdentity(info cursorUnixProcessInfo) (piProcessIdentity, error) {
+func capturePiProcessIdentity(info unixProcessInfo) (piProcessIdentity, error) {
 	identity, err := readCursorDarwinIdentity(info.pid)
 	if err != nil {
 		return nil, err
 	}
-	current, err := readCursorUnixProcessInfo(info.pid)
+	current, err := readUnixProcessInfo(info.pid)
 	if piProcessMissing(info.pid, err) {
 		return nil, syscall.ESRCH
 	}

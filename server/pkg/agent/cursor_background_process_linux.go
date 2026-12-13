@@ -39,52 +39,52 @@ func (g *cursorUnixGroupHandle) signal(sig syscall.Signal) error {
 }
 func (g *cursorUnixGroupHandle) close() { _ = unix.Close(g.fd) }
 
-func readCursorUnixProcessInfo(pid int) (cursorUnixProcessInfo, error) {
+func readUnixProcessInfo(pid int) (unixProcessInfo, error) {
 	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
 	if err != nil {
-		return cursorUnixProcessInfo{}, err
+		return unixProcessInfo{}, err
 	}
 	raw := string(data)
 	openParen := strings.IndexByte(raw, '(')
 	closeParen := strings.LastIndex(raw, ") ")
 	if openParen <= 0 || closeParen < openParen {
-		return cursorUnixProcessInfo{}, fmt.Errorf("malformed /proc/%d/stat", pid)
+		return unixProcessInfo{}, fmt.Errorf("malformed /proc/%d/stat", pid)
 	}
 	parsedPID, err := strconv.Atoi(strings.TrimSpace(raw[:openParen]))
 	if err != nil || parsedPID != pid {
-		return cursorUnixProcessInfo{}, fmt.Errorf("unexpected pid in /proc/%d/stat", pid)
+		return unixProcessInfo{}, fmt.Errorf("unexpected pid in /proc/%d/stat", pid)
 	}
 	fields := strings.Fields(raw[closeParen+2:])
 	if len(fields) <= 19 {
-		return cursorUnixProcessInfo{}, fmt.Errorf("short /proc/%d/stat", pid)
+		return unixProcessInfo{}, fmt.Errorf("short /proc/%d/stat", pid)
 	}
 	ppid, err := strconv.Atoi(fields[1])
 	if err != nil {
-		return cursorUnixProcessInfo{}, err
+		return unixProcessInfo{}, err
 	}
 	pgid, err := strconv.Atoi(fields[2])
 	if err != nil {
-		return cursorUnixProcessInfo{}, err
+		return unixProcessInfo{}, err
 	}
 	start, err := strconv.ParseUint(fields[19], 10, 64)
 	if err != nil {
-		return cursorUnixProcessInfo{}, err
+		return unixProcessInfo{}, err
 	}
-	return cursorUnixProcessInfo{pid: pid, ppid: ppid, pgid: pgid, start: start, zombie: fields[0] == "Z"}, nil
+	return unixProcessInfo{pid: pid, ppid: ppid, pgid: pgid, start: start, zombie: fields[0] == "Z"}, nil
 }
 
-func listCursorUnixProcessInfos() ([]cursorUnixProcessInfo, error) {
+func listUnixProcessInfos() ([]unixProcessInfo, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, err
 	}
-	infos := make([]cursorUnixProcessInfo, 0, len(entries))
+	infos := make([]unixProcessInfo, 0, len(entries))
 	for _, entry := range entries {
 		pid, err := strconv.Atoi(entry.Name())
 		if err != nil {
 			continue
 		}
-		info, err := readCursorUnixProcessInfo(pid)
+		info, err := readUnixProcessInfo(pid)
 		if err == nil && !info.zombie {
 			infos = append(infos, info)
 		}
@@ -92,18 +92,18 @@ func listCursorUnixProcessInfos() ([]cursorUnixProcessInfo, error) {
 	return infos, nil
 }
 
-func cursorUnixIsDescendant(pid int, root cursorUnixProcessInfo) bool {
+func cursorUnixIsDescendant(pid int, root unixProcessInfo) bool {
 	seen := make(map[int]struct{}, 8)
 	for pid > 1 {
 		if pid == root.pid {
-			info, err := readCursorUnixProcessInfo(pid)
+			info, err := readUnixProcessInfo(pid)
 			return err == nil && info.pid == root.pid && info.start == root.start
 		}
 		if _, ok := seen[pid]; ok {
 			return false
 		}
 		seen[pid] = struct{}{}
-		info, err := readCursorUnixProcessInfo(pid)
+		info, err := readUnixProcessInfo(pid)
 		if err != nil {
 			return false
 		}
