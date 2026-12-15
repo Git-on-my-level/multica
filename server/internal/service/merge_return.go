@@ -140,7 +140,7 @@ func ValidateMergeReturnPreparation(ctx context.Context, tx pgx.Tx, q *db.Querie
 	if err != nil {
 		return fmt.Errorf("%w: %v", errMergeReturnCustody, err)
 	}
-	if i.Status != "merge" || i.AssigneeType.String != "agent" || util.UUIDToString(i.AssigneeID) != c.MergerID ||
+	if (i.Status != "merge" && i.Status != "ship") || i.AssigneeType.String != "agent" || util.UUIDToString(i.AssigneeID) != c.MergerID ||
 		i.Revision != c.Revision-1 || !params.ExpectedRevision.Valid || params.ExpectedRevision.Int64 != i.Revision ||
 		params.Status.String != "in_progress" || params.AssigneeType.String != "agent" || util.UUIDToString(params.AssigneeID) != c.AgentID || params.ProjectID != i.ProjectID {
 		return errMergeReturnCustody
