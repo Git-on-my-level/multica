@@ -877,7 +877,7 @@ FOR UPDATE;
 -- Resolve the newest descendant so replaying an ancestor cannot override it.
 WITH RECURSIVE retry_chain AS (
     SELECT id, parent_task_id, created_at FROM agent_task_queue
-    WHERE parent_task_id = $1
+    WHERE agent_task_queue.parent_task_id = $1
     UNION ALL
     SELECT child.id, child.parent_task_id, child.created_at FROM agent_task_queue child
     JOIN retry_chain parent ON child.parent_task_id = parent.id
