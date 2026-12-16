@@ -873,13 +873,18 @@ SELECT * FROM agent_task_queue
 WHERE id = $1
 FOR UPDATE;
 
--- name: HasActiveRetryTaskForParent :one
--- A terminal retry settles its own work and must not hold the parent open.
-SELECT EXISTS (
-    SELECT 1 FROM agent_task_queue
+-- name: GetRetryLeafTaskIDForParent :one
+-- Resolve the newest descendant so replaying an ancestor cannot override it.
+WITH RECURSIVE retry_chain AS (
+    SELECT id, parent_task_id, created_at FROM agent_task_queue
     WHERE parent_task_id = $1
-      AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred')
-);
+    UNION ALL
+    SELECT child.id, child.parent_task_id, child.created_at FROM agent_task_queue child
+    JOIN retry_chain parent ON child.parent_task_id = parent.id
+)
+SELECT id FROM retry_chain
+ORDER BY created_at DESC, id DESC
+LIMIT 1;
 
 -- name: HasRetryTaskForParent :one
 -- Defense-in-depth for the recovery path: a delegated failure with any retry

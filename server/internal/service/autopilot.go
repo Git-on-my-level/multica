@@ -1349,12 +1349,18 @@ func (s *AutopilotService) SyncRunFromTask(ctx context.Context, task db.AgentTas
 		return
 	}
 	if task.Status == "failed" {
-		hasRetry, err := s.Queries.HasActiveRetryTaskForParent(ctx, task.ID)
-		if err != nil {
-			slog.Warn("autopilot run retry lookup failed", "task_id", util.UUIDToString(task.ID), "error", err)
+		leafID, err := s.Queries.GetRetryLeafTaskIDForParent(ctx, task.ID)
+		switch {
+		case err == nil && leafID != task.ID:
+			leaf, leafErr := s.Queries.GetAgentTask(ctx, leafID)
+			if leafErr != nil {
+				slog.Warn("autopilot run retry leaf lookup failed", "task_id", util.UUIDToString(task.ID), "error", leafErr)
+				return
+			}
+			s.SyncRunFromTask(ctx, leaf)
 			return
-		}
-		if hasRetry {
+		case err != nil && !errors.Is(err, pgx.ErrNoRows):
+			slog.Warn("autopilot run retry lookup failed", "task_id", util.UUIDToString(task.ID), "error", err)
 			return
 		}
 	}

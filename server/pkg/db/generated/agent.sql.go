@@ -5192,6 +5192,27 @@ func (q *Queries) GetLatestTaskRolloutMissing(ctx context.Context, arg GetLatest
 	return session_rollout_missing, err
 }
 
+const getRetryLeafTaskIDForParent = `-- name: GetRetryLeafTaskIDForParent :one
+WITH RECURSIVE retry_chain AS (
+    SELECT id, parent_task_id, created_at FROM agent_task_queue
+    WHERE parent_task_id = $1
+    UNION ALL
+    SELECT child.id, child.parent_task_id, child.created_at FROM agent_task_queue child
+    JOIN retry_chain parent ON child.parent_task_id = parent.id
+)
+SELECT id FROM retry_chain
+ORDER BY created_at DESC, id DESC
+LIMIT 1
+`
+
+// Resolve the newest descendant so replaying an ancestor cannot override it.
+func (q *Queries) GetRetryLeafTaskIDForParent(ctx context.Context, parentTaskID pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getRetryLeafTaskIDForParent, parentTaskID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getWorkspaceAgentActivity30d = `-- name: GetWorkspaceAgentActivity30d :many
 SELECT
     atq.agent_id,
@@ -5306,22 +5327,6 @@ func (q *Queries) GetWorkspaceAgentRunCounts(ctx context.Context, workspaceID pg
 		return nil, err
 	}
 	return items, nil
-}
-
-const hasActiveRetryTaskForParent = `-- name: HasActiveRetryTaskForParent :one
-SELECT EXISTS (
-    SELECT 1 FROM agent_task_queue
-    WHERE parent_task_id = $1
-      AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred')
-)
-`
-
-// A terminal retry settles its own work and must not hold the parent open.
-func (q *Queries) HasActiveRetryTaskForParent(ctx context.Context, parentTaskID pgtype.UUID) (bool, error) {
-	row := q.db.QueryRow(ctx, hasActiveRetryTaskForParent, parentTaskID)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
 }
 
 const hasActiveTaskForIssue = `-- name: HasActiveTaskForIssue :one

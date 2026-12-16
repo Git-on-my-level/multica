@@ -252,6 +252,22 @@ func TestHermesGatewayStartupRetryTransaction(t *testing.T) {
 				if status != "failed" {
 					t.Fatalf("terminal child held the parent open: %q", status)
 				}
+				grandchildID := fx.Task(t, agent, testutil.Cols{
+					"runtime_id": runtime, "autopilot_run_id": child.AutopilotRunID,
+					"parent_task_id": childID, "status": "deferred", "attempt": 3, "max_attempts": 10,
+				})
+				fx.Exec(t, `UPDATE autopilot_run SET status='running' WHERE id=$1`, child.AutopilotRunID)
+				(&AutopilotService{Queries: q, Bus: events.New()}).SyncRunFromTask(ctx, *parent)
+				fx.QueryRow(t, `SELECT status FROM autopilot_run WHERE id = $1`, child.AutopilotRunID).Scan(&status)
+				if status != "running" {
+					t.Fatalf("ancestor overrode an active retry descendant: %q", status)
+				}
+				fx.Exec(t, `UPDATE agent_task_queue SET status='completed' WHERE id=$1`, grandchildID)
+				(&AutopilotService{Queries: q, Bus: events.New()}).SyncRunFromTask(ctx, *parent)
+				fx.QueryRow(t, `SELECT status FROM autopilot_run WHERE id = $1`, child.AutopilotRunID).Scan(&status)
+				if status != "completed" {
+					t.Fatalf("ancestor overrode the retry leaf outcome: %q", status)
+				}
 			}
 		})
 	}
