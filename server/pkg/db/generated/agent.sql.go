@@ -5192,6 +5192,27 @@ func (q *Queries) GetLatestTaskRolloutMissing(ctx context.Context, arg GetLatest
 	return session_rollout_missing, err
 }
 
+const getRetryLeafTaskIDForParent = `-- name: GetRetryLeafTaskIDForParent :one
+WITH RECURSIVE retry_chain AS (
+    SELECT id, parent_task_id, created_at FROM agent_task_queue
+    WHERE agent_task_queue.parent_task_id = $1
+    UNION ALL
+    SELECT child.id, child.parent_task_id, child.created_at FROM agent_task_queue child
+    JOIN retry_chain parent ON child.parent_task_id = parent.id
+)
+SELECT id FROM retry_chain
+ORDER BY created_at DESC, id DESC
+LIMIT 1
+`
+
+// Resolve the newest descendant so replaying an ancestor cannot override it.
+func (q *Queries) GetRetryLeafTaskIDForParent(ctx context.Context, parentTaskID pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getRetryLeafTaskIDForParent, parentTaskID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getWorkspaceAgentActivity30d = `-- name: GetWorkspaceAgentActivity30d :many
 SELECT
     atq.agent_id,
