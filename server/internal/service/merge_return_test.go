@@ -201,24 +201,82 @@ func TestMergeReturnRejectsMalformedAndFutureCustody(t *testing.T) {
 	}
 }
 
-func TestMergeReturnPreparationRefusesRulingOrPRChangeBeforeAssignment(t *testing.T) {
-	for _, change := range []string{"ruling", "head"} {
-		t.Run(change, func(t *testing.T) {
-			f, _, issue, in, pr := mergeReturnFixture(t)
+func TestMergeReturnPreparation(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		wantError    string
+	}{
+		{name: "merge", status: "merge"},
+		{name: "ship", status: "ship"},
+		{name: "verify", status: "verify", wantError: errMergeReturnCustody.Error()},
+		{name: "in progress", status: "in_progress", wantError: errMergeReturnCustody.Error()},
+		{name: "wrong merger", status: "ship", wantError: errMergeReturnCustody.Error()},
+		{name: "member assignee", status: "ship", wantError: errMergeReturnCustody.Error()},
+		{name: "missing expected revision", status: "ship", wantError: errMergeReturnCustody.Error()},
+		{name: "stale expected revision", status: "ship", wantError: errMergeReturnCustody.Error()},
+		{name: "stale custody revision", status: "ship", wantError: errMergeReturnCustody.Error()},
+		{name: "wrong destination status", status: "ship", wantError: errMergeReturnCustody.Error()},
+		{name: "wrong destination assignee type", status: "ship", wantError: errMergeReturnCustody.Error()},
+		{name: "wrong destination agent", status: "ship", wantError: errMergeReturnCustody.Error()},
+		{name: "wrong destination project", status: "ship", wantError: errMergeReturnCustody.Error()},
+		{name: "invalid custody", status: "ship", wantError: "requires UUID identities"},
+		{name: "ruling", status: "ship", wantError: "newer comment"},
+		{name: "head", status: "ship", wantError: "PR/head/branch changed"},
+		{name: "pin", status: "ship", wantError: "original-author pin missing or superseded"},
+		{name: "runtime", status: "ship", wantError: "original runtime changed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, s, issue, in, pr := mergeReturnFixture(t)
 			ctx := context.Background()
-			var condition WakeupCondition
-			_ = json.Unmarshal(in.Condition, &condition)
-			custody, _ := readMergeReturnCustody(condition.Value)
-			f.Exec(t, "UPDATE issue SET status='merge',assignee_id=$2 WHERE id=$1", issue, custody.MergerID)
+			var wakeCondition WakeupCondition
+			if err := json.Unmarshal(in.Condition, &wakeCondition); err != nil {
+				t.Fatal(err)
+			}
+			custody, err := readMergeReturnCustody(wakeCondition.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.Exec(t, "UPDATE issue SET status=$2,assignee_id=$3 WHERE id=$1", issue, tc.status, custody.MergerID)
+			switch tc.name {
+			case "wrong merger":
+				f.Exec(t, "UPDATE issue SET assignee_id=$2 WHERE id=$1", issue, custody.AgentID)
+			case "member assignee":
+				f.Exec(t, "UPDATE issue SET assignee_type='member' WHERE id=$1", issue)
+			case "ruling":
+				f.Comment(t, issueString(issue), "RULING: stop before assignment")
+			case "head":
+				f.Exec(t, "UPDATE github_pull_request SET head_sha='new-custody' WHERE id=$1", pr)
+			case "pin":
+				f.Exec(t, "UPDATE issue SET metadata='{}' WHERE id=$1", issue)
+			case "runtime":
+				f.Exec(t, "UPDATE agent SET runtime_id=NULL WHERE id=$1", custody.AgentID)
+			}
 			before, err := f.q.GetIssue(ctx, issue)
 			if err != nil {
 				t.Fatal(err)
 			}
-			custody.Revision = before.Revision + 1
-			if change == "ruling" {
-				f.Comment(t, issueString(issue), "RULING: stop before assignment")
-			} else {
-				f.Exec(t, "UPDATE github_pull_request SET head_sha='new-custody' WHERE id=$1", pr)
+			custody.Revision, custody.ObservedAt = before.Revision+1, time.Now().UTC()
+			params := db.UpdateIssueParams{ID: issue,
+				AssigneeType: pgtype.Text{String: "agent", Valid: true}, AssigneeID: parseTestUUID(t, in.AgentID),
+				Status: pgtype.Text{String: "in_progress", Valid: true}, ProjectID: before.ProjectID,
+				ExpectedRevision: pgtype.Int8{Int64: before.Revision, Valid: true}}
+			switch tc.name {
+			case "missing expected revision":
+				params.ExpectedRevision.Valid = false
+			case "stale expected revision":
+				params.ExpectedRevision.Int64--
+			case "stale custody revision":
+				custody.Revision--
+			case "wrong destination status":
+				params.Status.String = "todo"
+			case "wrong destination assignee type":
+				params.AssigneeType.String = "member"
+			case "wrong destination agent":
+				params.AssigneeID = before.AssigneeID
+			case "wrong destination project":
+				params.ProjectID = pgtype.UUID{}
+			case "invalid custody":
+				custody.MergerID = ""
 			}
 			tx, err := f.Pool.Begin(ctx)
 			if err != nil {
@@ -231,19 +289,37 @@ func TestMergeReturnPreparationRefusesRulingOrPRChangeBeforeAssignment(t *testin
 				t.Fatal(err)
 			}
 			raw, _ := json.Marshal(custody)
-			err = ValidateMergeReturnPreparation(ctx, tx, q, locked, db.UpdateIssueParams{ID: issue,
-				AssigneeType: pgtype.Text{String: "agent", Valid: true}, AssigneeID: parseTestUUID(t, in.AgentID),
-				Status: pgtype.Text{String: "in_progress", Valid: true}, ProjectID: before.ProjectID,
-				ExpectedRevision: pgtype.Int8{Int64: before.Revision, Valid: true}}, raw)
-			if !errors.Is(err, errMergeReturnCustody) {
-				t.Fatalf("changed %s accepted: %v", change, err)
+			err = ValidateMergeReturnPreparation(ctx, tx, q, locked, params, raw)
+			if tc.wantError != "" {
+				if !errors.Is(err, errMergeReturnCustody) || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("preparation error = %v, want %q", err, tc.wantError)
+				}
+				return
 			}
-			if err := tx.Rollback(ctx); err != nil {
+			if err != nil {
 				t.Fatal(err)
 			}
-			after, err := f.q.GetIssue(ctx, issue)
-			if err != nil || after.Status != "merge" || after.AssigneeID != before.AssigneeID {
-				t.Fatalf("source ownership changed: %+v %v", after, err)
+			after, err := q.UpdateIssue(ctx, params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Status != "in_progress" || after.AssigneeType.String != "agent" ||
+				after.AssigneeID != params.AssigneeID || after.Revision != custody.Revision {
+				t.Fatalf("wrong ownership readback: status=%s agent=%v revision=%d", after.Status, after.AssigneeID, after.Revision)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			in.Condition = condition(t, map[string]any{"type": "merge_return", "value": json.RawMessage(raw)})
+			w := wakeCreate(t, f, s, issue, in)
+			w = wakeTick(t, f, s, w.ID)
+			wakeDispatch(t, s, w)
+			task, err := f.q.GetAgentTask(ctx, w.LastTaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task.AgentID != params.AssigneeID || task.ForceFreshSession || task.Status != "queued" {
+				t.Fatalf("wrong dispatch: agent=%v fresh=%v status=%s", task.AgentID, task.ForceFreshSession, task.Status)
 			}
 		})
 	}
