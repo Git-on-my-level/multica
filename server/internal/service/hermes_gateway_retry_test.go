@@ -15,8 +15,9 @@ import (
 )
 
 const hermesStartupError = `hermes session/resume failed: session/resume: Internal error (code=-32603, data={"details":"Gateway starting: deadline"})`
+const hermesNewSessionStartupError = `hermes session/new failed: session/new: Internal error (code=-32603, data={"details":"Gateway starting: deadline"})`
 
-func TestHermesGatewayResumeRetryEligibility(t *testing.T) {
+func TestHermesGatewayResumeStartupRetryEligibility(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		mutate func(*db.AgentTaskQueue)
@@ -40,20 +41,49 @@ func TestHermesGatewayResumeRetryEligibility(t *testing.T) {
 			task := db.AgentTaskQueue{Status: "running", Attempt: 1, MaxAttempts: 2, IssueID: pgtype.UUID{Bytes: [16]byte{1}, Valid: true}, SessionID: pgtype.Text{String: "existing-session", Valid: true}}
 			tc.mutate(&task)
 			reason := taskfailure.Classify(hermesStartupError).String()
-			if got := hermesGatewayResumeRetryEligible(reason, hermesStartupError, task); got != tc.want {
+			if got := hermesGatewayStartupRetryEligible(reason, hermesStartupError, task); got != tc.want {
 				t.Fatalf("eligible = %v, want %v", got, tc.want)
 			}
-			if hermesGatewayResumeRetryEligible("agent_error.context_overflow", hermesStartupError, task) {
+			if hermesGatewayStartupRetryEligible("agent_error.context_overflow", hermesStartupError, task) {
 				t.Fatal("unsafe reason retried")
 			}
-			if hermesGatewayResumeRetryEligible(reason, "hermes session/resume failed: Internal error", task) {
+			if hermesGatewayStartupRetryEligible(reason, "hermes session/resume failed: Internal error", task) {
 				t.Fatal("unrelated error retried")
 			}
-			if hermesGatewayResumeRetryEligible(reason, "hermes session/resume failed: authentication failed", task) {
+			if hermesGatewayStartupRetryEligible(reason, "hermes session/resume failed: authentication failed", task) {
 				t.Fatal("auth error retried")
 			}
 			if retryEligible(reason, task) {
 				t.Fatal("historical sweeper must not retry this class")
+			}
+		})
+	}
+}
+
+func TestHermesGatewayNewSessionRetryEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*db.AgentTaskQueue)
+		want   bool
+	}{
+		{"issue", func(t *db.AgentTaskQueue) {}, true},
+		{"chat", func(t *db.AgentTaskQueue) { t.ChatSessionID = t.IssueID; t.IssueID = pgtype.UUID{} }, true},
+		{"autopilot", func(t *db.AgentTaskQueue) { t.AutopilotRunID = t.IssueID; t.IssueID = pgtype.UUID{} }, true},
+		{"fresh forced", func(t *db.AgentTaskQueue) { t.ForceFreshSession = true }, false},
+		{"retired", func(t *db.AgentTaskQueue) { t.RetiredSessionID = pgtype.Text{String: "ses_retired", Valid: true} }, false},
+		{"rollout missing", func(t *db.AgentTaskQueue) { t.SessionRolloutMissing = true }, false},
+		{"budget exhausted", func(t *db.AgentTaskQueue) { t.Attempt = 2 }, false},
+		{"retry disabled", func(t *db.AgentTaskQueue) { t.MaxAttempts = 1 }, false},
+		{"triage", func(t *db.AgentTaskQueue) { t.Context = []byte(`{"type":"triage"}`) }, false},
+		{"cancelled", func(t *db.AgentTaskQueue) { t.Status = "cancelled" }, false},
+		{"unowned", func(t *db.AgentTaskQueue) { t.IssueID = pgtype.UUID{} }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := db.AgentTaskQueue{Status: "running", Attempt: 1, MaxAttempts: 2, IssueID: pgtype.UUID{Bytes: [16]byte{1}, Valid: true}}
+			tc.mutate(&task)
+			reason := taskfailure.Classify(hermesNewSessionStartupError).String()
+			if got := hermesGatewayStartupRetryEligible(reason, hermesNewSessionStartupError, task); got != tc.want {
+				t.Fatalf("eligible = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -67,8 +97,8 @@ func TestHermesGatewayRetryDelay(t *testing.T) {
 	}
 }
 
-func TestHermesGatewayResumeRetryTransaction(t *testing.T) {
-	for _, name := range []string{"issue", "chat", "exhausted", "disabled", "second attempt", "no session", "unsafe", "triage", "autopilot", "cancelled", "unrelated", "authentication", "pending successor", "missing rollout", "retired session", "historical"} {
+func TestHermesGatewayStartupRetryTransaction(t *testing.T) {
+	for _, name := range []string{"issue", "chat", "exhausted", "disabled", "second attempt", "no session", "unsafe", "triage", "autopilot", "cancelled", "unrelated", "authentication", "pending successor", "missing rollout", "retired session", "historical", "new issue", "new chat", "new autopilot", "new forced fresh", "new historical"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			pool := newResolveOriginatorPool(t)
@@ -86,7 +116,11 @@ func TestHermesGatewayResumeRetryTransaction(t *testing.T) {
 			raw, reason, sessionID := hermesStartupError, "", "ses_existing"
 			missing, retired := false, ""
 			switch name {
-			case "chat":
+			case "new issue", "new chat", "new autopilot", "new forced fresh", "new historical":
+				raw, sessionID = hermesNewSessionStartupError, ""
+			}
+			switch name {
+			case "chat", "new chat":
 				cols["issue_id"] = nil
 				cols["chat_session_id"] = fx.ChatSession(t, agent)
 			case "exhausted":
@@ -102,12 +136,17 @@ func TestHermesGatewayResumeRetryTransaction(t *testing.T) {
 				cols["force_fresh_session"] = true
 			case "triage":
 				cols["context"] = []byte(`{"type":"triage"}`)
-			case "autopilot":
+			case "autopilot", "new autopilot":
 				autopilot := fx.Insert(t, "autopilot", testutil.Cols{
 					"workspace_id": workspace, "title": "fixture autopilot", "assignee_type": "agent", "assignee_id": agent,
 					"status": "active", "execution_mode": "run_only", "created_by_type": "member", "created_by_id": user,
 				})
 				cols["autopilot_run_id"] = fx.Insert(t, "autopilot_run", testutil.Cols{"autopilot_id": autopilot, "source": "manual", "status": "running"})
+				if name == "new autopilot" {
+					cols["issue_id"] = nil
+				}
+			case "new forced fresh":
+				cols["force_fresh_session"] = true
 			case "cancelled":
 				cols["status"] = "cancelled"
 			case "unrelated":
@@ -118,7 +157,7 @@ func TestHermesGatewayResumeRetryTransaction(t *testing.T) {
 				missing = true
 			case "retired session":
 				retired = "ses_existing"
-			case "historical":
+			case "historical", "new historical":
 				cols["status"] = "failed"
 				cols["failure_reason"] = "agent_error.provider_server_error"
 				cols["error"] = raw
@@ -133,7 +172,7 @@ func TestHermesGatewayResumeRetryTransaction(t *testing.T) {
 			before := time.Now()
 			var parent *db.AgentTaskQueue
 			var err error
-			if name == "historical" {
+			if name == "historical" || name == "new historical" {
 				row, e := q.GetAgentTask(ctx, mustHermesTestUUID(parentID))
 				if e != nil {
 					t.Fatal(e)
@@ -150,7 +189,7 @@ func TestHermesGatewayResumeRetryTransaction(t *testing.T) {
 			}
 			var n int
 			fx.QueryRow(t, `SELECT count(*) FROM agent_task_queue WHERE parent_task_id = $1`, parentID).Scan(&n)
-			want := name == "issue" || name == "chat"
+			want := name == "issue" || name == "chat" || name == "new issue" || name == "new chat" || name == "new autopilot"
 			if !want {
 				if n != 0 {
 					t.Fatalf("unexpected children: %d", n)
@@ -172,6 +211,14 @@ func TestHermesGatewayResumeRetryTransaction(t *testing.T) {
 			if !child.FireAt.Valid || child.FireAt.Time.Before(before.Add(5*time.Second)) || child.FireAt.Time.After(time.Now().Add(10*time.Second)) {
 				t.Fatalf("fire_at = %+v", child.FireAt)
 			}
+			if name == "new autopilot" {
+				(&AutopilotService{Queries: q, Bus: events.New()}).SyncRunFromTask(ctx, *parent)
+				var status string
+				fx.QueryRow(t, `SELECT status FROM autopilot_run WHERE id = $1`, child.AutopilotRunID).Scan(&status)
+				if status != "running" {
+					t.Fatalf("autopilot settled before retry: %q", status)
+				}
+			}
 			// Repeated completion callbacks and orphan sweeping cannot add a sibling.
 			_, _ = svc.FailTask(ctx, mustHermesTestUUID(parentID), raw, sessionID, "/fixture/workdir", "", reason, false, "", "")
 			if retry, e := svc.MaybeRetryFailedTask(ctx, *parent); e != nil || retry != nil {
@@ -183,12 +230,21 @@ func TestHermesGatewayResumeRetryTransaction(t *testing.T) {
 			}
 			// Even a larger configured budget permits no second startup recovery.
 			fx.Exec(t, `UPDATE agent_task_queue SET status='running', max_attempts=10 WHERE id=$1`, childID)
-			if _, e := svc.FailTask(ctx, child.ID, raw, sessionID, "/fixture/workdir", "", reason, false, "", ""); e != nil {
+			second, e := svc.FailTask(ctx, child.ID, raw, sessionID, "/fixture/workdir", "", reason, false, "", "")
+			if e != nil {
 				t.Fatal(e)
 			}
 			fx.QueryRow(t, `SELECT count(*) FROM agent_task_queue WHERE parent_task_id=$1`, childID).Scan(&n)
 			if n != 0 {
 				t.Fatalf("second recovery created %d children", n)
+			}
+			if name == "new autopilot" {
+				(&AutopilotService{Queries: q, Bus: events.New()}).SyncRunFromTask(ctx, *second)
+				var status string
+				fx.QueryRow(t, `SELECT status FROM autopilot_run WHERE id = $1`, child.AutopilotRunID).Scan(&status)
+				if status != "failed" {
+					t.Fatalf("autopilot did not settle after final attempt: %q", status)
+				}
 			}
 		})
 	}

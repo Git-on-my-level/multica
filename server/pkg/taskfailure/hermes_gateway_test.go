@@ -17,8 +17,12 @@ func TestHermesGatewayStartingDeadline(t *testing.T) {
 		"arbitrary internal": "hermes session/resume failed: Internal error",
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got := HermesGatewayStartingDeadline(text); got != (name == "exact") {
-				t.Fatalf("match = %v", got)
+			want := name == "exact" || name == "new session"
+			if got := HermesGatewayStartingDeadline(text); got != want {
+				t.Fatalf("match = %v, want %v", got, want)
+			}
+			if got := HermesGatewayNewSessionStartingDeadline(text); got != (name == "new session") {
+				t.Fatalf("new-session match = %v", got)
 			}
 		})
 	}

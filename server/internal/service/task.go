@@ -5970,7 +5970,7 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 			}
 			ordinaryRetry := retryEligible(failureReason, parent) &&
 				(failureReason != string(taskfailure.ReasonRuntimeOffline) || !ResumeUnsafeFailure(failureReason, errMsg))
-			startupRecovery := launcherClaim == nil && hermesGatewayResumeRetryEligible(failureReason, errMsg, parent)
+			startupRecovery := launcherClaim == nil && hermesGatewayStartupRetryEligible(failureReason, errMsg, parent)
 			wantRetry = ordinaryRetry || startupRecovery
 			if launcherClaim != nil {
 				wantRetry = launcherRecoveryEligible(parent, ordinaryRetry)
@@ -6167,7 +6167,7 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 		if createRetry && launcherClaim != nil {
 			createRetry = launcherRecoveryEligible(t, retryEligible(failureReason, t))
 		} else if hermesStartupFailure {
-			createRetry = createRetry && hermesGatewayResumeRetryEligible(failureReason, errMsg, t)
+			createRetry = createRetry && hermesGatewayStartupRetryEligible(failureReason, errMsg, t)
 		} else if failureReason == string(taskfailure.ReasonRuntimeOffline) || isInterruptedDaemonRecovery(failureReason, t) {
 			createRetry = createRetry && retryEligible(failureReason, t)
 		}
@@ -6449,18 +6449,25 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 	return &task, true, nil
 }
 
-// hermesGatewayResumeRetryEligible is deliberately only used by the live
+// hermesGatewayStartupRetryEligible is deliberately only used by the live
 // failure transaction. Orphan sweeping must not revive historical failures.
-func hermesGatewayResumeRetryEligible(reason, raw string, t db.AgentTaskQueue) bool {
-	return reason == taskfailure.ReasonAgentProviderServerError.String() &&
-		taskfailure.HermesGatewayStartingDeadline(raw) &&
-		(t.Status == "running" || t.Status == "dispatched" || t.Status == "failed") &&
-		t.Attempt == 1 && t.Attempt < t.MaxAttempts &&
-		!t.AutopilotRunID.Valid && !IsTriageTask(t) &&
+func hermesGatewayStartupRetryEligible(reason, raw string, t db.AgentTaskQueue) bool {
+	if reason != taskfailure.ReasonAgentProviderServerError.String() ||
+		!taskfailure.HermesGatewayStartingDeadline(raw) ||
+		(t.Status != "running" && t.Status != "dispatched" && t.Status != "failed") ||
+		t.Attempt != 1 || t.Attempt >= t.MaxAttempts || IsTriageTask(t) ||
+		t.ForceFreshSession || t.SessionRolloutMissing || t.RetiredSessionID.Valid ||
+		ResumeUnsafeFailure(reason, raw) {
+		return false
+	}
+	if taskfailure.HermesGatewayNewSessionStartingDeadline(raw) {
+		// session/new failed before any prompt or tool call. Unlike resume, it
+		// needs no existing session and cannot double-fire an autopilot action.
+		return t.IssueID.Valid || t.ChatSessionID.Valid || t.AutopilotRunID.Valid
+	}
+	return !t.AutopilotRunID.Valid &&
 		(t.IssueID.Valid || t.ChatSessionID.Valid) &&
-		t.SessionID.Valid && t.SessionID.String != "" &&
-		!t.ForceFreshSession && !t.SessionRolloutMissing && !t.RetiredSessionID.Valid &&
-		!ResumeUnsafeFailure(reason, raw)
+		t.SessionID.Valid && t.SessionID.String != ""
 }
 
 func hermesGatewayRetryDelay() time.Duration {

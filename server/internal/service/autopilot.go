@@ -1348,6 +1348,16 @@ func (s *AutopilotService) SyncRunFromTask(ctx context.Context, task db.AgentTas
 	if !task.AutopilotRunID.Valid {
 		return
 	}
+	if task.Status == "failed" {
+		hasRetry, err := s.Queries.HasRetryTaskForParent(ctx, task.ID)
+		if err != nil {
+			slog.Warn("autopilot run retry lookup failed", "task_id", util.UUIDToString(task.ID), "error", err)
+			return
+		}
+		if hasRetry {
+			return
+		}
+	}
 
 	run, err := s.Queries.GetAutopilotRun(ctx, task.AutopilotRunID)
 	if err != nil || run.Status != "running" {
