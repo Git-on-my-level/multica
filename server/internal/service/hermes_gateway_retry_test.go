@@ -245,6 +245,13 @@ func TestHermesGatewayStartupRetryTransaction(t *testing.T) {
 				if status != "failed" {
 					t.Fatalf("autopilot did not settle after final attempt: %q", status)
 				}
+				// A delayed repair can replay the parent after its child settled.
+				fx.Exec(t, `UPDATE autopilot_run SET status='running' WHERE id=$1`, child.AutopilotRunID)
+				(&AutopilotService{Queries: q, Bus: events.New()}).SyncRunFromTask(ctx, *parent)
+				fx.QueryRow(t, `SELECT status FROM autopilot_run WHERE id = $1`, child.AutopilotRunID).Scan(&status)
+				if status != "failed" {
+					t.Fatalf("terminal child held the parent open: %q", status)
+				}
 			}
 		})
 	}

@@ -5308,6 +5308,22 @@ func (q *Queries) GetWorkspaceAgentRunCounts(ctx context.Context, workspaceID pg
 	return items, nil
 }
 
+const hasActiveRetryTaskForParent = `-- name: HasActiveRetryTaskForParent :one
+SELECT EXISTS (
+    SELECT 1 FROM agent_task_queue
+    WHERE parent_task_id = $1
+      AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred')
+)
+`
+
+// A terminal retry settles its own work and must not hold the parent open.
+func (q *Queries) HasActiveRetryTaskForParent(ctx context.Context, parentTaskID pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, hasActiveRetryTaskForParent, parentTaskID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const hasActiveTaskForIssue = `-- name: HasActiveTaskForIssue :one
 SELECT count(*) > 0 AS has_active FROM agent_task_queue
 WHERE issue_id = $1 AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory')
