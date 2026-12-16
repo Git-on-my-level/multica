@@ -38,12 +38,12 @@ const (
 	DefaultCodexHandshakeTimeout          = 30 * time.Second
 	DefaultCodexTurnInterruptTimeout      = 2 * time.Second
 	DefaultCodexThreadHandshakeTimeout    = 60 * time.Second
-	// DefaultOpenCodeIdleWatchdog shortens the no-message budget for OpenCode
-	// runs while they are not executing a tool. OpenCode streams text and tool
-	// events incrementally, so a completely silent interval here covers both a
-	// missing first model token and a stalled response stream. The generic
+	// DefaultOpenCodeIdleWatchdog leaves OpenCode on the generic no-message
+	// budget. Reasoning models can legitimately exceed a shorter provider-
+	// specific window between ACP updates, including after a completed tool
+	// call. Operators can still opt into a shorter window; the generic
 	// AgentIdleWatchdog remains the global enable/disable switch.
-	DefaultOpenCodeIdleWatchdog = 10 * time.Minute
+	DefaultOpenCodeIdleWatchdog = 0
 	// DefaultAgentIdleWatchdog is the per-task safety net that force-stops a
 	// run when the backend has emitted no message for this long AND its
 	// message queue is empty. Backends like Claude Code can hang indefinitely

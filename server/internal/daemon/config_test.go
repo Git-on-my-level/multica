@@ -1002,8 +1002,8 @@ func TestLoadConfig_OpenCodeIdleWatchdog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig with default: %v", err)
 	}
-	if cfg.OpenCodeIdleWatchdog != DefaultOpenCodeIdleWatchdog {
-		t.Fatalf("OpenCodeIdleWatchdog = %s, want default %s", cfg.OpenCodeIdleWatchdog, DefaultOpenCodeIdleWatchdog)
+	if cfg.OpenCodeIdleWatchdog != 0 {
+		t.Fatalf("OpenCodeIdleWatchdog = %s, want zero so the generic idle watchdog remains effective", cfg.OpenCodeIdleWatchdog)
 	}
 
 	t.Setenv("MULTICA_OPENCODE_IDLE_WATCHDOG", "7m")
