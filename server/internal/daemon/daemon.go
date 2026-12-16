@@ -10399,8 +10399,11 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	model, thinkingLevel, serviceTier = selection.Model, selection.ThinkingLevel, selection.ServiceTier
 
 	var idleWatchdogTimeout time.Duration
-	if provider == "opencode" || provider == "codearts" {
+	switch provider {
+	case "opencode":
 		idleWatchdogTimeout = d.cfg.OpenCodeIdleWatchdog
+	case "codearts":
+		idleWatchdogTimeout = d.cfg.CodeArtsIdleWatchdog
 	}
 	execOpts := agent.ExecOptions{
 		SkillInvocation:            skillInvocation,
