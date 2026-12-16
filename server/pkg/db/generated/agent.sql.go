@@ -3523,6 +3523,7 @@ WITH victims AS (
           OR EXISTS (
               SELECT 1 FROM agent_runtime r
               WHERE r.id = agent_task_queue.runtime_id
+                AND r.status <> 'online'
                 AND COALESCE(r.last_seen_at, r.updated_at) <
                     now() - make_interval(secs => $1::double precision)
           )
@@ -3552,6 +3553,7 @@ WHERE t.id = v.id
       OR EXISTS (
           SELECT 1 FROM agent_runtime r
           WHERE r.id = t.runtime_id
+            AND r.status <> 'online'
             AND COALESCE(r.last_seen_at, r.updated_at) <
                 now() - make_interval(secs => $1::double precision)
       )
@@ -3569,10 +3571,11 @@ type ExpireStaleQueuedTasksParams struct {
 	MaxPerTick         int32   `json:"max_per_tick"`
 }
 
-// Expire queued work only when both the task's waiting age and the runtime's
-// heartbeat age exceed reconnect grace. Busy but heartbeating runtimes keep their
-// queues regardless of length. Read heartbeat age directly so a stale online
-// status cannot strand tasks. Missing runtime references are handled defensively.
+// Expire queued work only when the task has waited beyond reconnect grace AND
+// its runtime has been offline for longer than that grace (last_seen_at on an
+// offline row is the last moment it was known alive). Online runtimes keep
+// their queues regardless of length. Missing runtime references are handled
+// defensively.
 //
 // runtime_offline retries have a separate reconnect expiry policy and are exempt.
 // Select bounded victims with SKIP LOCKED, then re-check status and liveness in
@@ -3917,11 +3920,9 @@ WITH victims AS (
           SELECT 1 FROM agent_runtime runtime
           WHERE runtime.id = retry.runtime_id
             AND runtime.status = 'online'
-            AND COALESCE(runtime.last_seen_at, runtime.updated_at) >=
-                now() - make_interval(secs => $2::double precision)
       )
     ORDER BY retry.fire_at, retry.created_at
-    LIMIT $3::int
+    LIMIT $2::int
     FOR UPDATE OF retry SKIP LOCKED
 )
 UPDATE agent_task_queue AS retry
@@ -3944,15 +3945,12 @@ WHERE retry.id = victims.id
       SELECT 1 FROM agent_runtime runtime
       WHERE runtime.id = retry.runtime_id
         AND runtime.status = 'online'
-        AND COALESCE(runtime.last_seen_at, runtime.updated_at) >=
-            now() - make_interval(secs => $2::double precision)
   )
 RETURNING retry.id, retry.agent_id, retry.issue_id, retry.status, retry.priority, retry.dispatched_at, retry.started_at, retry.completed_at, retry.result, retry.error, retry.created_at, retry.context, retry.runtime_id, retry.session_id, retry.work_dir, retry.trigger_comment_id, retry.chat_session_id, retry.autopilot_run_id, retry.attempt, retry.max_attempts, retry.parent_task_id, retry.failure_reason, retry.trigger_summary, retry.force_fresh_session, retry.is_leader_task, retry.wait_reason, retry.initiator_user_id, retry.handoff_note, retry.prepare_lease_expires_at, retry.squad_id, retry.runtime_mcp_overlay, retry.escalation_for_task_id, retry.fire_at, retry.originator_user_id, retry.runtime_connected_apps, retry.coalesced_comment_ids, retry.delivered_comment_ids, retry.chat_input_task_id, retry.chat_finalize_deferred_at, retry.originator_source, retry.delegated_from_task_id, retry.retry_of_task_id, retry.rerun_of_task_id, retry.rule_version_id, retry.trigger_evidence_kind, retry.trigger_evidence_ref_id, retry.accountable_user_id, retry.session_rollout_missing, retry.retired_session_id, retry.quick_actions_disabled, retry.regenerate_quick_actions_for, retry.branch_name, retry.durable_work_dir, retry.channel_context_revision, retry.comment_thread_id, retry.cancelled_by_type, retry.cancelled_by_id, retry.cancelled_by_name, retry.issue_snapshot, retry.workflow_step, retry.usage_squad_id, retry.doc_id, retry.doc_thread_id, retry.doc_comment_id, retry.transcript_purged_at, retry.transcript_purged_by, retry.first_dispatched_at, retry.autopilot_overload_without_output
 `
 
 type FailExpiredRuntimeReconnectRetriesParams struct {
 	ReconnectGraceSecs float64 `json:"reconnect_grace_secs"`
-	RuntimeStaleSecs   float64 `json:"runtime_stale_secs"`
 	MaxPerTick         int32   `json:"max_per_tick"`
 }
 
@@ -3964,7 +3962,7 @@ type FailExpiredRuntimeReconnectRetriesParams struct {
 // lineage discriminator; provider backoff and other deferred task types are
 // intentionally excluded.
 func (q *Queries) FailExpiredRuntimeReconnectRetries(ctx context.Context, arg FailExpiredRuntimeReconnectRetriesParams) ([]AgentTaskQueue, error) {
-	rows, err := q.db.Query(ctx, failExpiredRuntimeReconnectRetries, arg.ReconnectGraceSecs, arg.RuntimeStaleSecs, arg.MaxPerTick)
+	rows, err := q.db.Query(ctx, failExpiredRuntimeReconnectRetries, arg.ReconnectGraceSecs, arg.MaxPerTick)
 	if err != nil {
 		return nil, err
 	}
@@ -4066,23 +4064,20 @@ WHERE (
     AND dispatched_at < now() - make_interval(secs => $1::double precision)
     AND (prepare_lease_expires_at IS NULL OR prepare_lease_expires_at < now())
     AND COALESCE((
-      SELECT (
-          r.status = 'online'
-          AND COALESCE(r.last_seen_at, r.updated_at) >=
-              now() - make_interval(secs => $2::double precision)
-        )
+      SELECT r.status = 'online'
         OR COALESCE(r.last_seen_at, r.updated_at) <
-           now() - make_interval(secs => $3::double precision)
+           now() - make_interval(secs => $2::double precision)
       FROM agent_runtime r
       WHERE r.id = agent_task_queue.runtime_id
     ), true)
   )
    OR (
     status = 'running'
-    AND started_at < now() - make_interval(secs => $4::double precision)
+    AND started_at < now() - make_interval(secs => $3::double precision)
     AND NOT COALESCE((
-      SELECT COALESCE(r.last_seen_at, r.updated_at) >=
-             now() - make_interval(secs => $3::double precision)
+      SELECT r.status = 'online'
+           OR COALESCE(r.last_seen_at, r.updated_at) >=
+             now() - make_interval(secs => $2::double precision)
       FROM agent_runtime r
       WHERE r.id = agent_task_queue.runtime_id
     ), false)
@@ -4092,7 +4087,6 @@ RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, c
 
 type FailStaleTasksParams struct {
 	DispatchTimeoutSecs       float64 `json:"dispatch_timeout_secs"`
-	RuntimeStaleSecs          float64 `json:"runtime_stale_secs"`
 	RuntimeReconnectGraceSecs float64 `json:"runtime_reconnect_grace_secs"`
 	RunningTimeoutSecs        float64 `json:"running_timeout_secs"`
 }
@@ -4106,15 +4100,19 @@ type FailStaleTasksParams struct {
 //   - Dispatched: `prepare_lease_expires_at` is refreshed every 15s by the
 //     daemon between claim and StartTask (see startTaskPrepareLeaseExtender).
 //     A live lease excludes the row. An expired lease may fail immediately on
-//     a healthy runtime, but a disconnected runtime gets the same reconnect
+//     an online runtime, but a disconnected runtime gets the same reconnect
 //     grace as a running task.
 //
 //   - Running: no per-task lease is renewed once StartTask fires, so we key
-//     off the daemon-wide heartbeat instead — `agent_runtime.last_seen_at`,
-//     which the daemon bumps every ~15s while it is up. A running task is not
-//     killed until that heartbeat has been absent for the full reconnect
-//     grace, even when its own wall-clock timeout elapsed earlier. This keeps
+//     off the runtime instead. An online runtime is alive; an offline one is
+//     given the full reconnect grace counted from `agent_runtime.last_seen_at`,
+//     which every offline transition stamps with the last moment the runtime
+//     was known alive. A running task is not killed until that grace has
+//     elapsed, even when its own wall-clock timeout elapsed earlier. This keeps
 //     healthy multi-hour work alive through a network partition.
+//
+// Liveness is agent_runtime.status, never heartbeat age: last_seen_at is not
+// a heartbeat clock for online rows (MUL-10946).
 //
 // The daemon-dead case is recovered immediately when that daemon restarts via
 // RecoverOrphanedTasksForRuntime. Until then, this query and
@@ -4137,12 +4135,7 @@ type FailStaleTasksParams struct {
 // "stuck". If the daemon dies, RecoverOrphanedTasksForRuntime reclaims
 // those rows at restart.
 func (q *Queries) FailStaleTasks(ctx context.Context, arg FailStaleTasksParams) ([]AgentTaskQueue, error) {
-	rows, err := q.db.Query(ctx, failStaleTasks,
-		arg.DispatchTimeoutSecs,
-		arg.RuntimeStaleSecs,
-		arg.RuntimeReconnectGraceSecs,
-		arg.RunningTimeoutSecs,
-	)
+	rows, err := q.db.Query(ctx, failStaleTasks, arg.DispatchTimeoutSecs, arg.RuntimeReconnectGraceSecs, arg.RunningTimeoutSecs)
 	if err != nil {
 		return nil, err
 	}
@@ -4245,13 +4238,9 @@ WHERE status = 'dispatched'
   -- A scalar subquery, unlike EXISTS, cannot become a hashed SubPlan, so
   -- generic plans also look the runtime up by primary key.
   AND COALESCE((
-    SELECT (
-        r.status = 'online'
-        AND COALESCE(r.last_seen_at, r.updated_at) >=
-            now() - make_interval(secs => $3::double precision)
-      )
+    SELECT r.status = 'online'
       OR COALESCE(r.last_seen_at, r.updated_at) <
-         now() - make_interval(secs => $4::double precision)
+         now() - make_interval(secs => $3::double precision)
     FROM agent_runtime r
     WHERE r.id = agent_task_queue.runtime_id
   ), true)
@@ -4261,7 +4250,6 @@ RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, c
 type FailUndeliveredDispatchedTasksParams struct {
 	DeliveryWindowSecs        float64 `json:"delivery_window_secs"`
 	DispatchTimeoutSecs       float64 `json:"dispatch_timeout_secs"`
-	RuntimeStaleSecs          float64 `json:"runtime_stale_secs"`
 	RuntimeReconnectGraceSecs float64 `json:"runtime_reconnect_grace_secs"`
 }
 
@@ -4274,12 +4262,7 @@ type FailUndeliveredDispatchedTasksParams struct {
 // query only differs in the reason it records, and the sweeper runs it first. Rows with NULL first_dispatched_at (dispatched before the
 // column existed) are left to FailStaleTasks.
 func (q *Queries) FailUndeliveredDispatchedTasks(ctx context.Context, arg FailUndeliveredDispatchedTasksParams) ([]AgentTaskQueue, error) {
-	rows, err := q.db.Query(ctx, failUndeliveredDispatchedTasks,
-		arg.DeliveryWindowSecs,
-		arg.DispatchTimeoutSecs,
-		arg.RuntimeStaleSecs,
-		arg.RuntimeReconnectGraceSecs,
-	)
+	rows, err := q.db.Query(ctx, failUndeliveredDispatchedTasks, arg.DeliveryWindowSecs, arg.DispatchTimeoutSecs, arg.RuntimeReconnectGraceSecs)
 	if err != nil {
 		return nil, err
 	}
@@ -4431,8 +4414,8 @@ type GetAgentBySystemKeyParams struct {
 // nothing server-side may key off it.
 //
 // Archived rows are included (an active row wins): an archived Mika still holds
-// the workspace's slot and her name, so callers must see it to refuse a second
-// one rather than insert past it.
+// the workspace's slot, so callers must see it to refuse a second one rather
+// than insert past it.
 func (q *Queries) GetAgentBySystemKey(ctx context.Context, arg GetAgentBySystemKeyParams) (Agent, error) {
 	row := q.db.QueryRow(ctx, getAgentBySystemKey, arg.WorkspaceID, arg.SystemKey)
 	var i Agent
@@ -5610,6 +5593,41 @@ func (q *Queries) HasTaskForIssue(ctx context.Context, issueID pgtype.UUID) (boo
 	return exists, err
 }
 
+const hasUnstartedTaskForIssueAndAgent = `-- name: HasUnstartedTaskForIssueAndAgent :one
+SELECT count(*) > 0 AS has_unstarted FROM agent_task_queue
+WHERE context->>'wakeup_id' IS NULL AND issue_id = $1 AND agent_id = $2
+  AND (
+    status IN ('queued', 'dispatched', 'waiting_local_directory')
+    OR (status = 'deferred' AND context->>'channel_issue_media_pending' = 'true')
+  )
+  AND (
+    COALESCE($3::text, '') = ''
+    OR context->>'head_sha' = $3::text
+  )
+`
+
+type HasUnstartedTaskForIssueAndAgentParams struct {
+	IssueID pgtype.UUID `json:"issue_id"`
+	AgentID pgtype.UUID `json:"agent_id"`
+	HeadSha pgtype.Text `json:"head_sha"`
+}
+
+// Returns true when the agent already holds a run for the issue that has not
+// started executing: queued, dispatched, or parked in waiting_local_directory
+// behind a busy local directory (plus the explicitly-marked channel-media
+// deferred task). Status promotion (backlog -> active) uses this to reuse an
+// existing run instead of queueing a second one that would start as soon as the
+// first finishes (#12644). Unlike HasPendingTaskForIssueAndAgent it includes
+// waiting_local_directory, because that run is already claimed and will still
+// execute for this (issue, agent); it keeps the same TEN-356 head_sha keying and
+// ignores wakeup-owned rows.
+func (q *Queries) HasUnstartedTaskForIssueAndAgent(ctx context.Context, arg HasUnstartedTaskForIssueAndAgentParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasUnstartedTaskForIssueAndAgent, arg.IssueID, arg.AgentID, arg.HeadSha)
+	var has_unstarted bool
+	err := row.Scan(&has_unstarted)
+	return has_unstarted, err
+}
+
 const isTaskSessionRetired = `-- name: IsTaskSessionRetired :one
 SELECT EXISTS (
     SELECT 1 FROM agent_task_queue r
@@ -5661,6 +5679,31 @@ type LinkTaskToIssueParams struct {
 func (q *Queries) LinkTaskToIssue(ctx context.Context, arg LinkTaskToIssueParams) error {
 	_, err := q.db.Exec(ctx, linkTaskToIssue, arg.ID, arg.IssueID)
 	return err
+}
+
+const listActiveAgentAvatars = `-- name: ListActiveAgentAvatars :many
+SELECT avatar_url FROM agent
+WHERE workspace_id = $1 AND archived_at IS NULL AND kind = 'user'
+`
+
+func (q *Queries) ListActiveAgentAvatars(ctx context.Context, workspaceID pgtype.UUID) ([]pgtype.Text, error) {
+	rows, err := q.db.Query(ctx, listActiveAgentAvatars, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.Text{}
+	for rows.Next() {
+		var avatar_url pgtype.Text
+		if err := rows.Scan(&avatar_url); err != nil {
+			return nil, err
+		}
+		items = append(items, avatar_url)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listActiveAgentsByRuntime = `-- name: ListActiveAgentsByRuntime :many
@@ -6723,7 +6766,7 @@ func (q *Queries) ListOrphanedChatTasksForRuntime(ctx context.Context, runtimeID
 }
 
 const listPendingDelegatedFailureRecoveries = `-- name: ListPendingDelegatedFailureRecoveries :many
-SELECT recovery.id, recovery.issue_id, recovery.author_type, recovery.author_id, recovery.content, recovery.type, recovery.created_at, recovery.updated_at, recovery.parent_id, recovery.workspace_id, recovery.resolved_at, recovery.resolved_by_type, recovery.resolved_by_id, recovery.source_task_id, recovery.quick_action_id, recovery.via_plugin_id, recovery.revision, recovery.recovery_settled_at, recovery.deleted_at, recovery.suppressed_agent_ids, recovery.pinned_at, recovery.pinned_by_type, recovery.pinned_by_id
+SELECT recovery.id, recovery.issue_id, recovery.author_type, recovery.author_id, recovery.content, recovery.type, recovery.created_at, recovery.updated_at, recovery.parent_id, recovery.workspace_id, recovery.resolved_at, recovery.resolved_by_type, recovery.resolved_by_id, recovery.source_task_id, recovery.quick_action_id, recovery.via_plugin_id, recovery.revision, recovery.recovery_settled_at, recovery.deleted_at, recovery.suppressed_agent_ids, recovery.pinned_at, recovery.pinned_by_type, recovery.pinned_by_id, recovery.actor_source, recovery.actor_source_label
 FROM comment recovery
 JOIN agent_task_queue failed ON failed.id = recovery.source_task_id
 JOIN agent_task_queue source ON source.id = failed.delegated_from_task_id
@@ -6866,6 +6909,8 @@ func (q *Queries) ListPendingDelegatedFailureRecoveries(ctx context.Context, max
 			&i.PinnedAt,
 			&i.PinnedByType,
 			&i.PinnedByID,
+			&i.ActorSource,
+			&i.ActorSourceLabel,
 		); err != nil {
 			return nil, err
 		}
@@ -7197,6 +7242,57 @@ func (q *Queries) ListQueuedClaimCandidatesByRuntimes(ctx context.Context, runti
 			&i.TranscriptPurgedBy,
 			&i.FirstDispatchedAt,
 			&i.AutopilotOverloadWithoutOutput,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTaskGCStatuses = `-- name: ListTaskGCStatuses :many
+SELECT t.id, t.status, t.completed_at, rt.daemon_id, rt.owner_id
+FROM agent_task_queue t
+JOIN agent_runtime rt ON rt.id = t.runtime_id
+WHERE rt.workspace_id = $1
+  AND t.id = ANY($2::uuid[])
+`
+
+type ListTaskGCStatusesParams struct {
+	WorkspaceID pgtype.UUID   `json:"workspace_id"`
+	TaskIds     []pgtype.UUID `json:"task_ids"`
+}
+
+type ListTaskGCStatusesRow struct {
+	ID          pgtype.UUID        `json:"id"`
+	Status      string             `json:"status"`
+	CompletedAt pgtype.Timestamptz `json:"completed_at"`
+	DaemonID    pgtype.Text        `json:"daemon_id"`
+	OwnerID     pgtype.UUID        `json:"owner_id"`
+}
+
+// Daemon GC batch lookup. Tasks are authorized through the runtime they ran
+// on (MUL-8154), so the runtime must belong to the workspace and the caller
+// checks its binding. A task with no runtime has no provable executor and
+// reads as not found, matching the single-task gc-check endpoint.
+func (q *Queries) ListTaskGCStatuses(ctx context.Context, arg ListTaskGCStatusesParams) ([]ListTaskGCStatusesRow, error) {
+	rows, err := q.db.Query(ctx, listTaskGCStatuses, arg.WorkspaceID, arg.TaskIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTaskGCStatusesRow{}
+	for rows.Next() {
+		var i ListTaskGCStatusesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Status,
+			&i.CompletedAt,
+			&i.DaemonID,
+			&i.OwnerID,
 		); err != nil {
 			return nil, err
 		}
@@ -8925,7 +9021,7 @@ type NextDeferredTaskFireAtForRuntimesParams struct {
 
 // Returns the next future deferred task for a daemon's authorized runtime set,
 // or an eligible task that crossed fire_at during this claim. Overdue tasks
-// whose runtime is offline/stale or that are blocked by an existing issue+agent
+// whose runtime is offline or that are blocked by an existing issue+agent
 // occupant are omitted so they cannot cause a tight poll loop. Keep both fences
 // in sync with PromoteDueDeferredTasksForRuntimes: a task that cannot be
 // promoted must not advertise an immediate follow-up claim. The response

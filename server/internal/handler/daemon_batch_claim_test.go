@@ -128,7 +128,9 @@ func TestNextDeferredTaskFireAtForRuntimes_OmitsIneligibleOverdueTasks(t *testin
 		{name: "eligible", wantHint: true},
 		{name: "occupied", occupied: true},
 		{name: "runtime offline", runtimeCols: testutil.Cols{"status": "offline"}},
-		{name: "runtime stale", runtimeCols: testutil.Cols{
+		// Status is the only liveness input (MUL-10946): an online runtime
+		// with an old last_seen_at is still eligible.
+		{name: "runtime online with old last_seen_at", wantHint: true, runtimeCols: testutil.Cols{
 			"last_seen_at": testutil.Raw("now() - interval '10 minutes'"),
 			"updated_at":   testutil.Raw("now() - interval '10 minutes'"),
 		}},

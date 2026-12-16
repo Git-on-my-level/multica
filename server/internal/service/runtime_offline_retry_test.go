@@ -96,7 +96,7 @@ func TestRetryEligibleRuntimeOfflineReconciliation(t *testing.T) {
 				t.Fatal(err)
 			}
 			svc := NewTaskService(q, pool, nil, events.New())
-			failed, err := svc.FailTasksForOfflineRuntimes(ctx, db.FailTasksForOfflineRuntimesParams{ReconnectGraceSecs: 60, OfflineConfirmSecs: 30, MaxPerTick: 100})
+			failed, err := svc.FailTasksForOfflineRuntimes(ctx, db.FailTasksForOfflineRuntimesParams{ReconnectGraceSecs: 60, MaxPerTick: 100})
 			if err != nil {
 				t.Fatal(err)
 			}

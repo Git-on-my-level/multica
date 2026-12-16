@@ -197,7 +197,7 @@ func TestRunOwnedProcessTreePreservesActiveTaskAndUnrelatedProcess(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	unrelatedInfo, err := readCursorUnixProcessInfo(unrelatedPID)
+	unrelatedInfo, err := readUnixProcessInfo(unrelatedPID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,13 +240,13 @@ func TestRunOwnedProcessTreeRegistersFastExit(t *testing.T) {
 	})
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		info, readErr := readCursorUnixProcessInfo(cmd.Process.Pid)
+		info, readErr := readUnixProcessInfo(cmd.Process.Pid)
 		if readErr == nil && info.zombie {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	info, err := readCursorUnixProcessInfo(cmd.Process.Pid)
+	info, err := readUnixProcessInfo(cmd.Process.Pid)
 	if err != nil || !info.zombie {
 		t.Fatalf("fast-exit command did not exit before ownership registration: info=%+v err=%v", info, err)
 	}
@@ -273,7 +273,7 @@ func TestRunOwnedProcessTreeReapsOriginalGroupAfterRootExitsBeforeRegistration(t
 	var detachedStart uint64
 	t.Cleanup(func() {
 		if detachedPID > 0 && detachedStart != 0 {
-			info, err := readCursorUnixProcessInfo(detachedPID)
+			info, err := readUnixProcessInfo(detachedPID)
 			if err == nil && info.start == detachedStart && !info.zombie {
 				if process, findErr := os.FindProcess(detachedPID); findErr == nil {
 					_ = process.Kill()
@@ -292,7 +292,7 @@ func TestRunOwnedProcessTreeReapsOriginalGroupAfterRootExitsBeforeRegistration(t
 		t.Fatal(err)
 	}
 	detachedPID = pid
-	detachedInfo, err := readCursorUnixProcessInfo(pid)
+	detachedInfo, err := readUnixProcessInfo(pid)
 	if err != nil || detachedInfo.zombie {
 		t.Fatalf("detached fixture is not live: info=%+v err=%v", detachedInfo, err)
 	}
@@ -300,13 +300,13 @@ func TestRunOwnedProcessTreeReapsOriginalGroupAfterRootExitsBeforeRegistration(t
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		rootInfo, readErr := readCursorUnixProcessInfo(cmd.Process.Pid)
+		rootInfo, readErr := readUnixProcessInfo(cmd.Process.Pid)
 		if readErr == nil && rootInfo.zombie {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	rootInfo, err := readCursorUnixProcessInfo(cmd.Process.Pid)
+	rootInfo, err := readUnixProcessInfo(cmd.Process.Pid)
 	if err != nil || !rootInfo.zombie {
 		t.Fatalf("wrapper did not exit before registration: info=%+v err=%v", rootInfo, err)
 	}
@@ -356,7 +356,7 @@ func startRunOwnedFixture(t *testing.T, mode string) (*exec.Cmd, runTreeFixtureP
 	waitRunOwnedFixtureObserved(t, cmd, pids)
 	starts := make(map[int]uint64)
 	for _, pid := range []int{pids.Prepush, pids.Emulator, pids.Firestore} {
-		info, err := readCursorUnixProcessInfo(pid)
+		info, err := readUnixProcessInfo(pid)
 		if err != nil || info.zombie {
 			t.Fatalf("fixture process %d is not live: info=%+v err=%v", pid, info, err)
 		}
@@ -394,7 +394,7 @@ func waitRunOwnedFixtureObserved(t *testing.T, cmd *exec.Cmd, pids runTreeFixtur
 
 func assertRunFixtureGroups(t *testing.T, rootPID, rootSID int, pids runTreeFixturePIDs) {
 	t.Helper()
-	prepush, err := readCursorUnixProcessInfo(pids.Prepush)
+	prepush, err := readUnixProcessInfo(pids.Prepush)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +404,7 @@ func assertRunFixtureGroups(t *testing.T, rootPID, rootSID int, pids runTreeFixt
 	if sid, err := unix.Getsid(pids.Prepush); err != nil || sid != rootSID {
 		t.Fatalf("pre-push session = %d, err=%v; want wrapper session %d", sid, err, rootSID)
 	}
-	emulator, err := readCursorUnixProcessInfo(pids.Emulator)
+	emulator, err := readUnixProcessInfo(pids.Emulator)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func assertRunFixtureGroups(t *testing.T, rootPID, rootSID int, pids runTreeFixt
 	if sid, err := unix.Getsid(pids.Emulator); err != nil || sid != pids.Emulator || sid == rootSID {
 		t.Fatalf("emulator session = %d, err=%v; want detached session %d", sid, err, pids.Emulator)
 	}
-	firestore, err := readCursorUnixProcessInfo(pids.Firestore)
+	firestore, err := readUnixProcessInfo(pids.Firestore)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +504,7 @@ func runTreeFixtureExit(code int, format string, args ...any) {
 
 func assertRunOwnedIdentityAlive(t *testing.T, pid int, start uint64) {
 	t.Helper()
-	info, err := readCursorUnixProcessInfo(pid)
+	info, err := readUnixProcessInfo(pid)
 	if err != nil || info.start != start || info.zombie {
 		t.Fatalf("owned process identity %d/%d is not alive: info=%+v err=%v", pid, start, info, err)
 	}
@@ -514,12 +514,12 @@ func waitRunOwnedIdentityGone(t *testing.T, pid int, start uint64) {
 	t.Helper()
 	deadline := time.Now().Add(runProcessTreeKillGrace)
 	for time.Now().Before(deadline) {
-		info, err := readCursorUnixProcessInfo(pid)
+		info, err := readUnixProcessInfo(pid)
 		if piProcessMissing(pid, err) || (err == nil && (info.zombie || info.start != start)) {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	info, err := readCursorUnixProcessInfo(pid)
+	info, err := readUnixProcessInfo(pid)
 	t.Fatalf("owned process identity %d/%d survived cleanup: info=%+v err=%v", pid, start, info, err)
 }

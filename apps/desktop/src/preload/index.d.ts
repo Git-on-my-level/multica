@@ -5,6 +5,7 @@ import type { ContextMenuCommand, ContextMenuRequest } from "../shared/context-m
 import type { RendererRouteContextInput } from "../shared/renderer-route-context";
 import type { DiagnosticsControl } from "../shared/diagnostics-control";
 import type { FreezeBreadcrumb } from "../shared/freeze-breadcrumb";
+import type { AppConnectDeepLink } from "../shared/app-connect-deep-link";
 import type { DesktopAuthCallbackRejection } from "../shared/auth-session";
 import type {
   DesktopWindowContext,
@@ -12,6 +13,7 @@ import type {
 } from "../shared/issue-window";
 import type {
   ManualUpdateCheckResult,
+  UpdatePromptState,
   UpdaterDownloadState,
   UpdaterPreferences,
 } from "../shared/updater-types";
@@ -19,6 +21,10 @@ import type {
   DaemonStatus,
   DaemonPrefs,
   LocalRuntimeProbe,
+  StorageCleanRequest,
+  StorageCleanResult,
+  StorageFetchResult,
+  StorageRevealResult,
 } from "../shared/daemon-types";
 import type { TabSelectionShortcutKey } from "../shared/main-renderer-messages";
 import type {
@@ -80,6 +86,10 @@ interface DesktopAPI {
   onInviteOpen: (callback: (invitationId: string) => void) => () => void;
   /** Listen for issue links from the web once authentication is ready. */
   onIssueOpen: (callback: (url: string) => void) => () => void;
+  /** Listen for Connect App OAuth callbacks delivered via deep link. */
+  onAppConnectCallback?: (
+    callback: (payload: AppConnectDeepLink) => void,
+  ) => () => void;
   /** Open a URL in the default browser. */
   openExternal: (url: string) => Promise<void>;
   /** Initiate browser-based Desktop sign-in with a main-owned one-time nonce. */
@@ -276,10 +286,16 @@ interface DaemonAPI {
   stopLogStream: () => void;
   onLogLine: (callback: (line: string) => void) => () => void;
   openLogFile: () => Promise<{ success: boolean; error?: string }>;
+  getStorage: (opts?: { includeGit?: boolean; refresh?: boolean }) => Promise<StorageFetchResult>;
+  cleanStorage: (req: StorageCleanRequest) => Promise<StorageCleanResult>;
+  revealStoragePath: (targetPath: string) => Promise<StorageRevealResult>;
 }
 
 interface UpdaterAPI {
   getDownloadState: () => Promise<UpdaterDownloadState>;
+  getPromptState: () => Promise<UpdatePromptState>;
+  onPromptState: (callback: (state: UpdatePromptState) => void) => () => void;
+  dismissPrompt: (version: string) => Promise<void>;
   onDownloadState: (callback: (state: UpdaterDownloadState) => void) => () => void;
   onUpdateAvailable: (callback: (info: { version: string; releaseNotes?: string }) => void) => () => void;
   onDownloadProgress: (callback: (progress: { percent: number }) => void) => () => void;

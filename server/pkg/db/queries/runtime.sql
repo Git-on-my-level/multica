@@ -272,8 +272,11 @@ WHERE id = $1 AND status <> 'online'
                   AND metadata->'offline_reason'->>'launcher_unavailable' = 'true', false);
 
 -- name: SetAgentRuntimeOffline :exec
+-- The daemon is telling us it is going away, so it was seen just now. Every
+-- offline transition stamps last_seen_at: reconnect grace and runtime GC age
+-- offline rows by last_seen_at, and must not inherit an older value (MUL-10946).
 UPDATE agent_runtime
-SET status = 'offline', updated_at = now()
+SET status = 'offline', last_seen_at = now(), updated_at = now()
 WHERE id = $1;
 
 -- name: SetAgentRuntimeLauncherUnready :exec
@@ -295,6 +298,7 @@ WHERE id = @id;
 UPDATE agent_runtime
 SET status = 'offline',
     metadata = metadata || jsonb_build_object('offline_reason', @offline_reason::jsonb),
+    last_seen_at = now(),
     updated_at = now()
 WHERE id = $1;
 
@@ -332,39 +336,18 @@ RETURNING id, workspace_id, owner_id, daemon_id, provider;
 -- medium network partition must not terminate a daemon process that is still
 -- running locally; a real daemon restart is recovered separately through
 -- RecoverOrphanedTasksForRuntime. Bounded per tick so a large recovery backlog
--- cannot monopolise the sweeper transaction.
---
--- Reconnect grace is measured from updated_at, which every online→offline
--- write (MarkRuntimesOfflineByIDs, SetAgentRuntimeOffline, ForceOffline…)
--- stamps to now(). last_seen_at is the wrong clock here: Redis liveness can
--- keep a runtime status=online for hours while the batched DB flush lags, so
--- last_seen_at is already past @reconnect_grace_secs the instant the sweeper
--- finally flips the row. Using it failed in-flight Studio work 3–16 minutes
--- after a WS drop with error 'runtime went offline' (SCA-483). The heartbeat
--- column still drives SelectStaleOnlineRuntimes / claim freshness.
---
--- SCA-471: the offline verdict itself must survive one extra sweep
--- (@offline_confirm_secs = sweepInterval) before any task dies. The sweep
--- that flips a runtime offline and this fail stage run back-to-back in the
--- same tick, so without this gate a daemon that reconnects and heartbeats a
--- few seconds after that tick — inside one extra ~30s sweep — would still
--- lose its running tasks to a race it had already survived. A recovered
--- heartbeat flips the row online synchronously (offline→online commits
--- before the heartbeat returns), which is why gating on updated_at (the
--- offline transition timestamp) closes the race. This confirms the verdict;
--- it deliberately does NOT raise the 150s staleness threshold or the
--- reconnect grace.
+-- cannot monopolise the sweeper transaction. Every offline transition stamps
+-- last_seen_at, so the grace counts from the last moment the runtime was known
+-- alive; updated_at is only the fallback for a legacy row that never reported.
 WITH victims AS (
   SELECT task.id
   FROM agent_task_queue task
   JOIN agent_runtime runtime ON runtime.id = task.runtime_id
   WHERE task.status IN ('dispatched', 'running', 'waiting_local_directory')
     AND runtime.status = 'offline'
-    AND runtime.updated_at <
+    AND COALESCE(runtime.last_seen_at, runtime.updated_at) <
         now() - make_interval(secs => @reconnect_grace_secs::double precision)
-    AND runtime.updated_at <
-        now() - make_interval(secs => @offline_confirm_secs::double precision)
-  ORDER BY runtime.updated_at, task.created_at
+  ORDER BY COALESCE(runtime.last_seen_at, runtime.updated_at), task.created_at
   LIMIT @max_per_tick::int
   FOR UPDATE OF task SKIP LOCKED
 )
@@ -376,7 +359,6 @@ FROM victims
 WHERE task.id = victims.id
   AND task.status IN ('dispatched', 'running', 'waiting_local_directory')
 RETURNING task.*;
-
 -- name: ListAgentRuntimesByOwner :many
 SELECT * FROM agent_runtime
 WHERE workspace_id = $1 AND owner_id = $2
@@ -388,9 +370,10 @@ ORDER BY created_at ASC;
 -- sweeper cannot demote a runtime that just heartbeated): this variant is
 -- used by intentional revocation paths — e.g. removing a workspace member —
 -- where the caller has already decided the runtime should be offline
--- regardless of recent liveness.
+-- regardless of recent liveness. The row was online until this write, so
+-- last_seen_at is stamped now: reconnect grace and GC count from here.
 UPDATE agent_runtime
-SET status = 'offline', updated_at = now()
+SET status = 'offline', last_seen_at = now(), updated_at = now()
 WHERE id = ANY(@runtime_ids::uuid[]) AND status = 'online'
 RETURNING id, workspace_id, owner_id, daemon_id, provider;
 
@@ -807,3 +790,31 @@ SELECT pg_advisory_xact_lock(hashtextextended(sqlc.arg('runtime_id')::uuid::text
 -- idx_agent_task_queue_runtime_active (migration 606).
 SELECT count(*) FROM agent_task_queue
 WHERE runtime_id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory');
+
+-- name: MergeAgentRuntimeCLIToolsByDaemon :execrows
+-- Updates metadata.cli_tools on every runtime hosted by the same daemon in a
+-- workspace so companion CLI readiness (e.g. lark-cli) stays uniform across
+-- all providers on that machine.
+UPDATE agent_runtime
+SET metadata = jsonb_set(
+        COALESCE(metadata, '{}'::jsonb),
+        '{cli_tools}',
+        COALESCE(metadata->'cli_tools', '{}'::jsonb) || sqlc.arg('cli_tools')::jsonb,
+        true
+    ),
+    updated_at = now()
+WHERE workspace_id = @workspace_id
+  AND daemon_id = @daemon_id;
+
+-- name: MergeAgentRuntimeCLIToolsByID :execrows
+-- Single-runtime fallback when daemon_id is empty.
+UPDATE agent_runtime
+SET metadata = jsonb_set(
+        COALESCE(metadata, '{}'::jsonb),
+        '{cli_tools}',
+        COALESCE(metadata->'cli_tools', '{}'::jsonb) || sqlc.arg('cli_tools')::jsonb,
+        true
+    ),
+    updated_at = now()
+WHERE id = @id
+  AND workspace_id = @workspace_id;

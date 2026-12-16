@@ -196,7 +196,7 @@ func TestRetryEligibleDaemonShutdownTransitions(t *testing.T) {
 					// the deferred recovery must terminate after reconnect grace.
 					fx.Exec(t, `UPDATE agent_task_queue SET fire_at = now() - interval '2 hours' WHERE id = $1`, childID)
 					fx.Exec(t, `UPDATE agent_runtime SET status = 'online', last_seen_at = now() WHERE id = $1`, runtime)
-					expiry := db.FailExpiredRuntimeReconnectRetriesParams{ReconnectGraceSecs: 60, RuntimeStaleSecs: 30, MaxPerTick: 100}
+					expiry := db.FailExpiredRuntimeReconnectRetriesParams{ReconnectGraceSecs: 60, MaxPerTick: 100}
 					if _, err := svc.FailExpiredRuntimeReconnectRetries(ctx, expiry); err != nil {
 						t.Fatal(err)
 					}
@@ -416,7 +416,7 @@ func TestRetryEligibleDaemonShutdownChatOrdering(t *testing.T) {
 			case "expire":
 				fx.Exec(t, `UPDATE agent_task_queue SET fire_at=now()-interval '2 hours' WHERE id=$1`, recovery)
 				fx.Exec(t, `UPDATE agent_runtime SET status='offline',last_seen_at=now()-interval '2 hours' WHERE id=$1`, runtime)
-				if _, err := svc.FailExpiredRuntimeReconnectRetries(ctx, db.FailExpiredRuntimeReconnectRetriesParams{ReconnectGraceSecs: 60, RuntimeStaleSecs: 30, MaxPerTick: 100}); err != nil {
+				if _, err := svc.FailExpiredRuntimeReconnectRetries(ctx, db.FailExpiredRuntimeReconnectRetriesParams{ReconnectGraceSecs: 60, MaxPerTick: 100}); err != nil {
 					t.Fatal(err)
 				}
 				fx.Exec(t, `UPDATE agent_runtime SET status='online',last_seen_at=now() WHERE id=$1`, runtime)

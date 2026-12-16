@@ -185,6 +185,9 @@ func TestBusinessMetricsRegistryExposesAllFamilies(t *testing.T) {
 	exerciseEvent(m, analytics.EventAutopilotRunFailed, map[string]any{"cadence": "manual", "trigger_kind": "manual"})
 	exerciseEvent(m, analytics.EventFeedbackSubmitted, map[string]any{"kind": "general", "platform": "web"})
 	exerciseEvent(m, analytics.EventContactSalesSubmitted, map[string]any{"form_source": "page"})
+	exerciseEvent(m, analytics.EventTrialStarted, map[string]any{"trial_source": "new_workspace"})
+	exerciseEvent(m, analytics.EventCheckoutStarted, map[string]any{"checkout_kind": "subscription", "plan": "pro", "interval": "year"})
+	exerciseEvent(m, analytics.EventCheckoutCompleted, map[string]any{"checkout_kind": "subscription", "plan": "pro", "interval": "year"})
 
 	// Direct Record* helpers (no PostHog event source).
 	m.RecordAutopilotRunSkipped("manual", "throttled")
@@ -453,4 +456,40 @@ func TestBusinessMetricsUnpricedModelWithoutCostStaysAtZero(t *testing.T) {
 		"grok", "grok-composer-2.5-fast", "input", "local", "issue")); got != 0 {
 		t.Fatalf("recorded cost = %v, want 0", got)
 	}
+}
+
+func TestBusinessMetricsIssuePullRequestListAndSnapshotRefresh(t *testing.T) {
+	m := NewBusinessMetrics()
+	m.RecordIssuePullRequestList(true)
+	m.RecordIssuePullRequestList(false)
+	m.RecordIssuePullRequestList(false)
+	m.RecordGitHubPRSnapshotViewRefresh()
+	m.RecordGitHubPRSnapshotRefresh("unchanged")
+	m.RecordGitHubPRSnapshotRefresh("unchanged")
+	m.RecordGitHubPRSnapshotRefresh("changed")
+	m.RecordGitHubPRSnapshotRefresh("not-a-result")
+
+	if got := testutil.ToFloat64(m.issuePullRequestList.WithLabelValues(IssuePullRequestListEmpty)); got != 1 {
+		t.Fatalf("empty list responses = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.issuePullRequestList.WithLabelValues(IssuePullRequestListNonEmpty)); got != 2 {
+		t.Fatalf("non-empty list responses = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(m.githubPRSnapshotViewRefresh); got != 1 {
+		t.Fatalf("view refreshes = %v, want 1", got)
+	}
+	want := map[string]float64{"changed": 1, "unchanged": 2, "head_mismatch": 0, "failed": 0}
+	for result, n := range want {
+		if got := testutil.ToFloat64(m.githubPRSnapshotRefresh.WithLabelValues(result)); got != n {
+			t.Fatalf("refresh %s = %v, want %v", result, got, n)
+		}
+	}
+	if got := testutil.CollectAndCount(m.githubPRSnapshotRefresh); got != len(want) {
+		t.Fatalf("refresh series = %d, want %d (unknown results must be dropped)", got, len(want))
+	}
+
+	var disabled *BusinessMetrics
+	disabled.RecordIssuePullRequestList(true)
+	disabled.RecordGitHubPRSnapshotViewRefresh()
+	disabled.RecordGitHubPRSnapshotRefresh("changed")
 }

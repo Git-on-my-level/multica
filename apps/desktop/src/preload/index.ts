@@ -4,6 +4,7 @@ import type { RuntimeConfigResult } from "../shared/runtime-config";
 import type { FreezeBreadcrumb } from "../shared/freeze-breadcrumb";
 import type {
   ManualUpdateCheckResult,
+  UpdatePromptState,
   UpdaterDownloadState,
   UpdaterPreferences,
 } from "../shared/updater-types";
@@ -51,6 +52,10 @@ import {
 import type {
   DaemonStatus,
   LocalRuntimeProbe,
+  StorageCleanRequest,
+  StorageCleanResult,
+  StorageFetchResult,
+  StorageRevealResult,
 } from "../shared/daemon-types";
 import {
   VOICE_HISTORY_AUDIO_CHANNEL,
@@ -77,6 +82,10 @@ import {
   type VoiceTranscribeRequest,
   type VoiceTranscribeResult,
 } from "../shared/voice";
+import {
+  APP_CONNECT_CALLBACK_CHANNEL,
+  type AppConnectDeepLink,
+} from "../shared/app-connect-deep-link";
 import {
   MAIN_RENDERER_CHANNEL_STATE_CHANNEL,
   NEW_WINDOW_SHORTCUT_CHANNEL,
@@ -236,6 +245,21 @@ const desktopAPI = {
     subscribeToMainRendererChannel("invite:open", callback),
   onIssueOpen: (callback: (url: string) => void) =>
     subscribeToMainRendererChannel("issue:open", callback),
+  onAppConnectCallback: (callback: (payload: AppConnectDeepLink) => void) => {
+    if (windowContext.kind === "main") {
+      return subscribeToMainRendererChannel(
+        APP_CONNECT_CALLBACK_CHANNEL,
+        callback,
+      );
+    }
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: AppConnectDeepLink,
+    ) => callback(payload);
+    ipcRenderer.on(APP_CONNECT_CALLBACK_CHANNEL, handler);
+    return () =>
+      ipcRenderer.removeListener(APP_CONNECT_CALLBACK_CHANNEL, handler);
+  },
   /** Open a URL in the default browser */
   openExternal: (url: string) => ipcRenderer.invoke("shell:openExternal", url),
   /** Initiate browser-based Desktop sign-in with a main-owned one-time nonce. */
@@ -574,10 +598,24 @@ const daemonAPI = {
   },
   openLogFile: (): Promise<{ success: boolean; error?: string }> =>
     ipcRenderer.invoke("daemon:open-log-file"),
+  getStorage: (opts?: { includeGit?: boolean; refresh?: boolean }): Promise<StorageFetchResult> =>
+    ipcRenderer.invoke("daemon:get-storage", opts),
+  cleanStorage: (req: StorageCleanRequest): Promise<StorageCleanResult> =>
+    ipcRenderer.invoke("daemon:clean-storage", req),
+  revealStoragePath: (targetPath: string): Promise<StorageRevealResult> =>
+    ipcRenderer.invoke("daemon:reveal-storage-path", targetPath),
 };
 
 const updaterAPI = {
   getDownloadState: (): Promise<UpdaterDownloadState> => ipcRenderer.invoke("updater:get-download-state"),
+  getPromptState: (): Promise<UpdatePromptState> => ipcRenderer.invoke("updater:get-prompt-state"),
+  onPromptState: (callback: (state: UpdatePromptState) => void) => {
+    const handler = (_: unknown, state: UpdatePromptState) => callback(state);
+    ipcRenderer.on("updater:prompt-state", handler);
+    return () => ipcRenderer.removeListener("updater:prompt-state", handler);
+  },
+  dismissPrompt: (version: string): Promise<void> =>
+    ipcRenderer.invoke("updater:dismiss-prompt", version),
   onDownloadState: (callback: (state: UpdaterDownloadState) => void) => {
     const handler = (_: unknown, state: UpdaterDownloadState) => callback(state);
     ipcRenderer.on("updater:download-state", handler);
