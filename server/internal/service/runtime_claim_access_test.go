@@ -142,7 +142,6 @@ func TestRuntimeAccessGatesQueuedTaskClaims(t *testing.T) {
 				AgentID:          fixture.agentID,
 				RuntimeID:        fixture.runtimeID,
 				PrepareLeaseSecs: 60,
-				RuntimeStaleSecs: 150.0,
 			})
 			if !tt.wantClaim {
 				if !errors.Is(err, pgx.ErrNoRows) {

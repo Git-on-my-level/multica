@@ -65,7 +65,18 @@ func TestBuildSearchQuery_CommentAggregationInputExcludesLoweredContent(t *testi
 				}
 				// Comments matching no pattern are dropped below the aggregate, so
 				// the sort scales with matches rather than all workspace comments.
-				if input.find(func(n *searchPlanNode) bool { return strings.Contains(n.Filter, "comment_rows.phrase") }) != nil {
+				// Upstream's shape filters on computed comment_rows.phrase flags;
+				// the fork's shape (FORK.md: one indexable LOWER(c.content) LIKE
+				// prefilter backed by migration 9033) keeps the phrase predicate
+				// inside the matched_comments subquery, which the planner pushes
+				// onto the comment scan itself.
+				if input.find(func(n *searchPlanNode) bool {
+					if strings.Contains(n.Filter, "comment_rows.phrase") {
+						return true
+					}
+					f := strings.ToLower(n.Filter)
+					return strings.Contains(f, "lower(c") && strings.Contains(f, "content")
+				}) != nil {
 					filtered = true
 				}
 			}

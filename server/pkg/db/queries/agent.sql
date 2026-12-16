@@ -973,9 +973,7 @@ WHERE id = (
                 OR r.visibility = 'private'
             )
             AND r.status = 'online'
-          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
-            AND COALESCE(r.last_seen_at, r.updated_at) >=
-                now() - make_interval(secs => @runtime_stale_secs::double precision)
+            AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
       )
       AND NOT EXISTS (
           SELECT 1 FROM agent_task_queue active
@@ -1186,9 +1184,7 @@ WHERE id = (
                 )
             )
             AND r.status = 'online'
-          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
-            AND COALESCE(r.last_seen_at, r.updated_at) >=
-                now() - make_interval(secs => @runtime_stale_secs::double precision)
+            AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
       )
     ORDER BY atq.priority DESC, atq.dispatched_at ASC
     LIMIT 1
@@ -1251,9 +1247,7 @@ WITH candidates AS MATERIALIZED (
                 )
             )
             AND r.status = 'online'
-          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
-            AND COALESCE(r.last_seen_at, r.updated_at) >=
-                now() - make_interval(secs => @runtime_stale_secs::double precision)
+            AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
       )
     ORDER BY atq.priority DESC, atq.dispatched_at ASC
     LIMIT @max_tasks::int
@@ -1305,8 +1299,6 @@ WITH candidates AS MATERIALIZED (
                 )
             )
             AND r.status = 'online'
-            AND COALESCE(r.last_seen_at, r.updated_at) >=
-                now() - make_interval(secs => @runtime_stale_secs::double precision)
       )
     ORDER BY atq.priority DESC, atq.dispatched_at ASC
     LIMIT @max_tasks::int
@@ -2752,8 +2744,6 @@ WITH due AS (
         WHERE r.id = t.runtime_id
           AND r.status = 'online'
           AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
-          AND COALESCE(r.last_seen_at, r.updated_at) >=
-              now() - make_interval(secs => @runtime_stale_secs::double precision)
       )
       AND NOT EXISTS (
         SELECT 1 FROM agent_task_queue occupant
@@ -2818,9 +2808,7 @@ WHERE t.runtime_id = ANY(@runtime_ids::uuid[])
     SELECT 1 FROM agent_runtime r
     WHERE r.id = t.runtime_id
       AND r.status = 'online'
-          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
-      AND COALESCE(r.last_seen_at, r.updated_at) >=
-          now() - make_interval(secs => @runtime_stale_secs::double precision)
+      AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
   )
   AND (
     t.fire_at > now()
@@ -2857,8 +2845,6 @@ WITH due AS (
         WHERE r.id = t.runtime_id
           AND r.status = 'online'
           AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
-          AND COALESCE(r.last_seen_at, r.updated_at) >=
-              now() - make_interval(secs => @runtime_stale_secs::double precision)
       )
       AND NOT EXISTS (
         SELECT 1 FROM agent_task_queue occupant

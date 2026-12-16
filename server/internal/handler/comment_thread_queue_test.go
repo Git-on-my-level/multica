@@ -5,9 +5,7 @@ import (
 	"testing"
 
 	"github.com/multica-ai/multica/server/internal/events"
-	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
-	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
@@ -170,10 +168,7 @@ func TestDeferredCommentThreadsPromoteIndependently(t *testing.T) {
 	}
 	a, b := create(rootA), create(rootB)
 	anotherA := create(rootA)
-	promoted, err := testHandler.Queries.PromoteDueDeferredTasksForRuntime(ctx, db.PromoteDueDeferredTasksForRuntimeParams{
-		RuntimeID:        parseUUID(runtimeID),
-		RuntimeStaleSecs: service.RuntimeClaimFreshnessSeconds,
-	})
+	promoted, err := testHandler.Queries.PromoteDueDeferredTasksForRuntime(ctx, parseUUID(runtimeID))
 	if err != nil {
 		t.Fatal(err)
 	}

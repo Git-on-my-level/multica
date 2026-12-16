@@ -306,7 +306,7 @@ func TestSameSessionRecoveryDiscoveryRequeuePreservesAttempt(t *testing.T) {
 	if err := svc.PromoteDueDeferredTasksForRuntime(ctx, util.MustParseUUID(runtime)); err != nil {
 		t.Fatal(err)
 	}
-	params := db.ClaimAgentTaskParams{AgentID: util.MustParseUUID(agent), RuntimeID: util.MustParseUUID(runtime), PrepareLeaseSecs: 60, RuntimeStaleSecs: 30}
+	params := db.ClaimAgentTaskParams{AgentID: util.MustParseUUID(agent), RuntimeID: util.MustParseUUID(runtime), PrepareLeaseSecs: 60}
 	claimed, err := q.ClaimAgentTask(ctx, params)
 	if err != nil || claimed.ID != childID {
 		t.Fatalf("claim recovery = %+v, %v", claimed, err)
@@ -381,7 +381,7 @@ func TestRetryEligibleDaemonShutdownChatOrdering(t *testing.T) {
 			if err := pool.QueryRow(ctx, `SELECT id FROM agent_task_queue WHERE parent_task_id=$1`, parent).Scan(&recovery); err != nil {
 				t.Fatal(err)
 			}
-			params := db.ClaimAgentTaskParams{AgentID: util.MustParseUUID(agent), RuntimeID: util.MustParseUUID(runtime), PrepareLeaseSecs: 60, RuntimeStaleSecs: 30}
+			params := db.ClaimAgentTaskParams{AgentID: util.MustParseUUID(agent), RuntimeID: util.MustParseUUID(runtime), PrepareLeaseSecs: 60}
 			if release == "startup" {
 				got, err := q.ClaimAgentTask(ctx, params)
 				if err != nil || got.ID != util.MustParseUUID(followup) {

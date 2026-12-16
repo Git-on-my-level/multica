@@ -4180,7 +4180,6 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 			AgentID:                   agentID,
 			RuntimeID:                 claimRuntimeID,
 			PrepareLeaseSecs:          prepareLeaseDuration.Seconds(),
-			RuntimeStaleSecs:          RuntimeClaimFreshnessSeconds,
 			IgnoreCodexModelRejection: !guardEnabled,
 		})
 		claimAgentMs = time.Since(t0).Milliseconds()
@@ -4515,7 +4514,6 @@ func (s *TaskService) ClaimOpenCodeAdmission(ctx context.Context, runtimeID, age
 			RuntimeID: runtimeID, AdmissionAgentID: agentID, AdmissionModel: pgtype.Text{String: model, Valid: true},
 			ClaimRecoverySecs: claimResponseRecoveryWindow.Seconds(),
 			PrepareLeaseSecs:  prepareLeaseDuration.Seconds(),
-			RuntimeStaleSecs:  RuntimeClaimFreshnessSeconds,
 		})
 		// The check covers only one agent. Leave the runtime-wide marker and
 		// other agents' recovery hints alone.
@@ -4918,10 +4916,7 @@ func (s *TaskService) ClaimTasksForRuntimesWithAdmissionAndRecovery(ctx context.
 	var err error
 	if len(promotionIDs) > 0 {
 		s.cancelSupersededDeferredRetries(ctx, promotionIDs)
-		promoted, err := s.Queries.PromoteDueDeferredTasksForRuntimes(ctx, db.PromoteDueDeferredTasksForRuntimesParams{
-			RuntimeIds:       promotionIDs,
-			RuntimeStaleSecs: RuntimeClaimFreshnessSeconds,
-		})
+		promoted, err := s.Queries.PromoteDueDeferredTasksForRuntimes(ctx, promotionIDs)
 		if isDuplicatePendingTaskErr(err) {
 			// Same tolerance as the single-runtime path, and it matters more here:
 			// one contended row would otherwise fail the claim for EVERY runtime in
@@ -4969,7 +4964,6 @@ func (s *TaskService) ClaimTasksForRuntimesWithAdmissionAndRecovery(ctx context.
 				HeldTaskIds:        recovery.HeldTaskIDs,
 				PrepareLeaseSecs:   prepareLeaseDuration.Seconds(),
 				DeliveryWindowSecs: DispatchDeliveryWindow.Seconds(),
-				RuntimeStaleSecs:   RuntimeClaimFreshnessSeconds,
 				MaxTasks:           int32(maxTasks),
 			})
 			if err != nil {
@@ -5017,7 +5011,6 @@ func (s *TaskService) ClaimTasksForRuntimesWithAdmissionAndRecovery(ctx context.
 			ClaimRecoverySecs:      claimResponseRecoveryWindow.Seconds(),
 			PrepareLeaseSecs:       prepareLeaseDuration.Seconds(),
 			DeliveryWindowSecs:     DispatchDeliveryWindow.Seconds(),
-			RuntimeStaleSecs:       RuntimeClaimFreshnessSeconds,
 			MaxTasks:               int32(maxTasks - len(claimed)),
 		})
 		if err != nil {
@@ -5076,11 +5069,17 @@ func (s *TaskService) ClaimTasksForRuntimesWithAdmissionAndRecovery(ctx context.
 	// forceRechecked acknowledges the forced runtimes that step 5 confirms idle,
 	// so every other forced runtime stays forced (see the doc comment).
 	forceRechecked := make([]string, 0, len(forceRecheck))
-	// One pipelined round trip probes every runtime in the batch (runtimeKeys
-	// is index-aligned with uniqueIDs), instead of one or more per runtime.
-	emptyProbes := s.EmptyClaim.Probe(ctx, runtimeKeys)
+	// One pipelined round trip probes every runtime in the batch (probeKeys is
+	// index-aligned with uniqueIDs), instead of one or more per runtime. Step 2
+	// keys its ReclaimCheck bookkeeping by reclaimIDs — under batch admission
+	// that set is a subset of uniqueIDs, so it cannot be reused here.
+	probeKeys := make([]string, len(uniqueIDs))
 	for i, rid := range uniqueIDs {
-		key := runtimeKeys[i]
+		probeKeys[i] = util.UUIDToString(rid)
+	}
+	emptyProbes := s.EmptyClaim.Probe(ctx, probeKeys)
+	for i, rid := range uniqueIDs {
+		key := probeKeys[i]
 		_, forced := forceRecheck[key]
 		if _, restricted := admission[rid]; !restricted && !forced && emptyProbes[i].Empty {
 			continue
@@ -5250,10 +5249,7 @@ func (s *TaskService) cancelSupersededDeferredRetries(ctx context.Context, runti
 
 func (s *TaskService) PromoteDueDeferredTasksForRuntime(ctx context.Context, runtimeID pgtype.UUID) error {
 	s.cancelSupersededDeferredRetries(ctx, []pgtype.UUID{runtimeID})
-	tasks, err := s.Queries.PromoteDueDeferredTasksForRuntime(ctx, db.PromoteDueDeferredTasksForRuntimeParams{
-		RuntimeID:        runtimeID,
-		RuntimeStaleSecs: RuntimeClaimFreshnessSeconds,
-	})
+	tasks, err := s.Queries.PromoteDueDeferredTasksForRuntime(ctx, runtimeID)
 	if isDuplicatePendingTaskErr(err) {
 		// The NOT EXISTS fence inside the query cannot see an enqueue that has
 		// not committed yet, so a rerun landing in the same instant still

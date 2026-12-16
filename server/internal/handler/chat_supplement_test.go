@@ -641,7 +641,7 @@ func TestChatOrphanRecoveryWithoutCompatibleDaemonWritesFailureBeforeSuccessorCl
 	}
 	claim := db.ClaimAgentTaskParams{
 		AgentID: parseUUID(agentID), RuntimeID: parent.RuntimeID,
-		PrepareLeaseSecs: 60, RuntimeStaleSecs: 30,
+		PrepareLeaseSecs: 60,
 	}
 	if claimed, err := testHandler.Queries.ClaimAgentTask(ctx, claim); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("successor claim before recovery commit = %v, err=%v, want no rows", claimed.ID, err)

@@ -129,7 +129,6 @@ func TestRuntimeStatusGatesClaimsAndStaleDispatchRecovery(t *testing.T) {
 			AgentID:          util.MustParseUUID(agentID),
 			RuntimeID:        util.MustParseUUID(runtime),
 			PrepareLeaseSecs: 60,
-			RuntimeStaleSecs: 150.0,
 		})
 	}
 	assertNoClaim := func(label, runtime string) {

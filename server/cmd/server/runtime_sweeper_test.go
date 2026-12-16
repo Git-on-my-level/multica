@@ -444,10 +444,8 @@ func TestSweepDispatchedStaleTask(t *testing.T) {
 
 	// Fail stale tasks — dispatch timeout of 1 second (our task is 10 minutes old)
 	failedTasks, err := queries.FailStaleTasks(context.Background(), db.FailStaleTasksParams{
-		DispatchTimeoutSecs: 1.0,
-		RunningTimeoutSecs:  9000.0,
-		// RuntimeStaleSecs only affects the running branch — irrelevant for
-		// this dispatched-timeout test, but wired for API consistency.
+		DispatchTimeoutSecs:       1.0,
+		RunningTimeoutSecs:        9000.0,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 	})
 	if err != nil {
@@ -880,9 +878,11 @@ func TestOfflineRuntimeTasksRespectReconnectGrace(t *testing.T) {
 		}
 	}
 
+	// The grace counts from COALESCE(last_seen_at, updated_at) — the last
+	// moment the runtime was known alive — so age last_seen_at beyond it.
 	if _, err := testPool.Exec(ctx, `
 		UPDATE agent_runtime
-		SET updated_at = now() - make_interval(secs => $1)
+		SET last_seen_at = now() - make_interval(secs => $1)
 		WHERE id = (SELECT runtime_id FROM agent WHERE id = $2)
 	`, (defaultRuntimeReconnectGrace + time.Hour).Seconds(), agentID); err != nil {
 		t.Fatalf("age runtime beyond grace: %v", err)

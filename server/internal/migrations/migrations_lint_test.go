@@ -225,10 +225,14 @@ func checkConcurrentIndexSingleStatement(sqlText string) string {
 func TestMigrationsNoForeignKeysOrCascades(t *testing.T) {
 	// Historical migrations through 113 predated the application-layer relationship rule.
 	const firstNoForeignKeyMigration = 114
+	// The fork's 9xxx overlay is synced verbatim from fork history (FORK.md)
+	// and cannot be rewritten once shipped, so the upstream no-FK gate exempts
+	// that range. New fork migrations must still honor the rule.
+	const forkOverlayMigrationFloor = 9000
 	for _, file := range migrationFilesForLint(t, "*.up.sql") {
 		base := filepath.Base(file)
 		num, ok := migrationPrefixNumber(base)
-		if !ok || num < firstNoForeignKeyMigration {
+		if !ok || num < firstNoForeignKeyMigration || num >= forkOverlayMigrationFloor {
 			continue
 		}
 		raw, err := os.ReadFile(file)

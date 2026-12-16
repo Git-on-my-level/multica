@@ -88,6 +88,17 @@ func (f *Fixture) Exec(t TB, sql string, args ...any) {
 	}
 }
 
+// ExecDDL runs one schema-changing statement through ExecDDL's bounded lock
+// wait, failing the test on error. The shared-database suite hangs if test
+// code takes a table lock with an unbounded wait, so triggers and ALTER TABLE
+// in fixtures must go through this instead of Exec.
+func (f *Fixture) ExecDDL(t TB, sql string) {
+	t.Helper()
+	if err := ExecDDL(context.Background(), f.Pool, sql); err != nil {
+		t.Fatalf("exec ddl: %v\nSQL: %s", err, strings.TrimSpace(sql))
+	}
+}
+
 // Cleanup runs a statement when the test finishes, ignoring its error the way
 // teardown always should: a failing test has usually already left the row in a
 // state teardown cannot reach, and reporting that on top of the real failure
