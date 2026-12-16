@@ -31,11 +31,11 @@ var mcodeBlockedArgs = map[string]blockedArgMode{
 // MiniMax Code owns its Runtime, Session, permission, and questionnaire loops;
 // this adapter only maps the shared ACP stream into Multica's Backend contract.
 //
-// The current public ACP surface deliberately declares loadSession:false.
-// Resume therefore returns a typed rejection so the daemon can retry on a
-// fresh session. If a later version advertises loadSession, the standard
-// session/load path below begins working without a compatibility guess or a
-// version-string gate.
+// Resume follows the capability the backend advertises: MiniMax Code declares
+// agentCapabilities.loadSession, so a follow-up run attaches the prior Session
+// through session/load. A backend that omits the capability, or a session/load
+// that reports the Session is gone, returns a typed rejection so the daemon can
+// retry on a fresh session — no compatibility guess or version-string gate.
 type mcodeBackend struct {
 	cfg Config
 }
@@ -277,6 +277,9 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		startTime := time.Now()
 		finalStatus := "completed"
 		var finalError string
+		// promptStopReason is the session/prompt stopReason, judged by
+		// failACPRunOnStopReason once every more specific outcome check ran.
+		var promptStopReason string
 		var sessionID string
 		var resumeRejected bool
 
@@ -387,6 +390,9 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		// effort option depends on the model, so the switch response is what
 		// describes the session from here on.
 		stateIsCurrent := true
+		// Token usage is keyed by the model the session reports, not the
+		// configured one: a foreign id is ignored and MCode may fall back.
+		sessionModel, _ := acpConfigOptionCurrentValue(sessionOptions, "model")
 		if opts.Model != "" && !looksLikeMcodeModelID(opts.Model) {
 			// A model id from another runtime was never a choice for MCode — an
 			// agent moved here, or a stale manual entry — so the session keeps
@@ -416,6 +422,11 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			} else {
 				stateIsCurrent = false
 			}
+			// MCode accepted the switch; prefer the model it echoes back.
+			sessionModel = opts.Model
+			if current, ok := acpConfigOptionCurrentValue(switched, "model"); ok {
+				sessionModel = current
+			}
 		}
 		applyACPEffortOption(runCtx, c.request, "mcode", b.cfg.Logger,
 			sessionID, sessionOptions, opts.ThinkingLevel, stateIsCurrent)
@@ -444,12 +455,10 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			select {
 			case result := <-promptDone:
 				c.mergeUsage(result.usage)
+				promptStopReason = result.stopReason
 				if result.stopReason == "cancelled" {
 					finalStatus = "aborted"
 					finalError = "execution cancelled"
-				} else if result.stopReason == "max_turn_requests" {
-					finalStatus = "failed"
-					finalError = "mcode reached its maximum turn requests"
 				}
 			default:
 			}
@@ -470,9 +479,12 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			fullOutput,
 			providerErr,
 		)
+		// session/prompt also answers successfully for a refused or capped turn;
+		// fail it here unless a more specific check above already explained it.
+		finalStatus, finalError = failACPRunOnStopReason("mcode", finalStatus, finalError, promptStopReason)
 		var usage map[string]TokenUsage
 		if accumulated := c.accumulatedUsage(); acpUsagePresent(accumulated) {
-			usage = map[string]TokenUsage{"unknown": accumulated}
+			usage = map[string]TokenUsage{mcodeUsageModel(sessionModel): accumulated}
 		}
 		resCh <- Result{
 			Status:         finalStatus,
@@ -498,6 +510,29 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 // belongs to another runtime.
 func looksLikeMcodeModelID(model string) bool {
 	return strings.HasPrefix(model, "m:")
+}
+
+// mcodeUsageModel turns a MCode model config value
+// (`m:<provider>:<model>:v:<variant>`) into the model name token usage is
+// recorded under, e.g. `MiniMax-M4`, so the price tables can resolve it. A
+// value that does not have that shape stays "unknown" rather than guessing.
+func mcodeUsageModel(configValue string) string {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(configValue), "m:")
+	if !ok {
+		return "unknown"
+	}
+	_, rest, ok = strings.Cut(rest, ":")
+	if !ok {
+		return "unknown"
+	}
+	i := strings.LastIndex(rest, ":v:")
+	if i < 0 {
+		return "unknown"
+	}
+	if model := strings.TrimSpace(rest[:i]); model != "" {
+		return model
+	}
+	return "unknown"
 }
 
 func mcodeLoadSessionSupported(result json.RawMessage) bool {

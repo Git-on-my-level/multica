@@ -592,14 +592,14 @@ func TestChildAttentionRollsBackCommentWhenTaskDeliveryFails(t *testing.T) {
 	if _, err := f.pool.Exec(ctx, failureFunction); err != nil {
 		t.Fatalf("install failure function: %v", err)
 	}
-	if _, err := f.pool.Exec(ctx, `
+	if err := dbfx.ExecDDL(ctx, f.pool, `
 		CREATE TRIGGER test_child_attention_fail_task
 		BEFORE INSERT ON agent_task_queue
 		FOR EACH ROW EXECUTE FUNCTION test_child_attention_fail_task_insert()`); err != nil {
 		t.Fatalf("install failure trigger: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = f.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS test_child_attention_fail_task ON agent_task_queue`)
+		_ = dbfx.ExecDDL(context.Background(), f.pool, `DROP TRIGGER IF EXISTS test_child_attention_fail_task ON agent_task_queue`)
 		_, _ = f.pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS test_child_attention_fail_task_insert()`)
 	})
 
@@ -617,7 +617,7 @@ func TestChildAttentionRollsBackCommentWhenTaskDeliveryFails(t *testing.T) {
 		t.Fatalf("failed delivery available_at = %s; want deferred retry", availableAt)
 	}
 
-	if _, err := f.pool.Exec(ctx, `DROP TRIGGER test_child_attention_fail_task ON agent_task_queue`); err != nil {
+	if err := dbfx.ExecDDL(ctx, f.pool, `DROP TRIGGER test_child_attention_fail_task ON agent_task_queue`); err != nil {
 		t.Fatal(err)
 	}
 	f.forceDue(t)

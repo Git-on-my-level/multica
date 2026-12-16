@@ -28,24 +28,10 @@ const (
 	// latency-sensitive 30-second liveness path. GC remains independently
 	// bounded by runtimeGCTickTimeout once each hourly round begins.
 	runtimeGCSweepInterval = time.Hour
-	// delegatedFailureRecoverySweepInterval keeps the low-probability durable
-	// recovery scan off the latency-sensitive runtime liveness path.
-	delegatedFailureRecoverySweepInterval = 5 * time.Minute
-	// sweepOfflineConfirmWindow is how long a runtime's offline verdict must
-	// age before FailTasksForOfflineRuntimes may terminate its tasks
-	// (SCA-471). One full sweepInterval: the sweep that flips a runtime
-	// offline and the task-fail stage share a tick, so this buys a daemon
-	// that reconnects within one extra sweep the time to heartbeat — which
-	// flips the row online synchronously — instead of losing still-live
-	// tasks to the flip's own tick. It confirms the verdict; it does not
-	// raise the 150s staleness threshold. Reconnect grace itself is also
-	// measured from that same updated_at stamp (SCA-483): last_seen_at can
-	// already be hours stale when Redis liveness had been covering the row.
-	sweepOfflineConfirmWindow = sweepInterval
 	// staleThresholdSeconds marks runtimes offline if no heartbeat for this
 	// long. The heartbeat timing derivation lives with the shared service
-	// constant so every task release path uses the same eligibility window.
-	staleThresholdSeconds = service.RuntimeClaimFreshnessSeconds
+	// constant.
+	staleThresholdSeconds = service.RuntimeHeartbeatStaleSeconds
 	// defaultRuntimeReconnectGrace keeps locally-running work alive through a
 	// sustained API/network partition. Runtime state still flips offline after
 	// staleThresholdSeconds so the UI remains truthful; only task termination is
@@ -84,21 +70,16 @@ const (
 	// means something went wrong (e.g. StartTask API call failed silently).
 	dispatchTimeoutSeconds = 300.0
 	// runningTimeoutSeconds fails tasks stuck in 'running' beyond this. It is a
-	// coarse server-side backstop keyed on started_at, AND-gated by daemon
-	// liveness (agent_runtime.last_seen_at freshness within
-	// staleThresholdSeconds): a running task whose runtime is still
-	// heartbeating is NEVER killed by this wall clock, even after the timeout
-	// elapses. This is what lets healthy multi-hour research / training runs
-	// survive on self-hosted deployments (MUL-4107) — the daemon itself
-	// decides stuck-vs-long-running via its inactivity watchdogs (idle/tool),
-	// so the server-side wall clock is only a defensive backstop for the
-	// pathological case where a runtime row somehow retains status='online'
-	// with a stale DB heartbeat for longer than this timeout. Sized at 12h so
-	// a healthy PR/implementer run is never the thing this backstop is for.
-	// The primary "daemon died" path is `sweepStaleRuntimes` in the same tick
-	// (Redis liveness + DB stale + FailTasksForOfflineRuntimes), which typically
-	// reclaims orphaned tasks within ~180s.
-	runningTimeoutSeconds = 12 * 3600.0
+	// coarse server-side backstop keyed on started_at, AND-gated by runtime
+	// liveness (agent_runtime.status): a running task whose runtime is online
+	// is NEVER killed by this wall clock, and one whose runtime went offline is
+	// killed only after the reconnect grace counted from last_seen_at. This is
+	// what lets healthy multi-hour research / training runs survive
+	// (MUL-4107) — the daemon itself decides stuck-vs-long-running via its
+	// inactivity watchdogs (idle/tool). The "daemon died" path is
+	// `sweepStaleRuntimes`, which flips the runtime offline so this backstop
+	// and FailTasksForOfflineRuntimes can apply the reconnect grace.
+	runningTimeoutSeconds = 9000.0
 	// queuedExpireBatchSize caps how many queued rows a single sweeper tick
 	// transitions to failed. Keeps the sweep transaction short even when
 	// the historical backlog is large (~89k at MUL-1899 baseline). At 30s
@@ -114,7 +95,7 @@ const (
 	// chatFinalizeBatchSize caps deferred finalizations per tick.
 	chatFinalizeBatchSize = 100
 	// delegatedFailureRecoveryBatchSize bounds the durable recovery-outbox
-	// replay so a historical backlog cannot monopolise the runtime sweep tick.
+	// replay so a historical backlog cannot monopolise one scheduler run.
 	delegatedFailureRecoveryBatchSize = 100
 )
 
@@ -174,20 +155,15 @@ func runPeriodicSweep(ctx context.Context, interval time.Duration, sweep func())
 // stale window — that is the original behavior.
 func runRuntimeSweeper(ctx context.Context, queries *db.Queries, liveness handler.LivenessStore, taskSvc *service.TaskService, bus *events.Bus, reconnectGrace time.Duration) {
 	runPeriodicSweep(ctx, sweepInterval, func() {
-		// These stages retain their existing cadence and ordering. Runtime GC and
-		// delegated-failure recovery run in independent lower-frequency loops.
+		// These stages retain their existing cadence and ordering. Runtime GC runs
+		// in an independent hourly loop; delegated-failure recovery runs as the
+		// delegated_failure_recovery scheduler job.
 		sweepStaleRuntimes(ctx, queries, liveness, taskSvc, bus)
 		sweepOfflineRuntimeTasks(ctx, queries, taskSvc, reconnectGrace)
 		sweepExpiredRuntimeReconnectRetries(ctx, queries, taskSvc, reconnectGrace)
 		sweepStaleTasks(ctx, queries, taskSvc, bus, reconnectGrace)
 		sweepExpiredQueuedTasks(ctx, queries, taskSvc, reconnectGrace)
 		sweepDeferredChatFinalizations(ctx, queries, taskSvc)
-	})
-}
-
-func runDelegatedFailureRecoverySweeper(ctx context.Context, taskSvc *service.TaskService) {
-	runPeriodicSweep(ctx, delegatedFailureRecoverySweepInterval, func() {
-		sweepPendingDelegatedFailureRecoveries(ctx, taskSvc)
 	})
 }
 
@@ -200,9 +176,12 @@ func runRuntimeGCSweeper(ctx context.Context, txStarter runtimeGCTxStarter, quer
 // sweepPendingDelegatedFailureRecoveries retries durable coordinator handoffs
 // that were not acquired by an executable task. It runs independently of
 // stale-task discovery, which is what repairs a recovery dispatch lost before
-// a server restart.
-func sweepPendingDelegatedFailureRecoveries(ctx context.Context, taskSvc *service.TaskService) (stats runtimeSweepStageStats) {
+// a server restart. It runs as the delegated_failure_recovery scheduler job,
+// one replica per bucket (MUL-11202), and returns how many signals it replayed
+// or exhausted.
+func sweepPendingDelegatedFailureRecoveries(ctx context.Context, taskSvc *service.TaskService) (int, error) {
 	startedAt := time.Now()
+	var stats runtimeSweepStageStats
 	defer func() {
 		observeRuntimeSweepStage(taskServiceMetrics(taskSvc), obsmetrics.RuntimeSweepStageDelegatedFailureRecovery, startedAt, stats)
 	}()
@@ -216,7 +195,7 @@ func sweepPendingDelegatedFailureRecoveries(ctx context.Context, taskSvc *servic
 			"exhausted", result.Exhausted,
 			"error", err,
 		)
-		return
+		return stats.changed, err
 	}
 	if result.Replayed > 0 {
 		slog.Info("delegated failure recovery sweeper: replayed pending recoveries", "count", result.Replayed)
@@ -224,7 +203,7 @@ func sweepPendingDelegatedFailureRecoveries(ctx context.Context, taskSvc *servic
 	if result.Exhausted > 0 {
 		slog.Warn("delegated failure recovery sweeper: automatic attempts exhausted", "count", result.Exhausted)
 	}
-	return
+	return stats.changed, nil
 }
 
 // sweepStaleRuntimes marks runtimes offline if they haven't heartbeated. Task
@@ -309,22 +288,10 @@ func sweepStaleRuntimes(ctx context.Context, queries *db.Queries, liveness handl
 	return
 }
 
-// sweepOfflineRuntimeTasks terminates work only after the runtime's offline
-// verdict has exceeded the bounded reconnect grace. Running it every tick is
+// sweepOfflineRuntimeTasks terminates work only after the runtime's last
+// heartbeat has exceeded the bounded reconnect grace. Running it every tick is
 // essential: the grace usually expires long after sweepStaleRuntimes performed
 // the one-time online→offline transition.
-//
-// Grace is the age of that verdict (agent_runtime.updated_at), not of
-// last_seen_at. Redis can keep a runtime "alive" for hours while the DB
-// heartbeat column lags, so last_seen_at is already past the grace the
-// moment the row flips offline — SCA-483's `runtime went offline` at 3–16
-// minutes on a still-working Studio daemon.
-//
-// SCA-471: the fail stage additionally requires the offline verdict to be at
-// least one sweep old (sweepOfflineConfirmWindow). The flip and this fail
-// call run back-to-back in the same tick, so a daemon that recovers within
-// one extra ~30s sweep re-heartbeats — flipping its row online synchronously
-// — and its running tasks survive what they already survived once.
 func sweepOfflineRuntimeTasks(ctx context.Context, queries *db.Queries, taskSvc *service.TaskService, reconnectGrace time.Duration) (stats runtimeSweepStageStats) {
 	startedAt := time.Now()
 	defer func() {
@@ -333,7 +300,6 @@ func sweepOfflineRuntimeTasks(ctx context.Context, queries *db.Queries, taskSvc 
 
 	failedTasks, err := taskSvc.FailTasksForOfflineRuntimes(ctx, db.FailTasksForOfflineRuntimesParams{
 		ReconnectGraceSecs: reconnectGrace.Seconds(),
-		OfflineConfirmSecs: sweepOfflineConfirmWindow.Seconds(),
 		MaxPerTick:         offlineTaskFailBatchSize,
 	})
 	if err != nil {
@@ -362,7 +328,6 @@ func sweepExpiredRuntimeReconnectRetries(ctx context.Context, queries *db.Querie
 
 	failedTasks, err := taskSvc.FailExpiredRuntimeReconnectRetries(ctx, db.FailExpiredRuntimeReconnectRetriesParams{
 		ReconnectGraceSecs: reconnectGrace.Seconds(),
-		RuntimeStaleSecs:   staleThresholdSeconds,
 		MaxPerTick:         reconnectRetryExpireBatchSize,
 	})
 	if err != nil {
@@ -610,13 +575,12 @@ func gcRuntime(ctx context.Context, txStarter runtimeGCTxStarter, queries *db.Qu
 //     the daemon between claim and StartTask). One whose first dispatch is
 //     older than service.DispatchDeliveryWindow (no longer redelivered) is
 //     failed with an undeliverable reason instead of the generic timeout.
-//   - running: excludes rows whose runtime is 'online' with a fresh
-//     last_seen_at (renewed by the daemon heartbeat ~every 15s).
+//   - running: excludes rows whose runtime is 'online', and rows whose
+//     runtime went offline less than the reconnect grace ago.
 //
-// The daemon-dead case is primarily handled upstream by sweepStaleRuntimes
-// in the same tick; this function is a defensive backstop for the residual
-// edge where a runtime row lingers online-with-stale-heartbeat past the
-// wall clock (MUL-4107).
+// The daemon-dead case is primarily handled upstream by sweepStaleRuntimes,
+// which flips the runtime offline; this function is a defensive backstop
+// (MUL-4107).
 func sweepStaleTasks(ctx context.Context, queries *db.Queries, taskSvc *service.TaskService, bus *events.Bus, reconnectGrace time.Duration) (stats runtimeSweepStageStats) {
 	startedAt := time.Now()
 	defer func() {
@@ -629,7 +593,6 @@ func sweepStaleTasks(ctx context.Context, queries *db.Queries, taskSvc *service.
 	undelivered, err := taskSvc.FailUndeliveredDispatchedTasks(ctx, db.FailUndeliveredDispatchedTasksParams{
 		DeliveryWindowSecs:        service.DispatchDeliveryWindow.Seconds(),
 		DispatchTimeoutSecs:       dispatchTimeoutSeconds,
-		RuntimeStaleSecs:          staleThresholdSeconds,
 		RuntimeReconnectGraceSecs: reconnectGrace.Seconds(),
 	})
 	if err != nil {
@@ -638,11 +601,8 @@ func sweepStaleTasks(ctx context.Context, queries *db.Queries, taskSvc *service.
 		slog.Warn("task sweeper: failed undelivered dispatched tasks", "count", len(undelivered))
 	}
 	failedTasks, err := taskSvc.FailStaleTasks(ctx, db.FailStaleTasksParams{
-		DispatchTimeoutSecs: dispatchTimeoutSeconds,
-		RunningTimeoutSecs:  runningTimeoutSeconds,
-		// Reuse the runtime stale window so the running-task backstop
-		// exactly matches what sweepStaleRuntimes considers "not alive".
-		RuntimeStaleSecs:          staleThresholdSeconds,
+		DispatchTimeoutSecs:       dispatchTimeoutSeconds,
+		RunningTimeoutSecs:        runningTimeoutSeconds,
 		RuntimeReconnectGraceSecs: reconnectGrace.Seconds(),
 	})
 	if err != nil {

@@ -102,11 +102,11 @@ BEGIN
 END
 $fn$;`, functionName, changedModel))
 	t.Cleanup(func() { dbfx.Exec(t, "DROP FUNCTION "+functionName+"()") })
-	dbfx.Exec(t, fmt.Sprintf(`
+	dbfx.ExecDDL(t, fmt.Sprintf(`
 CREATE TRIGGER %s AFTER UPDATE ON agent_task_queue
 FOR EACH ROW WHEN (OLD.id = '%s'::uuid AND OLD.status = 'queued' AND NEW.status = 'dispatched')
 EXECUTE FUNCTION %s();`, triggerName, taskID, functionName))
-	t.Cleanup(func() { dbfx.Exec(t, "DROP TRIGGER "+triggerName+" ON agent_task_queue") })
+	t.Cleanup(func() { dbfx.ExecDDL(t, "DROP TRIGGER "+triggerName+" ON agent_task_queue") })
 
 	path := "/api/daemon/runtimes/" + runtime + "/tasks/admission"
 	req := withURLParam(newOwnerDaemonRequest(http.MethodPost, path, protocol.AdmissionCandidate{

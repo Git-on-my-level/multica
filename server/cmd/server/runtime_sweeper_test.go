@@ -107,28 +107,16 @@ func cleanupSweeperFixture(t *testing.T, issueID, agentID string) {
 	testPool.Exec(ctx, `UPDATE agent SET status = 'idle' WHERE id = $1`, agentID)
 }
 
-// ageOutAgentRuntime marks the agent's runtime as stale — old last_seen_at —
-// so the runtime-liveness gate on the running-task sweep predicate
-// (agent_runtime.last_seen_at within staleThresholdSeconds) does NOT protect
-// the test task from being killed by the wall clock. Register a cleanup that
-// restores last_seen_at so subsequent tests re-using this runtime see it as
-// fresh. Callers pass a `staleAgo` well beyond staleThresholdSeconds so tests
-// are insensitive to that constant's precise value.
+// ageOutAgentRuntime makes the agent's runtime look gone for staleAgo: offline,
+// last seen that long ago. Runtime liveness is agent_runtime.status, and
+// last_seen_at only ages offline rows (MUL-10946), so an online row never
+// stops protecting its tasks however old its last_seen_at is. Callers pass a
+// `staleAgo` well beyond the threshold under test so they are insensitive to
+// its precise value. The cleanup restores an online, fresh runtime for
+// subsequent tests re-using it.
 func ageOutAgentRuntime(t *testing.T, agentID string, staleAgo time.Duration) {
 	t.Helper()
-	ctx := context.Background()
-	if _, err := testPool.Exec(ctx, `
-		UPDATE agent_runtime SET last_seen_at = now() - make_interval(secs => $1)
-		WHERE id = (SELECT runtime_id FROM agent WHERE id = $2)
-	`, staleAgo.Seconds(), agentID); err != nil {
-		t.Fatalf("failed to age out agent runtime: %v", err)
-	}
-	t.Cleanup(func() {
-		testPool.Exec(context.Background(), `
-			UPDATE agent_runtime SET last_seen_at = now()
-			WHERE id = (SELECT runtime_id FROM agent WHERE id = $1)
-		`, agentID)
-	})
+	setAgentRuntimeOffline(t, agentID, staleAgo)
 }
 
 // setAgentRuntimeOffline marks the agent's runtime offline and ages BOTH
@@ -303,7 +291,6 @@ func TestSweepStaleTasksBroadcastsWithWorkspaceID(t *testing.T) {
 	failedTasks, err := queries.FailStaleTasks(context.Background(), db.FailStaleTasksParams{
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0, // 1 second — our task is 3 hours old
-		RuntimeStaleSecs:          staleThresholdSeconds,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 	})
 	if err != nil {
@@ -397,7 +384,6 @@ func TestSweepStaleTasksReconcileAgentStatus(t *testing.T) {
 	failedTasks, err := queries.FailStaleTasks(context.Background(), db.FailStaleTasksParams{
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
-		RuntimeStaleSecs:          staleThresholdSeconds,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 	})
 	if err != nil {
@@ -458,11 +444,8 @@ func TestSweepDispatchedStaleTask(t *testing.T) {
 
 	// Fail stale tasks — dispatch timeout of 1 second (our task is 10 minutes old)
 	failedTasks, err := queries.FailStaleTasks(context.Background(), db.FailStaleTasksParams{
-		DispatchTimeoutSecs: 1.0,
-		RunningTimeoutSecs:  9000.0,
-		// RuntimeStaleSecs only affects the running branch — irrelevant for
-		// this dispatched-timeout test, but wired for API consistency.
-		RuntimeStaleSecs:          staleThresholdSeconds,
+		DispatchTimeoutSecs:       1.0,
+		RunningTimeoutSecs:        9000.0,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 	})
 	if err != nil {
@@ -542,7 +525,6 @@ func TestSweepDispatchedTaskWaitsThroughReconnectGrace(t *testing.T) {
 	failedTasks, err := db.New(testPool).FailStaleTasks(context.Background(), db.FailStaleTasksParams{
 		DispatchTimeoutSecs:       1.0,
 		RunningTimeoutSecs:        9000.0,
-		RuntimeStaleSecs:          staleThresholdSeconds,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 	})
 	if err != nil {
@@ -582,7 +564,6 @@ func TestSweepDispatchedRecoveryDeadlineAndDuplicate(t *testing.T) {
 		failed, err := db.New(testPool).FailStaleTasks(ctx, db.FailStaleTasksParams{
 			DispatchTimeoutSecs:       1,
 			RunningTimeoutSecs:        9000,
-			RuntimeStaleSecs:          staleThresholdSeconds,
 			RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 		})
 		if err != nil {
@@ -611,7 +592,6 @@ func TestSweepDispatchedRecoveryDeadlineAndDuplicate(t *testing.T) {
 		params := db.FailStaleTasksParams{
 			DispatchTimeoutSecs:       1,
 			RunningTimeoutSecs:        9000,
-			RuntimeStaleSecs:          staleThresholdSeconds,
 			RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 		}
 		queries := db.New(testPool)
@@ -682,7 +662,6 @@ func TestSweepDispatchedStartRaceHasOneWinner(t *testing.T) {
 			_, err := queries.FailStaleTasks(ctx, db.FailStaleTasksParams{
 				DispatchTimeoutSecs:       1,
 				RunningTimeoutSecs:        9000,
-				RuntimeStaleSecs:          staleThresholdSeconds,
 				RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 			})
 			sweepErr <- err
@@ -736,7 +715,6 @@ func TestSweepRunningTaskSkippedWhenRuntimeFresh(t *testing.T) {
 	failedTasks, err := queries.FailStaleTasks(context.Background(), db.FailStaleTasksParams{
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
-		RuntimeStaleSecs:          staleThresholdSeconds,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 	})
 	if err != nil {
@@ -772,7 +750,6 @@ func TestSweepRunningTaskWaitsThroughReconnectGrace(t *testing.T) {
 	failedTasks, err := db.New(testPool).FailStaleTasks(context.Background(), db.FailStaleTasksParams{
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
-		RuntimeStaleSecs:          staleThresholdSeconds,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 	})
 	if err != nil {
@@ -793,6 +770,46 @@ func TestSweepRunningTaskWaitsThroughReconnectGrace(t *testing.T) {
 	}
 }
 
+// TestSweepRunningTaskOnOnlineRuntimeIgnoresLastSeenAge pins MUL-10946: an
+// online runtime protects its running task however old its last_seen_at is.
+// Steady heartbeats are not required to rewrite last_seen_at, so only an
+// offline row's last_seen_at starts the reconnect grace.
+func TestSweepRunningTaskOnOnlineRuntimeIgnoresLastSeenAge(t *testing.T) {
+	if testPool == nil {
+		t.Skip("no database connection")
+	}
+
+	issueID, agentID, taskID := setupSweeperTestFixture(t, "running")
+	t.Cleanup(func() { cleanupSweeperFixture(t, issueID, agentID) })
+	ctx := context.Background()
+	if _, err := testPool.Exec(ctx, `
+		UPDATE agent_runtime SET status = 'online', last_seen_at = now() - make_interval(secs => $1)
+		WHERE id = (SELECT runtime_id FROM agent WHERE id = $2)
+	`, (defaultRuntimeReconnectGrace + time.Hour).Seconds(), agentID); err != nil {
+		t.Fatalf("age online runtime last_seen_at: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `
+			UPDATE agent_runtime SET last_seen_at = now()
+			WHERE id = (SELECT runtime_id FROM agent WHERE id = $1)
+		`, agentID)
+	})
+
+	failedTasks, err := db.New(testPool).FailStaleTasks(ctx, db.FailStaleTasksParams{
+		DispatchTimeoutSecs:       300.0,
+		RunningTimeoutSecs:        1.0,
+		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+	})
+	if err != nil {
+		t.Fatalf("FailStaleTasks failed: %v", err)
+	}
+	for _, task := range failedTasks {
+		if task.ID.Bytes == parseUUIDBytes(taskID) {
+			t.Fatal("running task on an online runtime was failed because of an old last_seen_at")
+		}
+	}
+}
+
 // TestSweepRunningTaskKilledBeyondReconnectGrace is the companion coverage: a
 // running task is killed once both its own deadline and the runtime reconnect
 // grace have elapsed.
@@ -809,7 +826,6 @@ func TestSweepRunningTaskKilledBeyondReconnectGrace(t *testing.T) {
 	failedTasks, err := queries.FailStaleTasks(context.Background(), db.FailStaleTasksParams{
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
-		RuntimeStaleSecs:          staleThresholdSeconds,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 	})
 	if err != nil {
@@ -851,7 +867,6 @@ func TestOfflineRuntimeTasksRespectReconnectGrace(t *testing.T) {
 
 	failed, err := queries.FailTasksForOfflineRuntimes(ctx, db.FailTasksForOfflineRuntimesParams{
 		ReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
-		OfflineConfirmSecs: sweepOfflineConfirmWindow.Seconds(),
 		MaxPerTick:         offlineTaskFailBatchSize,
 	})
 	if err != nil {
@@ -863,9 +878,11 @@ func TestOfflineRuntimeTasksRespectReconnectGrace(t *testing.T) {
 		}
 	}
 
+	// The grace counts from COALESCE(last_seen_at, updated_at) — the last
+	// moment the runtime was known alive — so age last_seen_at beyond it.
 	if _, err := testPool.Exec(ctx, `
 		UPDATE agent_runtime
-		SET updated_at = now() - make_interval(secs => $1)
+		SET last_seen_at = now() - make_interval(secs => $1)
 		WHERE id = (SELECT runtime_id FROM agent WHERE id = $2)
 	`, (defaultRuntimeReconnectGrace + time.Hour).Seconds(), agentID); err != nil {
 		t.Fatalf("age runtime beyond grace: %v", err)
@@ -873,7 +890,6 @@ func TestOfflineRuntimeTasksRespectReconnectGrace(t *testing.T) {
 
 	failed, err = queries.FailTasksForOfflineRuntimes(ctx, db.FailTasksForOfflineRuntimesParams{
 		ReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
-		OfflineConfirmSecs: sweepOfflineConfirmWindow.Seconds(),
 		MaxPerTick:         offlineTaskFailBatchSize,
 	})
 	if err != nil {
@@ -900,167 +916,6 @@ func TestOfflineRuntimeTasksRespectReconnectGrace(t *testing.T) {
 // extra sweep heartbeats, flips its row online synchronously, and its
 // still-running work survives. The grace itself (150s floor, 3h default) is
 // deliberately untouched; only the verdict's age is gated.
-func TestOfflineRuntimeTasksRequireSecondStaleSweep(t *testing.T) {
-	if testPool == nil {
-		t.Skip("no database connection")
-	}
-
-	ctx := context.Background()
-	issueID, agentID, taskID := setupSweeperTestFixture(t, "running")
-	t.Cleanup(func() { cleanupSweeperFixture(t, issueID, agentID) })
-	queries := db.New(testPool)
-
-	// The incident shape at its tightest: the reconnect grace is clamped to
-	// the 150s minimum, the runtime's last heartbeat is already past it, but
-	// the offline verdict itself was written moments ago — sweep N just
-	// flipped the row.
-	minGrace := minimumRuntimeReconnectGrace
-	if _, err := testPool.Exec(ctx, `
-		UPDATE agent_runtime
-		SET status = 'offline',
-		    last_seen_at = now() - make_interval(secs => $1),
-		    updated_at = now()
-		WHERE id = (SELECT runtime_id FROM agent WHERE id = $2)
-	`, (minGrace + time.Minute).Seconds(), agentID); err != nil {
-		t.Fatalf("stage fresh offline verdict: %v", err)
-	}
-	t.Cleanup(func() {
-		testPool.Exec(context.Background(), `
-			UPDATE agent_runtime SET status = 'online', last_seen_at = now(), updated_at = now()
-			WHERE id = (SELECT runtime_id FROM agent WHERE id = $1)
-		`, agentID)
-	})
-
-	failed, err := queries.FailTasksForOfflineRuntimes(ctx, db.FailTasksForOfflineRuntimesParams{
-		ReconnectGraceSecs: minGrace.Seconds(),
-		OfflineConfirmSecs: sweepOfflineConfirmWindow.Seconds(),
-		MaxPerTick:         offlineTaskFailBatchSize,
-	})
-	if err != nil {
-		t.Fatalf("FailTasksForOfflineRuntimes inside confirm window: %v", err)
-	}
-	for _, task := range failed {
-		if task.ID.Bytes == parseUUIDBytes(taskID) {
-			t.Fatal("running task was failed while the offline verdict was younger than one sweep")
-		}
-	}
-
-	// Past both the confirmation window and the reconnect grace (both read
-	// updated_at). last_seen_at was already beyond grace; a daemon that had
-	// re-heartbeated would have flipped the row online and never reached this
-	// point.
-	if _, err := testPool.Exec(ctx, `
-		UPDATE agent_runtime
-		SET updated_at = now() - make_interval(secs => $1)
-		WHERE id = (SELECT runtime_id FROM agent WHERE id = $2)
-	`, (minGrace + time.Minute).Seconds(), agentID); err != nil {
-		t.Fatalf("age offline verdict past reconnect grace: %v", err)
-	}
-
-	failed, err = queries.FailTasksForOfflineRuntimes(ctx, db.FailTasksForOfflineRuntimesParams{
-		ReconnectGraceSecs: minGrace.Seconds(),
-		OfflineConfirmSecs: sweepOfflineConfirmWindow.Seconds(),
-		MaxPerTick:         offlineTaskFailBatchSize,
-	})
-	if err != nil {
-		t.Fatalf("FailTasksForOfflineRuntimes beyond confirm window: %v", err)
-	}
-	found := false
-	for _, task := range failed {
-		if task.ID.Bytes == parseUUIDBytes(taskID) {
-			found = true
-			if !task.FailureReason.Valid || task.FailureReason.String != "runtime_offline" {
-				t.Fatalf("failure reason = %q, want runtime_offline", task.FailureReason.String)
-			}
-		}
-	}
-	if !found {
-		t.Fatal("task was not failed after offline verdict outlived reconnect grace")
-	}
-}
-
-// TestOfflineRuntimeTasksIgnoreStaleLastSeenAtInsideGrace is the SCA-483
-// incident: Redis liveness kept the runtime online while last_seen_at froze
-// (batched WS heartbeat flush lag). When the wakeup socket finally dropped,
-// the sweeper flipped the row offline — last_seen_at was already past the
-// 3h grace, updated_at was "just now". Measuring grace from last_seen_at
-// killed the still-running task within one extra sweep (~30s) as
-// `runtime went offline`. Grace must start at the offline transition.
-func TestOfflineRuntimeTasksIgnoreStaleLastSeenAtInsideGrace(t *testing.T) {
-	if testPool == nil {
-		t.Skip("no database connection")
-	}
-
-	ctx := context.Background()
-	issueID, agentID, taskID := setupSweeperTestFixture(t, "running")
-	t.Cleanup(func() { cleanupSweeperFixture(t, issueID, agentID) })
-	queries := db.New(testPool)
-
-	if _, err := testPool.Exec(ctx, `
-		UPDATE agent_runtime
-		SET status = 'offline',
-		    last_seen_at = now() - make_interval(secs => $1),
-		    updated_at = now() - make_interval(secs => $2)
-		WHERE id = (SELECT runtime_id FROM agent WHERE id = $3)
-	`, (defaultRuntimeReconnectGrace + time.Hour).Seconds(),
-		(sweepOfflineConfirmWindow + time.Minute).Seconds(),
-		agentID); err != nil {
-		t.Fatalf("stage redis-lagged offline verdict: %v", err)
-	}
-	t.Cleanup(func() {
-		testPool.Exec(context.Background(), `
-			UPDATE agent_runtime SET status = 'online', last_seen_at = now(), updated_at = now()
-			WHERE id = (SELECT runtime_id FROM agent WHERE id = $1)
-		`, agentID)
-	})
-
-	failed, err := queries.FailTasksForOfflineRuntimes(ctx, db.FailTasksForOfflineRuntimesParams{
-		ReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
-		OfflineConfirmSecs: sweepOfflineConfirmWindow.Seconds(),
-		MaxPerTick:         offlineTaskFailBatchSize,
-	})
-	if err != nil {
-		t.Fatalf("FailTasksForOfflineRuntimes with stale last_seen_at: %v", err)
-	}
-	for _, task := range failed {
-		if task.ID.Bytes == parseUUIDBytes(taskID) {
-			t.Fatal("running task was failed because last_seen_at was already past grace at the offline flip")
-		}
-	}
-
-	if _, err := testPool.Exec(ctx, `
-		UPDATE agent_runtime
-		SET updated_at = now() - make_interval(secs => $1)
-		WHERE id = (SELECT runtime_id FROM agent WHERE id = $2)
-	`, (defaultRuntimeReconnectGrace + time.Hour).Seconds(), agentID); err != nil {
-		t.Fatalf("age offline verdict past grace: %v", err)
-	}
-
-	failed, err = queries.FailTasksForOfflineRuntimes(ctx, db.FailTasksForOfflineRuntimesParams{
-		ReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
-		OfflineConfirmSecs: sweepOfflineConfirmWindow.Seconds(),
-		MaxPerTick:         offlineTaskFailBatchSize,
-	})
-	if err != nil {
-		t.Fatalf("FailTasksForOfflineRuntimes beyond verdict grace: %v", err)
-	}
-	found := false
-	for _, task := range failed {
-		if task.ID.Bytes == parseUUIDBytes(taskID) {
-			found = true
-			if !task.FailureReason.Valid || task.FailureReason.String != "runtime_offline" {
-				t.Fatalf("failure reason = %q, want runtime_offline", task.FailureReason.String)
-			}
-			if !task.Error.Valid || task.Error.String != "runtime went offline" {
-				t.Fatalf("error = %q, want %q", task.Error.String, "runtime went offline")
-			}
-		}
-	}
-	if !found {
-		t.Fatal("task was not failed after the offline verdict outlived reconnect grace")
-	}
-}
-
 func TestRuntimeReconnectRetryHasBoundedTerminalPath(t *testing.T) {
 	if testPool == nil {
 		t.Skip("no database connection")
@@ -1099,7 +954,6 @@ func TestRuntimeReconnectRetryHasBoundedTerminalPath(t *testing.T) {
 	queries := db.New(testPool)
 	params := db.FailExpiredRuntimeReconnectRetriesParams{
 		ReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
-		RuntimeStaleSecs:   staleThresholdSeconds,
 		MaxPerTick:         reconnectRetryExpireBatchSize,
 	}
 
@@ -1232,7 +1086,6 @@ func TestSweepResetsInProgressIssueToTodo(t *testing.T) {
 	failedTasks, err := queries.FailStaleTasks(ctx, db.FailStaleTasksParams{
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
-		RuntimeStaleSecs:          staleThresholdSeconds,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 	})
 	if err != nil {
@@ -1321,7 +1174,6 @@ func TestSweepDoesNotResetIssueAlreadyInReview(t *testing.T) {
 	failedTasks, err := queries.FailStaleTasks(ctx, db.FailStaleTasksParams{
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
-		RuntimeStaleSecs:          staleThresholdSeconds,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
 	})
 	if err != nil {
@@ -1462,6 +1314,23 @@ func TestExpireStaleQueuedTasks(t *testing.T) {
 	}
 	if live[parseUUIDBytes(freshTaskID)] {
 		t.Fatal("live runtime: the fresh queued task was expired")
+	}
+
+	// Phase 1b — status, not heartbeat age, is the liveness input (MUL-10946):
+	// an online runtime whose last_seen_at is long past the grace still owns its
+	// queue, because last_seen_at is not a heartbeat clock for online rows.
+	if _, err := testPool.Exec(ctx, `UPDATE agent_runtime SET last_seen_at = now() - interval '5 hours' WHERE id = $1 AND status = 'online'`, runtimeID); err != nil {
+		t.Fatalf("age online runtime last_seen_at: %v", err)
+	}
+	survivors, err = queries.ExpireStaleQueuedTasks(ctx, db.ExpireStaleQueuedTasksParams{
+		ReconnectGraceSecs: graceSecs,
+		MaxPerTick:         100,
+	})
+	if err != nil {
+		t.Fatalf("ExpireStaleQueuedTasks (online runtime, old last_seen_at) failed: %v", err)
+	}
+	if expiredIDs(survivors)[parseUUIDBytes(oldTaskID)] {
+		t.Fatal("online runtime with an old last_seen_at: the 5h-old queued task was expired")
 	}
 
 	// Phase 2 — the runtime goes silent past the grace. Now the queued work it

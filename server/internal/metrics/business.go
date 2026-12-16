@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -92,6 +93,16 @@ type BusinessMetrics struct {
 	agentRuntimeLookup            *prometheus.CounterVec
 	issueMetadataMutation         *prometheus.CounterVec
 	issueMetadataMutationDuration *prometheus.HistogramVec
+	// taskSupplementClaim counts daemon supplement claims by how they were
+	// answered, so the share served without a database read is visible
+	// (MUL-10995).
+	taskSupplementClaim *prometheus.CounterVec
+	// The issue PR list read and the GitHub snapshot refreshes it drives
+	// (MUL-11316): how many reads find no PR, how many refreshes a read asks
+	// for, and how many refreshes change what a card shows.
+	issuePullRequestList        *prometheus.CounterVec
+	githubPRSnapshotViewRefresh prometheus.Counter
+	githubPRSnapshotRefresh     *prometheus.CounterVec
 
 	activeMu    sync.Mutex
 	activeTasks map[string]activeTaskLabels
@@ -329,6 +340,22 @@ func NewBusinessMetrics() *BusinessMetrics {
 			Namespace: "multica", Subsystem: "issue_metadata", Name: "mutation_duration_seconds",
 			Help: "Duration of issue metadata database work by operation and bounded result, including fallback reads after conditional no-ops.", Buckets: chatClaimResumeQueryDurationBuckets,
 		}, metricLabels("multica_issue_metadata_mutation_duration_seconds")),
+		taskSupplementClaim: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "multica", Subsystem: "task_supplement", Name: "claim_total",
+			Help: "Total daemon supplement claims by result: gate_hit (answered without a database read), empty (read found nothing), claimed.",
+		}, metricLabels("multica_task_supplement_claim_total")),
+		issuePullRequestList: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "multica", Subsystem: "issue_pull_request", Name: "list_total",
+			Help: "Total issue pull request list responses by result: empty (no linked PR) or non_empty.",
+		}, metricLabels("multica_issue_pull_request_list_total")),
+		githubPRSnapshotViewRefresh: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "multica", Subsystem: "github_pr_snapshot", Name: "view_refresh_total",
+			Help: "Total GitHub PR snapshot refreshes requested by issue pull request list reads.",
+		}),
+		githubPRSnapshotRefresh: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "multica", Subsystem: "github_pr_snapshot", Name: "refresh_total",
+			Help: "Total GitHub PR snapshot refresh results: changed, unchanged, or head_mismatch per PR row written; failed per failed fetch or write.",
+		}, metricLabels("multica_github_pr_snapshot_refresh_total")),
 		activeTasks: map[string]activeTaskLabels{},
 		events:      newBusinessEventMetrics(),
 	}
@@ -345,6 +372,15 @@ func NewBusinessMetrics() *BusinessMetrics {
 		for _, result := range AllRuntimeLookupResults() {
 			m.agentRuntimeLookup.WithLabelValues(source, result).Add(0)
 		}
+	}
+	for _, result := range []string{TaskSupplementClaimGateHit, TaskSupplementClaimEmpty, TaskSupplementClaimClaimed} {
+		m.taskSupplementClaim.WithLabelValues(result).Add(0)
+	}
+	for _, result := range []string{IssuePullRequestListEmpty, IssuePullRequestListNonEmpty} {
+		m.issuePullRequestList.WithLabelValues(result).Add(0)
+	}
+	for _, result := range githubPRSnapshotRefreshResults {
+		m.githubPRSnapshotRefresh.WithLabelValues(result).Add(0)
 	}
 	return m
 }
@@ -392,6 +428,10 @@ func (m *BusinessMetrics) Collectors() []prometheus.Collector {
 		m.agentRuntimeLookup,
 		m.issueMetadataMutation,
 		m.issueMetadataMutationDuration,
+		m.taskSupplementClaim,
+		m.issuePullRequestList,
+		m.githubPRSnapshotViewRefresh,
+		m.githubPRSnapshotRefresh,
 	}, m.events.collectors()...)
 }
 
@@ -415,6 +455,68 @@ func (m *BusinessMetrics) RecordIssueMetadataMutation(op, result string, duratio
 	}
 	m.issueMetadataMutation.WithLabelValues(op, result).Inc()
 	m.issueMetadataMutationDuration.WithLabelValues(op, result).Observe(duration.Seconds())
+}
+
+// Results of RecordTaskSupplementClaim.
+const (
+	TaskSupplementClaimGateHit = "gate_hit"
+	TaskSupplementClaimEmpty   = "empty"
+	TaskSupplementClaimClaimed = "claimed"
+)
+
+// RecordTaskSupplementClaim counts one successful supplement claim response.
+// gate_hit was answered without a database read; empty read the database and
+// found nothing; claimed handed the daemon a message.
+func (m *BusinessMetrics) RecordTaskSupplementClaim(result string) {
+	if m == nil {
+		return
+	}
+	switch result {
+	case TaskSupplementClaimGateHit, TaskSupplementClaimEmpty, TaskSupplementClaimClaimed:
+	default:
+		return
+	}
+	m.taskSupplementClaim.WithLabelValues(result).Inc()
+}
+
+// Results of RecordIssuePullRequestList.
+const (
+	IssuePullRequestListEmpty    = "empty"
+	IssuePullRequestListNonEmpty = "non_empty"
+)
+
+// RecordIssuePullRequestList counts one issue pull request list response by
+// whether it listed any PR.
+func (m *BusinessMetrics) RecordIssuePullRequestList(empty bool) {
+	if m == nil {
+		return
+	}
+	result := IssuePullRequestListNonEmpty
+	if empty {
+		result = IssuePullRequestListEmpty
+	}
+	m.issuePullRequestList.WithLabelValues(result).Inc()
+}
+
+// RecordGitHubPRSnapshotViewRefresh counts one snapshot refresh an issue pull
+// request list read asked for.
+func (m *BusinessMetrics) RecordGitHubPRSnapshotViewRefresh() {
+	if m != nil {
+		m.githubPRSnapshotViewRefresh.Inc()
+	}
+}
+
+// githubPRSnapshotRefreshResults are the results ghsnapshot reports
+// (ghsnapshot.RefreshChanged and its siblings).
+var githubPRSnapshotRefreshResults = []string{"changed", "unchanged", "head_mismatch", "failed"}
+
+// RecordGitHubPRSnapshotRefresh counts one snapshot refresh result. It
+// implements ghsnapshot.Recorder; unknown results are dropped.
+func (m *BusinessMetrics) RecordGitHubPRSnapshotRefresh(result string) {
+	if m == nil || !slices.Contains(githubPRSnapshotRefreshResults, result) {
+		return
+	}
+	m.githubPRSnapshotRefresh.WithLabelValues(result).Inc()
 }
 
 func (m *BusinessMetrics) RecordEntitlementConfigError() {

@@ -196,7 +196,7 @@ func TestRetryEligibleDaemonShutdownTransitions(t *testing.T) {
 					// the deferred recovery must terminate after reconnect grace.
 					fx.Exec(t, `UPDATE agent_task_queue SET fire_at = now() - interval '2 hours' WHERE id = $1`, childID)
 					fx.Exec(t, `UPDATE agent_runtime SET status = 'online', last_seen_at = now() WHERE id = $1`, runtime)
-					expiry := db.FailExpiredRuntimeReconnectRetriesParams{ReconnectGraceSecs: 60, RuntimeStaleSecs: 30, MaxPerTick: 100}
+					expiry := db.FailExpiredRuntimeReconnectRetriesParams{ReconnectGraceSecs: 60, MaxPerTick: 100}
 					if _, err := svc.FailExpiredRuntimeReconnectRetries(ctx, expiry); err != nil {
 						t.Fatal(err)
 					}
@@ -306,7 +306,7 @@ func TestSameSessionRecoveryDiscoveryRequeuePreservesAttempt(t *testing.T) {
 	if err := svc.PromoteDueDeferredTasksForRuntime(ctx, util.MustParseUUID(runtime)); err != nil {
 		t.Fatal(err)
 	}
-	params := db.ClaimAgentTaskParams{AgentID: util.MustParseUUID(agent), RuntimeID: util.MustParseUUID(runtime), PrepareLeaseSecs: 60, RuntimeStaleSecs: 30}
+	params := db.ClaimAgentTaskParams{AgentID: util.MustParseUUID(agent), RuntimeID: util.MustParseUUID(runtime), PrepareLeaseSecs: 60}
 	claimed, err := q.ClaimAgentTask(ctx, params)
 	if err != nil || claimed.ID != childID {
 		t.Fatalf("claim recovery = %+v, %v", claimed, err)
@@ -381,7 +381,7 @@ func TestRetryEligibleDaemonShutdownChatOrdering(t *testing.T) {
 			if err := pool.QueryRow(ctx, `SELECT id FROM agent_task_queue WHERE parent_task_id=$1`, parent).Scan(&recovery); err != nil {
 				t.Fatal(err)
 			}
-			params := db.ClaimAgentTaskParams{AgentID: util.MustParseUUID(agent), RuntimeID: util.MustParseUUID(runtime), PrepareLeaseSecs: 60, RuntimeStaleSecs: 30}
+			params := db.ClaimAgentTaskParams{AgentID: util.MustParseUUID(agent), RuntimeID: util.MustParseUUID(runtime), PrepareLeaseSecs: 60}
 			if release == "startup" {
 				got, err := q.ClaimAgentTask(ctx, params)
 				if err != nil || got.ID != util.MustParseUUID(followup) {
@@ -416,7 +416,7 @@ func TestRetryEligibleDaemonShutdownChatOrdering(t *testing.T) {
 			case "expire":
 				fx.Exec(t, `UPDATE agent_task_queue SET fire_at=now()-interval '2 hours' WHERE id=$1`, recovery)
 				fx.Exec(t, `UPDATE agent_runtime SET status='offline',last_seen_at=now()-interval '2 hours' WHERE id=$1`, runtime)
-				if _, err := svc.FailExpiredRuntimeReconnectRetries(ctx, db.FailExpiredRuntimeReconnectRetriesParams{ReconnectGraceSecs: 60, RuntimeStaleSecs: 30, MaxPerTick: 100}); err != nil {
+				if _, err := svc.FailExpiredRuntimeReconnectRetries(ctx, db.FailExpiredRuntimeReconnectRetriesParams{ReconnectGraceSecs: 60, MaxPerTick: 100}); err != nil {
 					t.Fatal(err)
 				}
 				fx.Exec(t, `UPDATE agent_runtime SET status='online',last_seen_at=now() WHERE id=$1`, runtime)

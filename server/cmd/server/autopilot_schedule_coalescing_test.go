@@ -125,7 +125,7 @@ func TestScheduledRunOnlyCoalescing(t *testing.T) {
 				fx.Exec(t, "UPDATE agent_task_queue SET priority = 1000 WHERE id = $1", first.TaskID)
 				claimed, err := q.WithTx(tx).ClaimAgentTask(ctx, db.ClaimAgentTaskParams{
 					AgentID: firstTask.AgentID, RuntimeID: firstTask.RuntimeID,
-					PrepareLeaseSecs: 60, RuntimeStaleSecs: 300,
+					PrepareLeaseSecs: 60,
 				})
 				if err != nil || claimed.ID != first.TaskID {
 					t.Fatalf("claim = %s, %v, want %s", claimed.ID, err, first.TaskID)
@@ -200,8 +200,8 @@ func TestScheduledRunOnlyCoalescing(t *testing.T) {
 						RETURN NEW;
 					END $$`, ap.ID.String()))
 				fx.Cleanup(t, "DROP FUNCTION test_reject_coalescing_task()")
-				fx.Exec(t, "CREATE TRIGGER test_reject_coalescing_task BEFORE INSERT ON agent_task_queue FOR EACH ROW EXECUTE FUNCTION test_reject_coalescing_task()")
-				fx.Cleanup(t, "DROP TRIGGER test_reject_coalescing_task ON agent_task_queue")
+				fx.ExecDDL(t, "CREATE TRIGGER test_reject_coalescing_task BEFORE INSERT ON agent_task_queue FOR EACH ROW EXECUTE FUNCTION test_reject_coalescing_task()")
+				t.Cleanup(func() { fx.ExecDDL(t, "DROP TRIGGER test_reject_coalescing_task ON agent_task_queue") })
 				if _, err := svc.DispatchAutopilotForPlan(ctx, ap, trigger.ID, "schedule", nil, newer); err == nil {
 					t.Fatal("expected replacement error")
 				}
@@ -265,7 +265,7 @@ func TestScheduledRunOnlyCoalescing(t *testing.T) {
 				fx.Exec(t, "UPDATE agent_task_queue SET priority = 999 WHERE id = $1", latest.TaskID)
 				claimed, err := q.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{
 					AgentID: latestTask.AgentID, RuntimeID: latestTask.RuntimeID,
-					PrepareLeaseSecs: 60, RuntimeStaleSecs: 300,
+					PrepareLeaseSecs: 60,
 				})
 				if err != nil || claimed.ID != latest.TaskID {
 					t.Fatalf("claim = %s, %v, want %s", claimed.ID, err, latest.TaskID)
