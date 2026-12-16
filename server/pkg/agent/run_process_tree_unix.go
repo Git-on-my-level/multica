@@ -27,7 +27,7 @@ type runProcessGroupKey struct {
 }
 
 type runOwnedProcess struct {
-	info     cursorUnixProcessInfo
+	info     unixProcessInfo
 	sid      int
 	identity piProcessIdentity
 }
@@ -58,7 +58,7 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	root, err := readCursorUnixProcessInfo(cmd.Process.Pid)
+	root, err := readUnixProcessInfo(cmd.Process.Pid)
 	if err != nil {
 		return fmt.Errorf("read runtime process identity: %w", err)
 	}
@@ -120,10 +120,10 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 	return nil
 }
 
-func inspectExitedRunProcess(root cursorUnixProcessInfo) (int, bool, error) {
+func inspectExitedRunProcess(root unixProcessInfo) (int, bool, error) {
 	// A member of the original, still-fenced process group can be registered
 	// below. A descendant that escaped that group cannot be safely adopted here.
-	all, err := listCursorUnixProcessInfos()
+	all, err := listUnixProcessInfos()
 	if err != nil {
 		return 0, false, fmt.Errorf("inspect descendants of exited runtime process %d: %w", root.pid, err)
 	}
@@ -202,11 +202,11 @@ func (t *runOwnedProcessTree) snapshotOwnedGroups() error {
 }
 
 func (t *runOwnedProcessTree) snapshotLocked(scanOwnedGroups bool) error {
-	all, err := listCursorUnixProcessInfos()
+	all, err := listUnixProcessInfos()
 	if err != nil {
 		return fmt.Errorf("list processes: %w", err)
 	}
-	current := make(map[int]cursorUnixProcessInfo, len(all))
+	current := make(map[int]unixProcessInfo, len(all))
 	for _, info := range all {
 		if !info.zombie {
 			current[info.pid] = info
@@ -218,7 +218,7 @@ func (t *runOwnedProcessTree) snapshotLocked(scanOwnedGroups bool) error {
 		info, exists := current[pid]
 		if !exists {
 			var readErr error
-			info, readErr = readCursorUnixProcessInfo(pid)
+			info, readErr = readUnixProcessInfo(pid)
 			if piProcessMissing(pid, readErr) || (readErr == nil && (info.zombie || info.start != previous.info.start)) {
 				previous.identity.close()
 				delete(t.known, pid)
@@ -278,7 +278,7 @@ func (t *runOwnedProcessTree) snapshotLocked(scanOwnedGroups bool) error {
 				}
 				continue
 			}
-			latest, latestErr := readCursorUnixProcessInfo(info.pid)
+			latest, latestErr := readUnixProcessInfo(info.pid)
 			latestSID, latestSIDErr := unix.Getsid(info.pid)
 			if latestErr != nil || latestSIDErr != nil || latest.zombie || latest.start != info.start || latest.ppid != info.ppid || latest.pgid != info.pgid || latestSID != sid {
 				identity.close()
@@ -320,8 +320,8 @@ func (t *runOwnedProcessTree) snapshotLocked(scanOwnedGroups bool) error {
 	return observeErr
 }
 
-func (t *runOwnedProcessTree) descendantCandidates(current map[int]cursorUnixProcessInfo) map[int]bool {
-	children := make(map[int][]cursorUnixProcessInfo)
+func (t *runOwnedProcessTree) descendantCandidates(current map[int]unixProcessInfo) map[int]bool {
+	children := make(map[int][]unixProcessInfo)
 	for _, info := range current {
 		children[info.ppid] = append(children[info.ppid], info)
 	}
@@ -347,7 +347,7 @@ func (t *runOwnedProcessTree) descendantCandidates(current map[int]cursorUnixPro
 	return owned
 }
 
-func (t *runOwnedProcessTree) belongsToRun(info cursorUnixProcessInfo) bool {
+func (t *runOwnedProcessTree) belongsToRun(info unixProcessInfo) bool {
 	seen := make(map[int]struct{})
 	for info.pid > 1 {
 		if known, ok := t.known[info.pid]; ok && known.info.start == info.start {
@@ -360,11 +360,11 @@ func (t *runOwnedProcessTree) belongsToRun(info cursorUnixProcessInfo) bool {
 			return false
 		}
 		seen[info.pid] = struct{}{}
-		parent, err := readCursorUnixProcessInfo(info.ppid)
+		parent, err := readUnixProcessInfo(info.ppid)
 		if err != nil || parent.zombie {
 			return false
 		}
-		child, err := readCursorUnixProcessInfo(info.pid)
+		child, err := readUnixProcessInfo(info.pid)
 		if err != nil || child.start != info.start || child.ppid != parent.pid {
 			return false
 		}
@@ -376,12 +376,12 @@ func (t *runOwnedProcessTree) belongsToRun(info cursorUnixProcessInfo) bool {
 	return false
 }
 
-func (t *runOwnedProcessTree) belongsToOwnedGroup(info cursorUnixProcessInfo, sid int) bool {
+func (t *runOwnedProcessTree) belongsToOwnedGroup(info unixProcessInfo, sid int) bool {
 	leaderStart, ok := t.groups[runProcessGroupKey{pgid: info.pgid, sid: sid}]
 	if !ok {
 		return false
 	}
-	leader, err := readCursorUnixProcessInfo(info.pgid)
+	leader, err := readUnixProcessInfo(info.pgid)
 	if piProcessMissing(info.pgid, err) {
 		return true // A live member still pins the original kernel process group.
 	}
@@ -403,7 +403,7 @@ func (t *runOwnedProcessTree) belongsToOwnedSession(sid int) bool {
 	if !ok {
 		return false
 	}
-	leader, err := readCursorUnixProcessInfo(sid)
+	leader, err := readUnixProcessInfo(sid)
 	if piProcessMissing(sid, err) {
 		return true // A live member still pins the original session.
 	}
@@ -414,13 +414,13 @@ func (t *runOwnedProcessTree) belongsToOwnedSession(sid int) bool {
 	return err == nil && currentSID == sid && leader.start == leaderStart
 }
 
-func (t *runOwnedProcessTree) rememberGroup(info cursorUnixProcessInfo, sid int) {
-	var leader cursorUnixProcessInfo
+func (t *runOwnedProcessTree) rememberGroup(info unixProcessInfo, sid int) {
+	var leader unixProcessInfo
 	var err error
 	if info.pid == info.pgid {
 		leader = info
 	} else {
-		leader, err = readCursorUnixProcessInfo(info.pgid)
+		leader, err = readUnixProcessInfo(info.pgid)
 	}
 	if err != nil || leader.zombie || leader.pid != info.pgid || leader.pgid != info.pgid {
 		return
@@ -435,11 +435,11 @@ func (t *runOwnedProcessTree) rememberGroup(info cursorUnixProcessInfo, sid int)
 	}
 }
 
-func (t *runOwnedProcessTree) rememberSession(info cursorUnixProcessInfo, sid int) {
+func (t *runOwnedProcessTree) rememberSession(info unixProcessInfo, sid int) {
 	if sid == t.rootSID {
 		return
 	}
-	leader, err := readCursorUnixProcessInfo(sid)
+	leader, err := readUnixProcessInfo(sid)
 	if info.pid == sid {
 		leader, err = info, nil
 	}
@@ -469,7 +469,7 @@ func (t *runOwnedProcessTree) signal(sig syscall.Signal) error {
 func (t *runOwnedProcessTree) remaining() ([]int, error) {
 	var remaining []int
 	for pid, process := range t.known {
-		info, err := readCursorUnixProcessInfo(pid)
+		info, err := readUnixProcessInfo(pid)
 		if piProcessMissing(pid, err) || (err == nil && (info.zombie || info.start != process.info.start)) {
 			continue
 		}
