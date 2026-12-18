@@ -35,7 +35,7 @@ const (
 	// hard ceiling for cost/resource control can set MULTICA_AGENT_TIMEOUT.
 	DefaultAgentTimeout                   = 0
 	DefaultCodexSemanticInactivityTimeout = 10 * time.Minute
-	DefaultCodexHandshakeTimeout          = 30 * time.Second
+	DefaultCodexHandshakeTimeout          = 60 * time.Second
 	DefaultCodexTurnInterruptTimeout      = 2 * time.Second
 	DefaultCodexThreadHandshakeTimeout    = 60 * time.Second
 	// DefaultOpenCodeIdleWatchdog shortens the no-message budget for OpenCode
