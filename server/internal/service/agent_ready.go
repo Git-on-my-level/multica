@@ -140,10 +140,27 @@ func AgentReadiness(ctx context.Context, lookup RuntimeLookup, agent db.Agent) (
 		}, nil
 	}
 	if !agent.RuntimeID.Valid {
+		if !HasRuntimeSelector(agent.RuntimeSelector) {
+			return AgentVerdict{
+				Availability: AgentBlocked,
+				Reason:       dispatch.ReasonAgentRuntimeRequired,
+				Detail:       "agent has no runtime bound",
+			}, nil
+		}
+		if lookup.Queries == nil {
+			return AgentVerdict{Availability: AgentAvailable}, nil
+		}
+		matching, err := lookup.Queries.ListMatchingOnlineRuntimeIDsForAgent(ctx, agent.ID)
+		if err != nil {
+			return AgentVerdict{}, err
+		}
+		if len(matching) > 0 {
+			return AgentVerdict{Availability: AgentAvailable}, nil
+		}
 		return AgentVerdict{
-			Availability: AgentBlocked,
-			Reason:       dispatch.ReasonAgentRuntimeRequired,
-			Detail:       "agent has no runtime bound",
+			Availability: AgentWaitable,
+			Reason:       dispatch.ReasonRuntimeOffline,
+			Detail:       "no online runtime matches agent runtime_selector",
 		}, nil
 	}
 	rt, err := lookup.Get(ctx, agent.RuntimeID)

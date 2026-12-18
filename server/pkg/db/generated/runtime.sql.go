@@ -597,7 +597,7 @@ func (q *Queries) FailTasksForOfflineRuntimes(ctx context.Context, arg FailTasks
 }
 
 const findLegacyRuntimesByDaemonID = `-- name: FindLegacyRuntimesByDaemonID :many
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom FROM agent_runtime
 WHERE workspace_id = $1
   AND provider = $2
   AND LOWER(daemon_id) = LOWER($3)
@@ -653,6 +653,8 @@ func (q *Queries) FindLegacyRuntimesByDaemonID(ctx context.Context, arg FindLega
 			&i.CustomName,
 			&i.SharedWith,
 			&i.MaxConcurrentTasks,
+			&i.Capabilities,
+			&i.Headroom,
 		); err != nil {
 			return nil, err
 		}
@@ -712,7 +714,7 @@ func (q *Queries) ForceOfflineRuntimesByIDs(ctx context.Context, runtimeIds []pg
 }
 
 const getAgentRuntime = `-- name: GetAgentRuntime :one
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom FROM agent_runtime
 WHERE id = $1
 `
 
@@ -739,12 +741,14 @@ func (q *Queries) GetAgentRuntime(ctx context.Context, id pgtype.UUID) (AgentRun
 		&i.CustomName,
 		&i.SharedWith,
 		&i.MaxConcurrentTasks,
+		&i.Capabilities,
+		&i.Headroom,
 	)
 	return i, err
 }
 
 const getAgentRuntimeForWorkspace = `-- name: GetAgentRuntimeForWorkspace :one
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom FROM agent_runtime
 WHERE id = $1 AND workspace_id = $2
 `
 
@@ -776,6 +780,8 @@ func (q *Queries) GetAgentRuntimeForWorkspace(ctx context.Context, arg GetAgentR
 		&i.CustomName,
 		&i.SharedWith,
 		&i.MaxConcurrentTasks,
+		&i.Capabilities,
+		&i.Headroom,
 	)
 	return i, err
 }
@@ -844,7 +850,7 @@ func (q *Queries) GetAgentRuntimeMaxConcurrentTasks(ctx context.Context, id pgty
 }
 
 const getAgentRuntimes = `-- name: GetAgentRuntimes :many
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom FROM agent_runtime
 WHERE id = ANY($1::uuid[])
 `
 
@@ -882,6 +888,8 @@ func (q *Queries) GetAgentRuntimes(ctx context.Context, ids []pgtype.UUID) ([]Ag
 			&i.CustomName,
 			&i.SharedWith,
 			&i.MaxConcurrentTasks,
+			&i.Capabilities,
+			&i.Headroom,
 		); err != nil {
 			return nil, err
 		}
@@ -969,7 +977,7 @@ func (q *Queries) ListAgentRuntimeIDsByWorkspace(ctx context.Context, workspaceI
 }
 
 const listAgentRuntimes = `-- name: ListAgentRuntimes :many
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom FROM agent_runtime
 WHERE workspace_id = $1
 ORDER BY created_at ASC
 `
@@ -1003,6 +1011,8 @@ func (q *Queries) ListAgentRuntimes(ctx context.Context, workspaceID pgtype.UUID
 			&i.CustomName,
 			&i.SharedWith,
 			&i.MaxConcurrentTasks,
+			&i.Capabilities,
+			&i.Headroom,
 		); err != nil {
 			return nil, err
 		}
@@ -1015,7 +1025,7 @@ func (q *Queries) ListAgentRuntimes(ctx context.Context, workspaceID pgtype.UUID
 }
 
 const listAgentRuntimesByOwner = `-- name: ListAgentRuntimesByOwner :many
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom FROM agent_runtime
 WHERE workspace_id = $1 AND owner_id = $2
 ORDER BY created_at ASC
 `
@@ -1054,6 +1064,8 @@ func (q *Queries) ListAgentRuntimesByOwner(ctx context.Context, arg ListAgentRun
 			&i.CustomName,
 			&i.SharedWith,
 			&i.MaxConcurrentTasks,
+			&i.Capabilities,
+			&i.Headroom,
 		); err != nil {
 			return nil, err
 		}
@@ -1098,6 +1110,67 @@ func (q *Queries) ListDaemonCustomNames(ctx context.Context, arg ListDaemonCusto
 			return nil, err
 		}
 		items = append(items, custom_name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMatchingOnlineRuntimeIDsForAgent = `-- name: ListMatchingOnlineRuntimeIDsForAgent :many
+SELECT r.id
+FROM agent a
+JOIN agent_runtime r ON r.workspace_id = a.workspace_id
+WHERE a.id = $1
+  AND a.runtime_id IS NULL
+  AND a.runtime_selector IS NOT NULL
+  AND a.archived_at IS NULL
+  AND r.status = 'online'
+  AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
+  AND r.provider = (a.runtime_selector->>'provider')
+  AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+  AND COALESCE((r.headroom->>'admitting')::boolean, true)
+  AND (
+      r.visibility = 'public'
+      OR (
+          r.visibility = 'private'
+          AND r.owner_id IS NOT NULL
+          AND a.owner_id IS NOT NULL
+          AND (
+              r.owner_id = a.owner_id
+              OR a.owner_id = ANY(r.shared_with)
+              OR (
+                  r.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                  AND a.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+              )
+          )
+      )
+  )
+ORDER BY
+    COALESCE(
+        (SELECT MIN(ord)
+         FROM jsonb_array_elements_text(COALESCE(a.runtime_selector->'priority_order', '[]'::jsonb)) WITH ORDINALITY AS p(tag, ord)
+         WHERE r.capabilities @> jsonb_build_array(p.tag)),
+        2147483647
+    ) ASC,
+    r.id ASC
+`
+
+// Returns IDs of online, healthy, headroom-admitting, access-permitted runtimes
+// in the agent's workspace that satisfy a pooled agent's runtime_selector.
+func (q *Queries) ListMatchingOnlineRuntimeIDsForAgent(ctx context.Context, agentID pgtype.UUID) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listMatchingOnlineRuntimeIDsForAgent, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.UUID{}
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1361,7 +1434,7 @@ func (q *Queries) ListRuntimeOwnersByDaemon(ctx context.Context, arg ListRuntime
 }
 
 const listSharedAgentRuntimesForUpdate = `-- name: ListSharedAgentRuntimesForUpdate :many
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom FROM agent_runtime
 WHERE workspace_id = $1 AND (
     $2::uuid = ANY(shared_with)
     OR (visibility = 'private' AND owner_id <> $2
@@ -1405,6 +1478,8 @@ func (q *Queries) ListSharedAgentRuntimesForUpdate(ctx context.Context, arg List
 			&i.CustomName,
 			&i.SharedWith,
 			&i.MaxConcurrentTasks,
+			&i.Capabilities,
+			&i.Headroom,
 		); err != nil {
 			return nil, err
 		}
@@ -1474,7 +1549,7 @@ func (q *Queries) ListStaleOfflineRuntimeGCCandidates(ctx context.Context, arg L
 }
 
 const listVisibleAgentRuntimes = `-- name: ListVisibleAgentRuntimes :many
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom FROM agent_runtime
 WHERE workspace_id = $1
   AND (owner_id = $2 OR visibility = 'public'
        OR (visibility = 'private' AND ($2 = ANY(shared_with)
@@ -1519,6 +1594,8 @@ func (q *Queries) ListVisibleAgentRuntimes(ctx context.Context, arg ListVisibleA
 			&i.CustomName,
 			&i.SharedWith,
 			&i.MaxConcurrentTasks,
+			&i.Capabilities,
+			&i.Headroom,
 		); err != nil {
 			return nil, err
 		}
@@ -1531,7 +1608,7 @@ func (q *Queries) ListVisibleAgentRuntimes(ctx context.Context, arg ListVisibleA
 }
 
 const lockAgentRuntime = `-- name: LockAgentRuntime :one
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom FROM agent_runtime
 WHERE id = $1
 FOR UPDATE
 `
@@ -1572,12 +1649,14 @@ func (q *Queries) LockAgentRuntime(ctx context.Context, id pgtype.UUID) (AgentRu
 		&i.CustomName,
 		&i.SharedWith,
 		&i.MaxConcurrentTasks,
+		&i.Capabilities,
+		&i.Headroom,
 	)
 	return i, err
 }
 
 const lockAgentRuntimeForAccessChange = `-- name: LockAgentRuntimeForAccessChange :one
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks FROM agent_runtime WHERE id = $1 FOR NO KEY UPDATE
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom FROM agent_runtime WHERE id = $1 FOR NO KEY UPDATE
 `
 
 // Binding and visibility writers share this lock and recheck access under it.
@@ -1606,12 +1685,14 @@ func (q *Queries) LockAgentRuntimeForAccessChange(ctx context.Context, id pgtype
 		&i.CustomName,
 		&i.SharedWith,
 		&i.MaxConcurrentTasks,
+		&i.Capabilities,
+		&i.Headroom,
 	)
 	return i, err
 }
 
 const lockAgentRuntimeForClaimDelivery = `-- name: LockAgentRuntimeForClaimDelivery :one
-SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks FROM agent_runtime
+SELECT id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom FROM agent_runtime
 WHERE id = $1
 FOR NO KEY UPDATE
 `
@@ -1646,6 +1727,8 @@ func (q *Queries) LockAgentRuntimeForClaimDelivery(ctx context.Context, id pgtyp
 		&i.CustomName,
 		&i.SharedWith,
 		&i.MaxConcurrentTasks,
+		&i.Capabilities,
+		&i.Headroom,
 	)
 	return i, err
 }
@@ -1843,7 +1926,7 @@ SET status = CASE WHEN metadata->'offline_reason'->>'code' = 'not_executable'
                   THEN status ELSE 'online' END,
     last_seen_at = now(), updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom
 `
 
 // Used on the offline→online transition (and on first heartbeat after
@@ -1874,6 +1957,8 @@ func (q *Queries) MarkAgentRuntimeOnline(ctx context.Context, id pgtype.UUID) (A
 		&i.CustomName,
 		&i.SharedWith,
 		&i.MaxConcurrentTasks,
+		&i.Capabilities,
+		&i.Headroom,
 	)
 	return i, err
 }
@@ -2213,7 +2298,7 @@ SET runtime_id = NULL, updated_at = now()
 WHERE runtime_id = $1
   AND owner_id IS DISTINCT FROM $2
   AND NOT COALESCE(owner_id = ANY($3::uuid[]), false)
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type UnbindNonOwnerAgentsFromRuntimeParams struct {
@@ -2268,6 +2353,7 @@ func (q *Queries) UnbindNonOwnerAgentsFromRuntime(ctx context.Context, arg Unbin
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -2305,7 +2391,7 @@ const unbindUserAgentsFromRuntime = `-- name: UnbindUserAgentsFromRuntime :many
 UPDATE agent
 SET runtime_id = NULL, updated_at = now()
 WHERE runtime_id = $1 AND kind = 'user'
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 // MUL-5559: the runtime-delete replacement for archive-then-hard-delete. Every
@@ -2362,6 +2448,7 @@ func (q *Queries) UnbindUserAgentsFromRuntime(ctx context.Context, runtimeID pgt
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -2373,11 +2460,31 @@ func (q *Queries) UnbindUserAgentsFromRuntime(ctx context.Context, runtimeID pgt
 	return items, nil
 }
 
+const updateAgentRuntimeCapabilitiesAndHeadroom = `-- name: UpdateAgentRuntimeCapabilitiesAndHeadroom :exec
+UPDATE agent_runtime
+SET capabilities = COALESCE($1::jsonb, capabilities),
+    headroom = COALESCE($2::jsonb, headroom)
+WHERE id = $3
+`
+
+type UpdateAgentRuntimeCapabilitiesAndHeadroomParams struct {
+	Capabilities []byte      `json:"capabilities"`
+	Headroom     []byte      `json:"headroom"`
+	ID           pgtype.UUID `json:"id"`
+}
+
+// Persists daemon-reported capabilities and headroom snapshots from heartbeats
+// without modifying status or updated_at.
+func (q *Queries) UpdateAgentRuntimeCapabilitiesAndHeadroom(ctx context.Context, arg UpdateAgentRuntimeCapabilitiesAndHeadroomParams) error {
+	_, err := q.db.Exec(ctx, updateAgentRuntimeCapabilitiesAndHeadroom, arg.Capabilities, arg.Headroom, arg.ID)
+	return err
+}
+
 const updateAgentRuntimeCustomName = `-- name: UpdateAgentRuntimeCustomName :one
 UPDATE agent_runtime
 SET custom_name = $1, updated_at = now()
 WHERE id = $2
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom
 `
 
 type UpdateAgentRuntimeCustomNameParams struct {
@@ -2413,6 +2520,8 @@ func (q *Queries) UpdateAgentRuntimeCustomName(ctx context.Context, arg UpdateAg
 		&i.CustomName,
 		&i.SharedWith,
 		&i.MaxConcurrentTasks,
+		&i.Capabilities,
+		&i.Headroom,
 	)
 	return i, err
 }
@@ -2423,7 +2532,7 @@ SET custom_name = $1, updated_at = now()
 WHERE workspace_id = $2
   AND daemon_id = $3
   AND ($4::uuid IS NULL OR owner_id = $4)
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom
 `
 
 type UpdateAgentRuntimeCustomNameByDaemonParams struct {
@@ -2473,6 +2582,8 @@ func (q *Queries) UpdateAgentRuntimeCustomNameByDaemon(ctx context.Context, arg 
 			&i.CustomName,
 			&i.SharedWith,
 			&i.MaxConcurrentTasks,
+			&i.Capabilities,
+			&i.Headroom,
 		); err != nil {
 			return nil, err
 		}
@@ -2488,7 +2599,7 @@ const updateAgentRuntimeMaxConcurrentTasks = `-- name: UpdateAgentRuntimeMaxConc
 UPDATE agent_runtime
 SET max_concurrent_tasks = $1, updated_at = now()
 WHERE id = $2
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom
 `
 
 type UpdateAgentRuntimeMaxConcurrentTasksParams struct {
@@ -2525,6 +2636,8 @@ func (q *Queries) UpdateAgentRuntimeMaxConcurrentTasks(ctx context.Context, arg 
 		&i.CustomName,
 		&i.SharedWith,
 		&i.MaxConcurrentTasks,
+		&i.Capabilities,
+		&i.Headroom,
 	)
 	return i, err
 }
@@ -2533,7 +2646,7 @@ const updateAgentRuntimeVisibility = `-- name: UpdateAgentRuntimeVisibility :one
 UPDATE agent_runtime
 SET visibility = $1, shared_with = $2::uuid[], updated_at = now()
 WHERE id = $3
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom
 `
 
 type UpdateAgentRuntimeVisibilityParams struct {
@@ -2570,6 +2683,8 @@ func (q *Queries) UpdateAgentRuntimeVisibility(ctx context.Context, arg UpdateAg
 		&i.CustomName,
 		&i.SharedWith,
 		&i.MaxConcurrentTasks,
+		&i.Capabilities,
+		&i.Headroom,
 	)
 	return i, err
 }
@@ -2584,11 +2699,16 @@ INSERT INTO agent_runtime (
     status,
     device_info,
     metadata,
+    capabilities,
+    headroom,
     owner_id,
     last_seen_at
 ) VALUES (
     $1, $2, $3, $4, $5, $6,
-    $7, $8, $9, now()
+    $7, $8,
+    COALESCE($9::jsonb, '[]'::jsonb),
+    COALESCE($10::jsonb, '{}'::jsonb),
+    $11, now()
 )
 ON CONFLICT (workspace_id, daemon_id, provider) WHERE profile_id IS NULL
 DO UPDATE SET
@@ -2597,12 +2717,14 @@ DO UPDATE SET
     status = EXCLUDED.status,
     device_info = EXCLUDED.device_info,
     metadata = EXCLUDED.metadata,
+    capabilities = COALESCE($9::jsonb, agent_runtime.capabilities),
+    headroom = COALESCE($10::jsonb, agent_runtime.headroom),
     owner_id = COALESCE(EXCLUDED.owner_id, agent_runtime.owner_id),
     last_seen_at = now(),
     updated_at = now()
-WHERE $10::uuid IS NULL
-   OR agent_runtime.owner_id = $10::uuid
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, (xmax = 0) AS inserted
+WHERE $12::uuid IS NULL
+   OR agent_runtime.owner_id = $12::uuid
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom, (xmax = 0) AS inserted
 `
 
 type UpsertAgentRuntimeParams struct {
@@ -2614,6 +2736,8 @@ type UpsertAgentRuntimeParams struct {
 	Status          string      `json:"status"`
 	DeviceInfo      string      `json:"device_info"`
 	Metadata        []byte      `json:"metadata"`
+	Capabilities    []byte      `json:"capabilities"`
+	Headroom        []byte      `json:"headroom"`
 	OwnerID         pgtype.UUID `json:"owner_id"`
 	RequiredOwnerID pgtype.UUID `json:"required_owner_id"`
 }
@@ -2638,6 +2762,8 @@ type UpsertAgentRuntimeRow struct {
 	CustomName         pgtype.Text        `json:"custom_name"`
 	SharedWith         []pgtype.UUID      `json:"shared_with"`
 	MaxConcurrentTasks pgtype.Int4        `json:"max_concurrent_tasks"`
+	Capabilities       []byte             `json:"capabilities"`
+	Headroom           []byte             `json:"headroom"`
 	Inserted           bool               `json:"inserted"`
 }
 
@@ -2666,6 +2792,8 @@ func (q *Queries) UpsertAgentRuntime(ctx context.Context, arg UpsertAgentRuntime
 		arg.Status,
 		arg.DeviceInfo,
 		arg.Metadata,
+		arg.Capabilities,
+		arg.Headroom,
 		arg.OwnerID,
 		arg.RequiredOwnerID,
 	)
@@ -2690,6 +2818,8 @@ func (q *Queries) UpsertAgentRuntime(ctx context.Context, arg UpsertAgentRuntime
 		&i.CustomName,
 		&i.SharedWith,
 		&i.MaxConcurrentTasks,
+		&i.Capabilities,
+		&i.Headroom,
 		&i.Inserted,
 	)
 	return i, err
@@ -2705,12 +2835,17 @@ INSERT INTO agent_runtime (
     status,
     device_info,
     metadata,
+    capabilities,
+    headroom,
     owner_id,
     profile_id,
     last_seen_at
 ) VALUES (
     $1, $2, $3, $4, $5, $6,
-    $7, $8, $9, $10, now()
+    $7, $8,
+    COALESCE($9::jsonb, '[]'::jsonb),
+    COALESCE($10::jsonb, '{}'::jsonb),
+    $11, $12, now()
 )
 ON CONFLICT (workspace_id, daemon_id, profile_id) WHERE profile_id IS NOT NULL
 DO UPDATE SET
@@ -2720,12 +2855,14 @@ DO UPDATE SET
     status = EXCLUDED.status,
     device_info = EXCLUDED.device_info,
     metadata = EXCLUDED.metadata,
+    capabilities = COALESCE($9::jsonb, agent_runtime.capabilities),
+    headroom = COALESCE($10::jsonb, agent_runtime.headroom),
     owner_id = COALESCE(EXCLUDED.owner_id, agent_runtime.owner_id),
     last_seen_at = now(),
     updated_at = now()
-WHERE $11::uuid IS NULL
-   OR agent_runtime.owner_id = $11::uuid
-RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, (xmax = 0) AS inserted
+WHERE $13::uuid IS NULL
+   OR agent_runtime.owner_id = $13::uuid
+RETURNING id, workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, created_at, updated_at, owner_id, legacy_daemon_id, visibility, profile_id, custom_name, shared_with, max_concurrent_tasks, capabilities, headroom, (xmax = 0) AS inserted
 `
 
 type UpsertAgentRuntimeWithProfileParams struct {
@@ -2737,6 +2874,8 @@ type UpsertAgentRuntimeWithProfileParams struct {
 	Status          string      `json:"status"`
 	DeviceInfo      string      `json:"device_info"`
 	Metadata        []byte      `json:"metadata"`
+	Capabilities    []byte      `json:"capabilities"`
+	Headroom        []byte      `json:"headroom"`
 	OwnerID         pgtype.UUID `json:"owner_id"`
 	ProfileID       pgtype.UUID `json:"profile_id"`
 	RequiredOwnerID pgtype.UUID `json:"required_owner_id"`
@@ -2762,6 +2901,8 @@ type UpsertAgentRuntimeWithProfileRow struct {
 	CustomName         pgtype.Text        `json:"custom_name"`
 	SharedWith         []pgtype.UUID      `json:"shared_with"`
 	MaxConcurrentTasks pgtype.Int4        `json:"max_concurrent_tasks"`
+	Capabilities       []byte             `json:"capabilities"`
+	Headroom           []byte             `json:"headroom"`
 	Inserted           bool               `json:"inserted"`
 }
 
@@ -2783,6 +2924,8 @@ func (q *Queries) UpsertAgentRuntimeWithProfile(ctx context.Context, arg UpsertA
 		arg.Status,
 		arg.DeviceInfo,
 		arg.Metadata,
+		arg.Capabilities,
+		arg.Headroom,
 		arg.OwnerID,
 		arg.ProfileID,
 		arg.RequiredOwnerID,
@@ -2808,6 +2951,8 @@ func (q *Queries) UpsertAgentRuntimeWithProfile(ctx context.Context, arg UpsertA
 		&i.CustomName,
 		&i.SharedWith,
 		&i.MaxConcurrentTasks,
+		&i.Capabilities,
+		&i.Headroom,
 		&i.Inserted,
 	)
 	return i, err

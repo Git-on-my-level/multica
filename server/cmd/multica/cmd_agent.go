@@ -162,7 +162,8 @@ func init() {
 	agentCreateCmd.Flags().String("description", "", "Agent description")
 	agentCreateCmd.Flags().String("instructions", "", "Agent instructions")
 	agentCreateCmd.Flags().String("conversation-starters", "", "Conversation starters as a JSON array of {\"label\",\"prompt\"} objects (at most 3; label ≤80, prompt ≤4000). Shown above the Chat composer; selecting one fills the composer and does not start a run. Omit to default to none.")
-	agentCreateCmd.Flags().String("runtime-id", "", "Runtime ID (required)")
+	agentCreateCmd.Flags().String("runtime-id", "", "Runtime ID (mutually exclusive with --runtime-selector)")
+	agentCreateCmd.Flags().String("runtime-selector", "", "Runtime capability selector as JSON object, e.g. '{\"provider\":\"codex\",\"requires\":[\"linux\",\"worker_vm\"],\"priority_order\":[\"worker_vm\",\"idle_mac\"]}' (mutually exclusive with --runtime-id)")
 	agentCreateCmd.Flags().String("runtime-config", "", "Runtime config as JSON string")
 	agentCreateCmd.Flags().String("model", "", "Model identifier (e.g. claude-sonnet-4-6, openai/gpt-4o). Prefer this over passing --model in --custom-args.")
 	agentCreateCmd.Flags().String("thinking-level", "", "Reasoning/effort level for the agent's runtime (e.g. Claude: low|medium|high|xhigh|max; Codex values come from the runtime model catalog). The set is runtime/model-specific; malformed values are rejected server-side and the daemon validates the exact model/level pair. Some runtimes (e.g. hermes) expose no reasoning control and reject every value. Empty = runtime default.")
@@ -187,6 +188,7 @@ func init() {
 	agentUpdateCmd.Flags().String("instructions", "", "New instructions")
 	agentUpdateCmd.Flags().String("conversation-starters", "", "New conversation starters as a JSON array of {\"label\",\"prompt\"} objects (at most 3; label ≤80, prompt ≤4000). Pass '[]' to clear. Omit to leave the stored value unchanged.")
 	agentUpdateCmd.Flags().String("runtime-id", "", "New runtime ID")
+	agentUpdateCmd.Flags().String("runtime-selector", "", "New runtime capability selector as JSON object (or 'null' to clear)")
 	agentUpdateCmd.Flags().String("runtime-config", "", "New runtime config as JSON string")
 	agentUpdateCmd.Flags().String("model", "", "New model identifier. Pass an empty string to clear and fall back to the runtime default.")
 	agentUpdateCmd.Flags().String("thinking-level", "", "New reasoning/effort level for the agent's runtime (e.g. Claude: low|medium|high|xhigh|max; Codex values come from the runtime model catalog). The set is runtime/model-specific; malformed values are rejected server-side and the daemon validates the exact model/level pair. Some runtimes (e.g. hermes) expose no reasoning control and reject every value. Pass an empty string to clear and fall back to the runtime default.")
@@ -664,13 +666,29 @@ func runAgentCreate(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("--name is required")
 	}
 	runtimeID, _ := cmd.Flags().GetString("runtime-id")
-	if runtimeID == "" {
-		return fmt.Errorf("--runtime-id is required")
+	runtimeID = strings.TrimSpace(runtimeID)
+	hasRuntimeSelector := cmd.Flags().Changed("runtime-selector")
+	runtimeSelectorRaw, _ := cmd.Flags().GetString("runtime-selector")
+	runtimeSelectorRaw = strings.TrimSpace(runtimeSelectorRaw)
+	if runtimeID == "" && (!hasRuntimeSelector || runtimeSelectorRaw == "") {
+		return fmt.Errorf("--runtime-id or --runtime-selector is required")
+	}
+	if runtimeID != "" && hasRuntimeSelector && runtimeSelectorRaw != "" {
+		return fmt.Errorf("specify either --runtime-id or --runtime-selector, not both")
 	}
 
 	body := map[string]any{
-		"name":       name,
-		"runtime_id": runtimeID,
+		"name": name,
+	}
+	if runtimeID != "" {
+		body["runtime_id"] = runtimeID
+	}
+	if hasRuntimeSelector && runtimeSelectorRaw != "" {
+		var sel map[string]any
+		if err := json.Unmarshal([]byte(runtimeSelectorRaw), &sel); err != nil {
+			return fmt.Errorf("--runtime-selector must be a valid JSON object: %w", err)
+		}
+		body["runtime_selector"] = sel
 	}
 	if v, _ := cmd.Flags().GetString("description"); v != "" {
 		body["description"] = v
@@ -778,6 +796,19 @@ func runAgentUpdate(cmd *cobra.Command, args []string) error {
 	if cmd.Flags().Changed("runtime-id") {
 		v, _ := cmd.Flags().GetString("runtime-id")
 		body["runtime_id"] = v
+	}
+	if cmd.Flags().Changed("runtime-selector") {
+		v, _ := cmd.Flags().GetString("runtime-selector")
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "null" {
+			body["runtime_selector"] = nil
+		} else {
+			var sel map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &sel); err != nil {
+				return fmt.Errorf("--runtime-selector must be a valid JSON object or 'null': %w", err)
+			}
+			body["runtime_selector"] = sel
+		}
 	}
 	if cmd.Flags().Changed("runtime-config") {
 		v, _ := cmd.Flags().GetString("runtime-config")

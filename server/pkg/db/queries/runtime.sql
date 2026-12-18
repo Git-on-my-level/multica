@@ -101,11 +101,16 @@ INSERT INTO agent_runtime (
     status,
     device_info,
     metadata,
+    capabilities,
+    headroom,
     owner_id,
     last_seen_at
 ) VALUES (
     @workspace_id, @daemon_id, @name, @runtime_mode, @provider, @status,
-    @device_info, @metadata, @owner_id, now()
+    @device_info, @metadata,
+    COALESCE(sqlc.narg('capabilities')::jsonb, '[]'::jsonb),
+    COALESCE(sqlc.narg('headroom')::jsonb, '{}'::jsonb),
+    @owner_id, now()
 )
 -- Built-in runtimes carry no profile_id. The arbiter is the partial unique
 -- index from migration 121 (WHERE profile_id IS NULL); the predicate must be
@@ -118,6 +123,8 @@ DO UPDATE SET
     status = EXCLUDED.status,
     device_info = EXCLUDED.device_info,
     metadata = EXCLUDED.metadata,
+    capabilities = COALESCE(sqlc.narg('capabilities')::jsonb, agent_runtime.capabilities),
+    headroom = COALESCE(sqlc.narg('headroom')::jsonb, agent_runtime.headroom),
     owner_id = COALESCE(EXCLUDED.owner_id, agent_runtime.owner_id),
     last_seen_at = now(),
     updated_at = now()
@@ -143,12 +150,17 @@ INSERT INTO agent_runtime (
     status,
     device_info,
     metadata,
+    capabilities,
+    headroom,
     owner_id,
     profile_id,
     last_seen_at
 ) VALUES (
     @workspace_id, @daemon_id, @name, @runtime_mode, @provider, @status,
-    @device_info, @metadata, @owner_id, @profile_id, now()
+    @device_info, @metadata,
+    COALESCE(sqlc.narg('capabilities')::jsonb, '[]'::jsonb),
+    COALESCE(sqlc.narg('headroom')::jsonb, '{}'::jsonb),
+    @owner_id, @profile_id, now()
 )
 ON CONFLICT (workspace_id, daemon_id, profile_id) WHERE profile_id IS NOT NULL
 DO UPDATE SET
@@ -158,12 +170,62 @@ DO UPDATE SET
     status = EXCLUDED.status,
     device_info = EXCLUDED.device_info,
     metadata = EXCLUDED.metadata,
+    capabilities = COALESCE(sqlc.narg('capabilities')::jsonb, agent_runtime.capabilities),
+    headroom = COALESCE(sqlc.narg('headroom')::jsonb, agent_runtime.headroom),
     owner_id = COALESCE(EXCLUDED.owner_id, agent_runtime.owner_id),
     last_seen_at = now(),
     updated_at = now()
 WHERE sqlc.narg('required_owner_id')::uuid IS NULL
    OR agent_runtime.owner_id = sqlc.narg('required_owner_id')::uuid
 RETURNING *, (xmax = 0) AS inserted;
+
+-- name: UpdateAgentRuntimeCapabilitiesAndHeadroom :exec
+-- Persists daemon-reported capabilities and headroom snapshots from heartbeats
+-- without modifying status or updated_at.
+UPDATE agent_runtime
+SET capabilities = COALESCE(sqlc.narg('capabilities')::jsonb, capabilities),
+    headroom = COALESCE(sqlc.narg('headroom')::jsonb, headroom)
+WHERE id = @id;
+
+-- name: ListMatchingOnlineRuntimeIDsForAgent :many
+-- Returns IDs of online, healthy, headroom-admitting, access-permitted runtimes
+-- in the agent's workspace that satisfy a pooled agent's runtime_selector.
+SELECT r.id
+FROM agent a
+JOIN agent_runtime r ON r.workspace_id = a.workspace_id
+WHERE a.id = @agent_id
+  AND a.runtime_id IS NULL
+  AND a.runtime_selector IS NOT NULL
+  AND a.archived_at IS NULL
+  AND r.status = 'online'
+  AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
+  AND r.provider = (a.runtime_selector->>'provider')
+  AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+  AND COALESCE((r.headroom->>'admitting')::boolean, true)
+  AND (
+      r.visibility = 'public'
+      OR (
+          r.visibility = 'private'
+          AND r.owner_id IS NOT NULL
+          AND a.owner_id IS NOT NULL
+          AND (
+              r.owner_id = a.owner_id
+              OR a.owner_id = ANY(r.shared_with)
+              OR (
+                  r.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                  AND a.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+              )
+          )
+      )
+  )
+ORDER BY
+    COALESCE(
+        (SELECT MIN(ord)
+         FROM jsonb_array_elements_text(COALESCE(a.runtime_selector->'priority_order', '[]'::jsonb)) WITH ORDINALITY AS p(tag, ord)
+         WHERE r.capabilities @> jsonb_build_array(p.tag)),
+        2147483647
+    ) ASC,
+    r.id ASC;
 
 -- name: UpdateAgentRuntimeVisibility :one
 -- Replaces the runtime's access policy: private admits owner plus shared_with;

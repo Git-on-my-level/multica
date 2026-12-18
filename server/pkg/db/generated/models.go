@@ -78,6 +78,7 @@ type Agent struct {
 	McpConfigSealed              []byte `json:"mcp_config_sealed"`
 	ToolDetailsVisibility        string `json:"tool_details_visibility"`
 	CodexModelAdmissionRejection []byte `json:"codex_model_admission_rejection"`
+	RuntimeSelector              []byte `json:"runtime_selector"`
 }
 
 type AgentApp struct {
@@ -136,6 +137,8 @@ type AgentRuntime struct {
 	CustomName         pgtype.Text        `json:"custom_name"`
 	SharedWith         []pgtype.UUID      `json:"shared_with"`
 	MaxConcurrentTasks pgtype.Int4        `json:"max_concurrent_tasks"`
+	Capabilities       []byte             `json:"capabilities"`
+	Headroom           []byte             `json:"headroom"`
 }
 
 type AgentSkill struct {

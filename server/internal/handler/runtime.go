@@ -55,8 +55,10 @@ type AgentRuntimeResponse struct {
 	ProfileID *string `json:"profile_id"`
 	// MaxConcurrentTasks caps tasks running at once across every agent bound
 	// to this runtime (GitHub #9626); null means no runtime-wide cap.
-	MaxConcurrentTasks *int32  `json:"max_concurrent_tasks"`
-	LastSeenAt         *string `json:"last_seen_at"`
+	MaxConcurrentTasks *int32                    `json:"max_concurrent_tasks"`
+	Capabilities       []string                  `json:"capabilities"`
+	Headroom           *protocol.RuntimeHeadroom `json:"headroom,omitempty"`
+	LastSeenAt         *string                   `json:"last_seen_at"`
 	CreatedAt          string  `json:"created_at"`
 	UpdatedAt          string  `json:"updated_at"`
 }
@@ -87,6 +89,8 @@ func runtimeToResponse(rt db.AgentRuntime) AgentRuntimeResponse {
 		SharedWith:         runtimeSharedWithStrings(rt.SharedWith),
 		ProfileID:          uuidToPtr(rt.ProfileID),
 		MaxConcurrentTasks: int4ToPtr(rt.MaxConcurrentTasks),
+		Capabilities:       service.ParseRuntimeCapabilities(rt.Capabilities),
+		Headroom:           service.ParseRuntimeHeadroom(rt.Headroom),
 		LastSeenAt:         timestampToPtr(rt.LastSeenAt),
 		CreatedAt:          timestampToString(rt.CreatedAt),
 		UpdatedAt:          timestampToString(rt.UpdatedAt),

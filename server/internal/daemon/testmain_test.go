@@ -3,6 +3,7 @@
 package daemon
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,6 +18,13 @@ import (
 // LOCALAPPDATA on Windows. Process-wide redirection isolates tests that forget
 // their own redirect; per-test t.Setenv overrides still take precedence.
 func TestMain(m *testing.M) {
+	// Keep unrelated daemon tests deterministic regardless of host CPU/RAM load;
+	// headroom tests inject explicit samplers directly on HeadroomGate / Daemon.
+	defaultHeadroomSamplerFactory = func() HeadroomSampler {
+		return func(_ context.Context) (HeadroomSample, error) {
+			return HeadroomSample{CPUPct: 10, RAMPct: 20}, nil
+		}
+	}
 	runLauncherHealthExitFixture()
 	if testutil.RunPiCleanupFixture() {
 		os.Exit(0)

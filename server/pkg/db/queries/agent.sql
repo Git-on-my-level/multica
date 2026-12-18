@@ -64,14 +64,14 @@ FOR SHARE;
 -- name: CreateAgent :one
 INSERT INTO agent (
     workspace_id, name, description, avatar_url, runtime_mode,
-    runtime_config, runtime_id, visibility, max_concurrent_tasks, owner_id,
+    runtime_config, runtime_id, runtime_selector, visibility, max_concurrent_tasks, owner_id,
     instructions, custom_env, custom_args, mcp_config, model, thinking_level,
     service_tier, conversation_starters,
     composio_toolkit_allowlist, permission_mode,
     custom_env_sealed, custom_args_sealed, mcp_config_sealed
 ) VALUES (
     $1, $2, $3, $4, $5,
-    $6, $7, $8, $9, $10,
+    $6, $7, sqlc.narg('runtime_selector')::jsonb, $8, $9, $10,
     $11, $12, $13, $14, $15, $16,
     $17, COALESCE(sqlc.narg('conversation_starters')::jsonb, '[]'::jsonb),
     sqlc.narg('composio_toolkit_allowlist')::text[],
@@ -141,7 +141,14 @@ UPDATE agent SET
     avatar_url = COALESCE(sqlc.narg('avatar_url'), avatar_url),
     runtime_config = COALESCE(sqlc.narg('runtime_config'), runtime_config),
     runtime_mode = COALESCE(sqlc.narg('runtime_mode'), runtime_mode),
-    runtime_id = COALESCE(sqlc.narg('runtime_id'), runtime_id),
+    runtime_id = CASE
+        WHEN COALESCE(sqlc.narg('clear_runtime_id')::bool, FALSE) THEN NULL
+        ELSE COALESCE(sqlc.narg('runtime_id'), runtime_id)
+    END,
+    runtime_selector = CASE
+        WHEN COALESCE(sqlc.narg('set_runtime_selector')::bool, FALSE) THEN sqlc.narg('runtime_selector')::jsonb
+        ELSE runtime_selector
+    END,
     visibility = COALESCE(sqlc.narg('visibility'), visibility),
     permission_mode = COALESCE(sqlc.narg('permission_mode'), permission_mode),
     status = COALESCE(sqlc.narg('status'), status),
@@ -617,9 +624,19 @@ INSERT INTO agent_task_queue (
 )
 SELECT
     COALESCE(sqlc.narg(target_agent_id)::uuid, p.agent_id),
-    COALESCE(sqlc.narg(target_runtime_id)::uuid,
-             CASE WHEN NOT COALESCE(sqlc.narg(unstarted_handoff)::boolean, false) THEN a.runtime_id END,
-             p.runtime_id),
+    CASE
+        WHEN sqlc.narg(target_runtime_id)::uuid IS NOT NULL THEN sqlc.narg(target_runtime_id)::uuid
+        WHEN NOT COALESCE(sqlc.narg(unstarted_handoff)::boolean, false)
+             AND NOT COALESCE(sqlc.narg(require_same_session)::boolean, false)
+             AND sqlc.narg(required_resume_session_id)::text IS NULL
+             AND a.runtime_id IS NULL
+             AND a.runtime_selector IS NOT NULL
+        THEN NULL
+        ELSE COALESCE(
+            CASE WHEN NOT COALESCE(sqlc.narg(unstarted_handoff)::boolean, false) THEN a.runtime_id END,
+            p.runtime_id
+        )
+    END,
     p.issue_id, p.chat_session_id, p.autopilot_run_id,
     p.doc_id, p.doc_thread_id, p.doc_comment_id,
     CASE WHEN sqlc.narg(fire_at)::timestamptz IS NOT NULL THEN 'deferred' ELSE 'queued' END,
@@ -808,6 +825,26 @@ SELECT
     (SELECT ok FROM fence) AS fence_ok,
     (SELECT count(*) FROM reassigned) AS reassigned_tasks;
 
+-- name: ReassignPendingAgentTasksToPool :one
+-- Releases an agent's queued/deferred tasks back to runtime_id = NULL when the
+-- agent switches from a pinned runtime to a capability-matched runtime_selector.
+WITH fence AS MATERIALIZED (
+    SELECT lock_task_owner_rows(@agent_id, NULL, NULL) AS ok
+),
+reassigned AS (
+    UPDATE agent_task_queue
+    SET runtime_id = NULL,
+        session_id = CASE WHEN context ? 'same_session_retry' THEN NULL ELSE session_id END
+    WHERE agent_id = @agent_id
+      AND status IN ('queued', 'deferred')
+      AND runtime_id IS NOT NULL
+      AND (SELECT ok FROM fence)
+    RETURNING id
+)
+SELECT
+    (SELECT ok FROM fence) AS fence_ok,
+    (SELECT count(*) FROM reassigned) AS reassigned_tasks;
+
 -- name: CancelAgentTasksByAgent :many
 -- Bulk-cancel every active (queued/dispatched/running) task for an agent.
 -- Returns the affected rows so callers can broadcast task:cancelled events.
@@ -938,6 +975,7 @@ WITH codex_config AS MATERIALIZED (
 )
 UPDATE agent_task_queue
 SET status = 'dispatched',
+    runtime_id = @runtime_id,
     dispatched_at = now(),
     first_dispatched_at = now(),
     context = COALESCE(
@@ -949,7 +987,7 @@ SET status = 'dispatched',
 WHERE id = (
     SELECT atq.id FROM agent_task_queue atq
     WHERE atq.agent_id = @agent_id
-      AND atq.runtime_id = @runtime_id
+      AND (atq.runtime_id = @runtime_id OR atq.runtime_id IS NULL)
       AND atq.status = 'queued'
       AND (@ignore_codex_model_rejection::boolean OR NOT EXISTS (
           SELECT 1 FROM codex_config WHERE rejected
@@ -958,22 +996,56 @@ WHERE id = (
       AND EXISTS (
           SELECT 1
           FROM agent a
-          JOIN agent_runtime r ON r.id = atq.runtime_id
+          JOIN agent_runtime r ON r.id = @runtime_id
           WHERE a.id = atq.agent_id
-            -- A task's persisted runtime is not authority after an agent rebind.
-            AND a.runtime_id = atq.runtime_id
-            -- Queued private-runtime rows are claimable so the handler can
-            -- settle an owner mismatch through the existing FailTask path
-            -- before daemon delivery. Public runtimes remain shareable across
-            -- agent owners; dispatched reclaim keeps its owner fence below.
-            AND (
-                r.visibility = 'public'
-                OR r.visibility = 'private'
-            )
             AND r.status = 'online'
-          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
+            AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
             AND COALESCE(r.last_seen_at, r.updated_at) >=
                 now() - make_interval(secs => @runtime_stale_secs::double precision)
+            AND (
+                (
+                    -- Pinned agent: task's persisted runtime must still match the agent's binding.
+                    atq.runtime_id = r.id
+                    AND a.runtime_id = r.id
+                    -- Queued private-runtime rows are claimable so the handler can
+                    -- settle an owner mismatch through the existing FailTask path
+                    -- before daemon delivery. Public runtimes remain shareable across
+                    -- agent owners; dispatched reclaim keeps its owner fence below.
+                    AND (
+                        r.visibility = 'public'
+                        OR r.visibility = 'private'
+                    )
+                )
+                OR (
+                    -- Pooled agent: match workspace, provider, required capabilities,
+                    -- headroom admission, and runtime access policy; runtime_id is
+                    -- stamped atomically by the outer UPDATE.
+                    atq.runtime_id IS NULL
+                    AND a.runtime_id IS NULL
+                    AND a.runtime_selector IS NOT NULL
+                    AND a.workspace_id = r.workspace_id
+                    AND a.archived_at IS NULL
+                    AND r.provider = (a.runtime_selector->>'provider')
+                    AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+                    AND COALESCE((r.headroom->>'admitting')::boolean, true)
+                    AND (
+                        r.visibility = 'public'
+                        OR (
+                            r.visibility = 'private'
+                            AND r.owner_id IS NOT NULL
+                            AND a.owner_id IS NOT NULL
+                            AND (
+                                r.owner_id = a.owner_id
+                                OR a.owner_id = ANY(r.shared_with)
+                                OR (
+                                    r.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                                    AND a.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
       )
       AND NOT EXISTS (
           SELECT 1 FROM agent_task_queue active
@@ -1076,14 +1148,17 @@ FOR SHARE;
 -- An undelivered claim follows the current binding when returned to the queue.
 -- Lock the agent before the task, as the binding transaction does.
 WITH enqueue_agent AS MATERIALIZED (
-    SELECT a.id, a.runtime_id FROM agent a
+    SELECT a.id, a.runtime_id, a.runtime_selector FROM agent a
     WHERE a.id = (SELECT agent_id FROM agent_task_queue WHERE id = @task_id)
       AND lock_task_owner_rows(a.id, NULL, NULL)
     FOR KEY SHARE OF a
 )
 UPDATE agent_task_queue AS task
 SET status = 'queued',
-    runtime_id = COALESCE(enqueue_agent.runtime_id, task.runtime_id),
+    runtime_id = CASE
+        WHEN enqueue_agent.runtime_id IS NULL AND enqueue_agent.runtime_selector IS NOT NULL THEN NULL
+        ELSE COALESCE(enqueue_agent.runtime_id, task.runtime_id)
+    END,
     dispatched_at = NULL,
     first_dispatched_at = NULL,
     prepare_lease_expires_at = NULL,
@@ -1095,7 +1170,14 @@ WHERE task.id = @task_id
   AND task.status = 'dispatched'
   AND task.started_at IS NULL
   AND task.dispatched_at = @dispatched_at
-  AND lock_task_owner_rows(task.agent_id, task.issue_id, COALESCE(enqueue_agent.runtime_id, task.runtime_id))
+  AND lock_task_owner_rows(
+      task.agent_id,
+      task.issue_id,
+      CASE
+          WHEN enqueue_agent.runtime_id IS NULL AND enqueue_agent.runtime_selector IS NOT NULL THEN NULL
+          ELSE COALESCE(enqueue_agent.runtime_id, task.runtime_id)
+      END
+  )
 RETURNING task.*;
 
 -- name: RequeueSameSessionRecoveryForDiscovery :one
@@ -2654,9 +2736,43 @@ ORDER BY created_at DESC
 LIMIT 1;
 
 -- name: ListPendingTasksByRuntime :many
-SELECT * FROM agent_task_queue
-WHERE runtime_id = $1 AND status IN ('queued', 'dispatched')
-ORDER BY priority DESC, created_at ASC;
+SELECT atq.* FROM agent_task_queue atq
+WHERE (
+    atq.runtime_id = $1 AND atq.status IN ('queued', 'dispatched')
+) OR (
+    atq.runtime_id IS NULL
+    AND atq.status = 'queued'
+    AND EXISTS (
+        SELECT 1
+        FROM agent a
+        JOIN agent_runtime r ON r.id = $1
+        WHERE a.id = atq.agent_id
+          AND a.runtime_id IS NULL
+          AND a.runtime_selector IS NOT NULL
+          AND a.workspace_id = r.workspace_id
+          AND a.archived_at IS NULL
+          AND r.provider = (a.runtime_selector->>'provider')
+          AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+          AND COALESCE((r.headroom->>'admitting')::boolean, true)
+          AND (
+              r.visibility = 'public'
+              OR (
+                  r.visibility = 'private'
+                  AND r.owner_id IS NOT NULL
+                  AND a.owner_id IS NOT NULL
+                  AND (
+                      r.owner_id = a.owner_id
+                      OR a.owner_id = ANY(r.shared_with)
+                      OR (
+                          r.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                          AND a.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                      )
+                  )
+              )
+          )
+    )
+)
+ORDER BY atq.priority DESC, atq.created_at ASC;
 
 -- name: ListQueuedClaimCandidatesByRuntime :many
 -- Returns rows the runtime is authorized to attempt to claim. Status is restricted to
@@ -2666,21 +2782,53 @@ ORDER BY priority DESC, created_at ASC;
 -- the result with rows that always lose the per-(issue, agent) race in
 -- ClaimAgentTask, wasting CPU and a SELECT every poll cycle when the
 -- runtime is busy on a long-running task. Backed by the partial index
--- idx_agent_task_queue_claim_candidates so the warm path is cheap.
+-- idx_agent_task_queue_claim_candidates (and idx_agent_task_queue_pooled_queued
+-- for pooled rows) so the warm path is cheap.
 SELECT atq.* FROM agent_task_queue atq
-WHERE atq.runtime_id = $1
+WHERE (atq.runtime_id = $1 OR atq.runtime_id IS NULL)
   AND atq.status = 'queued'
-      AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
+  AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
   AND EXISTS (
       -- Keep this authorization fence in sync with ClaimAgentTask.
       SELECT 1
       FROM agent a
-      JOIN agent_runtime r ON r.id = atq.runtime_id
+      JOIN agent_runtime r ON r.id = $1
       WHERE a.id = atq.agent_id
-        AND a.runtime_id = atq.runtime_id
         AND (
-            r.visibility = 'public'
-            OR r.visibility = 'private'
+            (
+                atq.runtime_id = r.id
+                AND a.runtime_id = r.id
+                AND (
+                    r.visibility = 'public'
+                    OR r.visibility = 'private'
+                )
+            )
+            OR (
+                atq.runtime_id IS NULL
+                AND a.runtime_id IS NULL
+                AND a.runtime_selector IS NOT NULL
+                AND a.workspace_id = r.workspace_id
+                AND a.archived_at IS NULL
+                AND r.provider = (a.runtime_selector->>'provider')
+                AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+                AND COALESCE((r.headroom->>'admitting')::boolean, true)
+                AND (
+                    r.visibility = 'public'
+                    OR (
+                        r.visibility = 'private'
+                        AND r.owner_id IS NOT NULL
+                        AND a.owner_id IS NOT NULL
+                        AND (
+                            r.owner_id = a.owner_id
+                            OR a.owner_id = ANY(r.shared_with)
+                            OR (
+                                r.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                                AND a.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                            )
+                        )
+                    )
+                )
+            )
         )
   )
 ORDER BY atq.priority DESC, atq.created_at ASC;
@@ -2750,16 +2898,30 @@ WITH due AS (
                ORDER BY t.priority DESC, t.created_at ASC, t.id
            ) AS rn
     FROM agent_task_queue t
-    WHERE t.runtime_id = @runtime_id
+    WHERE (t.runtime_id = @runtime_id OR t.runtime_id IS NULL)
       AND t.status = 'deferred'
       AND t.fire_at <= now()
       AND EXISTS (
         SELECT 1 FROM agent_runtime r
-        WHERE r.id = t.runtime_id
+        JOIN agent a ON a.id = t.agent_id
+        WHERE r.id = @runtime_id
           AND r.status = 'online'
           AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
           AND COALESCE(r.last_seen_at, r.updated_at) >=
               now() - make_interval(secs => @runtime_stale_secs::double precision)
+          AND (
+              t.runtime_id = r.id
+              OR (
+                  t.runtime_id IS NULL
+                  AND a.runtime_id IS NULL
+                  AND a.runtime_selector IS NOT NULL
+                  AND a.workspace_id = r.workspace_id
+                  AND a.archived_at IS NULL
+                  AND r.provider = (a.runtime_selector->>'provider')
+                  AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+                  AND COALESCE((r.headroom->>'admitting')::boolean, true)
+              )
+          )
       )
       AND NOT EXISTS (
         SELECT 1 FROM agent_task_queue occupant
@@ -2780,31 +2942,73 @@ RETURNING *;
 -- name: ListQueuedClaimCandidatesByRuntimes :many
 -- Batch variant of ListQueuedClaimCandidatesByRuntime (MUL-4257): returns
 -- queued claim candidates across every runtime_id in the input set in ONE round
--- trip, so a daemon can list candidates for all of its runtimes with a single
--- query instead of one per runtime. Ordering matches the singular query
--- (priority, then FIFO) so the batch claim loop keeps the same fairness. The
--- runtime_id filter is served by the partial index
--- idx_agent_task_queue_claim_candidates; the cross-runtime ORDER BY still needs
--- a sort step (each runtime's slice is index-ordered, but merging several
--- runtimes' rows into one priority/FIFO order is not). The per-machine
--- candidate set is small, so this is cheap in practice.
-SELECT atq.* FROM agent_task_queue atq
-WHERE atq.runtime_id = ANY(@runtime_ids::uuid[])
-  AND atq.status = 'queued'
+-- trip, covering both pinned tasks (atq.runtime_id = r.id) and pooled tasks
+-- (atq.runtime_id IS NULL matched against r.provider + r.capabilities).
+-- Returns the matched runtime_id (always non-NULL) so ClaimTasksForRuntimes
+-- can attribute candidates and claim against the exact winning runtime.
+WITH matched AS (
+    SELECT DISTINCT ON (atq.id)
+        atq.id,
+        atq.agent_id,
+        r.id AS runtime_id,
+        atq.priority,
+        atq.created_at
+    FROM agent_task_queue atq
+    JOIN agent a ON a.id = atq.agent_id
+    JOIN agent_runtime r ON r.id = ANY(@runtime_ids::uuid[])
+    WHERE atq.status = 'queued'
+      AND (atq.runtime_id = r.id OR atq.runtime_id IS NULL)
       AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
-  AND EXISTS (
-      -- Keep this authorization fence in sync with ClaimAgentTask.
-      SELECT 1
-      FROM agent a
-      JOIN agent_runtime r ON r.id = atq.runtime_id
-      WHERE a.id = atq.agent_id
-        AND a.runtime_id = atq.runtime_id
-        AND (
-            r.visibility = 'public'
-            OR r.visibility = 'private'
-        )
-  )
-ORDER BY atq.priority DESC, atq.created_at ASC;
+      AND (
+          -- Keep this authorization fence in sync with ClaimAgentTask.
+          (
+              atq.runtime_id = r.id
+              AND a.runtime_id = r.id
+              AND (
+                  r.visibility = 'public'
+                  OR r.visibility = 'private'
+              )
+          )
+          OR (
+              atq.runtime_id IS NULL
+              AND a.runtime_id IS NULL
+              AND a.runtime_selector IS NOT NULL
+              AND a.workspace_id = r.workspace_id
+              AND a.archived_at IS NULL
+              AND r.provider = (a.runtime_selector->>'provider')
+              AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+              AND COALESCE((r.headroom->>'admitting')::boolean, true)
+              AND (
+                  r.visibility = 'public'
+                  OR (
+                      r.visibility = 'private'
+                      AND r.owner_id IS NOT NULL
+                      AND a.owner_id IS NOT NULL
+                      AND (
+                          r.owner_id = a.owner_id
+                          OR a.owner_id = ANY(r.shared_with)
+                          OR (
+                              r.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                              AND a.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                          )
+                      )
+                  )
+              )
+          )
+      )
+    ORDER BY
+        atq.id,
+        COALESCE(
+            (SELECT MIN(ord)
+             FROM jsonb_array_elements_text(COALESCE(a.runtime_selector->'priority_order', '[]'::jsonb)) WITH ORDINALITY AS p(tag, ord)
+             WHERE r.capabilities @> jsonb_build_array(p.tag)),
+            2147483647
+        ) ASC,
+        r.id ASC
+)
+SELECT id, agent_id, runtime_id, priority, created_at
+FROM matched
+ORDER BY priority DESC, created_at ASC;
 
 -- name: NextDeferredTaskFireAtForRuntimes :one
 -- Returns the next future deferred task for a daemon's authorized runtime set,
@@ -2817,15 +3021,29 @@ ORDER BY atq.priority DESC, atq.created_at ASC;
 -- daemon/server clock synchronization.
 SELECT MIN(fire_at)::timestamptz
 FROM agent_task_queue t
-WHERE t.runtime_id = ANY(@runtime_ids::uuid[])
+WHERE (t.runtime_id = ANY(@runtime_ids::uuid[]) OR t.runtime_id IS NULL)
   AND t.status = 'deferred'
   AND EXISTS (
     SELECT 1 FROM agent_runtime r
-    WHERE r.id = t.runtime_id
+    JOIN agent a ON a.id = t.agent_id
+    WHERE r.id = ANY(@runtime_ids::uuid[])
       AND r.status = 'online'
-          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
+      AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
       AND COALESCE(r.last_seen_at, r.updated_at) >=
           now() - make_interval(secs => @runtime_stale_secs::double precision)
+      AND (
+          t.runtime_id = r.id
+          OR (
+              t.runtime_id IS NULL
+              AND a.runtime_id IS NULL
+              AND a.runtime_selector IS NOT NULL
+              AND a.workspace_id = r.workspace_id
+              AND a.archived_at IS NULL
+              AND r.provider = (a.runtime_selector->>'provider')
+              AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+              AND COALESCE((r.headroom->>'admitting')::boolean, true)
+          )
+      )
   )
   AND (
     t.fire_at > now()
@@ -2853,16 +3071,30 @@ WITH due AS (
                ORDER BY t.priority DESC, t.created_at ASC, t.id
            ) AS rn
     FROM agent_task_queue t
-    WHERE t.runtime_id = ANY(@runtime_ids::uuid[])
+    WHERE (t.runtime_id = ANY(@runtime_ids::uuid[]) OR t.runtime_id IS NULL)
       AND t.status = 'deferred'
       AND t.fire_at <= now()
       AND EXISTS (
         SELECT 1 FROM agent_runtime r
-        WHERE r.id = t.runtime_id
+        JOIN agent a ON a.id = t.agent_id
+        WHERE r.id = ANY(@runtime_ids::uuid[])
           AND r.status = 'online'
           AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
           AND COALESCE(r.last_seen_at, r.updated_at) >=
               now() - make_interval(secs => @runtime_stale_secs::double precision)
+          AND (
+              t.runtime_id = r.id
+              OR (
+                  t.runtime_id IS NULL
+                  AND a.runtime_id IS NULL
+                  AND a.runtime_selector IS NOT NULL
+                  AND a.workspace_id = r.workspace_id
+                  AND a.archived_at IS NULL
+                  AND r.provider = (a.runtime_selector->>'provider')
+                  AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+                  AND COALESCE((r.headroom->>'admitting')::boolean, true)
+              )
+          )
       )
       AND NOT EXISTS (
         SELECT 1 FROM agent_task_queue occupant
