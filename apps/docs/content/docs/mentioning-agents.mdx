@@ -71,7 +71,7 @@ After you send, the comment shows "Waiting for … to read it", which changes to
 
 ## Coalescing consecutive comments
 
-When an explicitly mentioned agent already has a queued run on the same issue, the comment merges into that run even if it is in another thread. If the agent is already running on the issue, the mention is added to that turn when it accepts supplements; otherwise it follows the normal queue path. You can keep adding information without starting a separate full run for every comment.
+Each agent can run once at a time on an issue and queue one follow-up. Comments that trigger the same agent join that queued run across threads, including replies and explicit mentions. If a running turn accepts supplements, a mention can go directly to that turn. Otherwise it follows the normal queue path. You can keep adding information without starting a separate full run for every comment.
 
 When one comment @-mentions several different agents, each agent gets its own run; multiple mentions resolving to the same agent keep only one.
 

@@ -74,7 +74,9 @@ func TestReassignTaskByUser_CommentTriggeredPreservesPlanAndAssignee(t *testing.
 	var resp ReassignTaskResponse
 	testutil.Call(t, testHandler.ReassignTaskByUser, withChatTestWorkspaceCtx(t, reassignTaskRequest(testUserID, sourceTaskID, targetAgentID))).
 		Want(http.StatusOK).JSON(&resp)
-	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, resp.Task.ID) })
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, resp.Task.ID)
+	})
 
 	if resp.Coalesced {
 		t.Fatalf("expected fresh replacement task, got coalesced=true")
@@ -137,7 +139,9 @@ func TestReassignTaskByUser_DirectAssignUpdatesAssigneeAndStripsSquad(t *testing
 	var resp ReassignTaskResponse
 	testutil.Call(t, testHandler.ReassignTaskByUser, withChatTestWorkspaceCtx(t, reassignTaskRequest(testUserID, sourceTaskID, targetAgentID))).
 		Want(http.StatusOK).JSON(&resp)
-	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, resp.Task.ID) })
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, resp.Task.ID)
+	})
 
 	if !resp.AssigneeUpdated {
 		t.Fatalf("expected direct-assign reassign to update issue assignee")
@@ -172,7 +176,7 @@ func TestReassignTaskByUser_CoalescesIntoExistingTargetQueuedTask(t *testing.T) 
 	targetAgentID := createHandlerTestAgent(t, "ReassignCoalesceDst", []byte("[]"))
 	issueID := dbfx.Issue(t, "coalesce on reassign", testutil.Cols{})
 	c1 := dbfx.Comment(t, issueID, "first in thread")
-	c2 := dbfx.Comment(t, issueID, "second in thread", testutil.Cols{"parent_id": c1})
+	c2 := dbfx.Comment(t, issueID, "another thread")
 
 	existingTargetTaskID := dbfx.Task(t, targetAgentID, testutil.Cols{
 		"runtime_id":         testRuntimeID,
@@ -192,7 +196,7 @@ func TestReassignTaskByUser_CoalescesIntoExistingTargetQueuedTask(t *testing.T) 
 		Want(http.StatusOK).JSON(&resp)
 
 	if !resp.Coalesced {
-		t.Fatalf("expected coalesced=true when target already holds queued task on same thread")
+		t.Fatalf("expected coalesced=true when target already holds queued task on same issue")
 	}
 	if resp.Task.ID != existingTargetTaskID {
 		t.Fatalf("coalesced task id = %s, want %s", resp.Task.ID, existingTargetTaskID)

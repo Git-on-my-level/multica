@@ -1054,7 +1054,7 @@ func TestPreviewCommentTriggers_MalformedMentionIDDoesNotPanic(t *testing.T) {
 	}
 }
 
-func TestPreviewCommentTriggers_AllSuppressesAssigneeAndNewThreadQueuesSeparately(t *testing.T) {
+func TestPreviewCommentTriggers_AllSuppressesAssigneeAndNewThreadCoalesces(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
 	}
@@ -1088,8 +1088,8 @@ func TestPreviewCommentTriggers_AllSuppressesAssigneeAndNewThreadQueuesSeparatel
 	postCommentForTriggerPreviewTest(t, issueID, map[string]any{
 		"content": "can you continue here?",
 	})
-	if got := countQueuedCommentTriggerTasks(t, issueID, agentID); got != 2 {
-		t.Fatalf("assignment and new comment thread queued tasks = %d, want 2", got)
+	if got := countQueuedCommentTriggerTasks(t, issueID, agentID); got != 1 {
+		t.Fatalf("assignment and new comment thread queued tasks = %d, want 1", got)
 	}
 }
 

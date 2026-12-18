@@ -2,8 +2,10 @@ package handler
 
 import (
 	"context"
+	"slices"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -49,7 +51,7 @@ func TestExplicitMentionsMergeAcrossThreads(t *testing.T) {
 	}
 }
 
-func TestAssigneeRepliesRemainThreadScoped(t *testing.T) {
+func TestAssigneeRepliesMergeAcrossThreads(t *testing.T) {
 	ctx := context.Background()
 	runtimeID := dbfx.Runtime(t, "plain reply thread runtime")
 	agentID := dbfx.Agent(t, "plain reply thread agent", runtimeID)
@@ -75,28 +77,18 @@ func TestAssigneeRepliesRemainThreadScoped(t *testing.T) {
 		}
 	}
 	enqueue(rootA, false, DispatchQueued)
-	enqueue(rootB, true, DispatchQueued)
+	enqueue(rootB, false, DispatchCoalesced) // stale pre-check after another thread won
 	enqueue(replyA, true, DispatchCoalesced)
 	tasks, err := testHandler.Queries.ListTasksByIssue(ctx, parseUUID(issueID))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tasks) != 2 {
-		t.Fatalf("got %d runs, want one per reply thread", len(tasks))
+	if len(tasks) != 1 || uuidToString(tasks[0].TriggerCommentID) != replyA || uuidToString(tasks[0].CommentThreadID) != rootA {
+		t.Fatalf("want one run anchored at the latest reply, got %+v", tasks)
 	}
-	for _, task := range tasks {
-		switch uuidToString(task.CommentThreadID) {
-		case rootA:
-			if uuidToString(task.TriggerCommentID) != replyA {
-				t.Fatalf("thread A trigger = %s, want %s", uuidToString(task.TriggerCommentID), replyA)
-			}
-		case rootB:
-			if uuidToString(task.TriggerCommentID) != rootB {
-				t.Fatalf("thread B trigger = %s, want %s", uuidToString(task.TriggerCommentID), rootB)
-			}
-		default:
-			t.Fatalf("wrong thread scope: %s", uuidToString(task.CommentThreadID))
-		}
+	ids := tasks[0].CoalescedCommentIds
+	if len(ids) != 2 || !slices.Contains(ids, parseUUID(rootA)) || !slices.Contains(ids, parseUUID(rootB)) {
+		t.Fatalf("lost earlier triggers: %v", ids)
 	}
 }
 
@@ -157,7 +149,7 @@ func TestCommentFoldedIntoQueuedRunBroadcastsCoalesced(t *testing.T) {
 	}
 }
 
-func TestDeferredCommentThreadsPromoteIndependently(t *testing.T) {
+func TestDeferredCommentThreadsShareOneSlot(t *testing.T) {
 	ctx := context.Background()
 	runtimeID := dbfx.Runtime(t, "thread promotion runtime")
 	agentID := dbfx.Agent(t, "thread promotion agent", runtimeID)
@@ -173,17 +165,88 @@ func TestDeferredCommentThreadsPromoteIndependently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(promoted) != 2 {
-		t.Fatalf("promoted %d runs, want one per thread", len(promoted))
+	if len(promoted) != 1 {
+		t.Fatalf("promoted %d runs, want one per agent on this issue", len(promoted))
 	}
-	for _, id := range []string{a, b} {
+	for _, id := range []string{a, b, anotherA} {
 		row, err := testHandler.Queries.GetAgentTask(ctx, parseUUID(id))
-		if err != nil || row.Status != "queued" {
-			t.Fatalf("thread did not promote: %s / %v", row.Status, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.ID != promoted[0].ID && row.Status != "deferred" {
+			t.Fatalf("other tasks must stay deferred, got %s", row.Status)
 		}
 	}
-	row, err := testHandler.Queries.GetAgentTask(ctx, parseUUID(anotherA))
-	if err != nil || row.Status != "deferred" {
-		t.Fatalf("second run in A must stay deferred: %s / %v", row.Status, err)
+}
+
+func TestConcurrentIssueTriggersQueueBehindRunningAndReuseCancelledSlot(t *testing.T) {
+	ctx := context.Background()
+	runtimeID := dbfx.Runtime(t, "queue runtime")
+	agentID := dbfx.Agent(t, "assignee", runtimeID, testutil.Cols{"max_concurrent_tasks": 4})
+	otherID := dbfx.Agent(t, "other agent", runtimeID)
+	issueID := dbfx.Issue(t, "queue issue", testutil.Cols{"assignee_type": "agent", "assignee_id": agentID})
+	dbfx.Task(t, agentID, testutil.Cols{"runtime_id": runtimeID, "issue_id": issueID, "status": "running"})
+	issue, err := testHandler.Queries.GetIssue(ctx, parseUUID(issueID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := testHandler.Queries.GetAgent(ctx, parseUUID(agentID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := []string{dbfx.Comment(t, issueID, "A"), dbfx.Comment(t, issueID, "B"), dbfx.Comment(t, issueID, "C")}
+	t.Cleanup(func() { dbfx.Exec(t, "DELETE FROM agent_task_queue WHERE issue_id = $1", issueID) })
+	start := make(chan struct{})
+	results := make(chan DispatchStatus, len(roots))
+	for _, root := range roots {
+		go func() {
+			<-start
+			status, _ := testHandler.resolveCommentTriggerEnqueue(ctx, issue, commentAgentTrigger{Agent: agent, Source: commentTriggerSourceIssueAssignee}, parseUUID(root))
+			results <- status
+		}()
+	}
+	close(start)
+	counts := map[DispatchStatus]int{}
+	for range roots {
+		counts[<-results]++
+	}
+	if counts[DispatchQueued] != 1 || counts[DispatchCoalesced] != 2 {
+		t.Fatalf("outcomes: %v", counts)
+	}
+	if task, err := testHandler.TaskService.ClaimTask(ctx, agent.ID); err != nil || task != nil {
+		t.Fatalf("second claim: %v, %v", task, err)
+	}
+	if _, err := testHandler.TaskService.EnqueueExplicitCommentMention(ctx, issue, parseUUID(otherID), parseUUID(roots[0]), pgtype.UUID{}); err != nil {
+		t.Fatal(err)
+	}
+	if countQueuedCommentTriggerTasks(t, issueID, otherID) != 1 {
+		t.Fatal("second agent needs its own slot")
+	}
+	tasks, err := testHandler.Queries.ListTasksByIssue(ctx, issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != 3 {
+		t.Fatalf("got %d tasks, want one running and two agents queued", len(tasks))
+	}
+	for _, task := range tasks {
+		if task.AgentID != agent.ID || task.Status != "queued" {
+			continue
+		}
+		for _, root := range roots {
+			if task.TriggerCommentID != parseUUID(root) && !slices.Contains(task.CoalescedCommentIds, parseUUID(root)) {
+				t.Fatalf("missing trigger %s", root)
+			}
+		}
+		if _, err := testHandler.Queries.CancelAgentTask(ctx, task.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := dbfx.Comment(t, issueID, "after cancel")
+	if _, err := testHandler.TaskService.EnqueueTaskForIssue(ctx, issue, parseUUID(next)); err != nil {
+		t.Fatal(err)
+	}
+	if countQueuedCommentTriggerTasks(t, issueID, agentID) != 1 {
+		t.Fatal("cancel did not free the queued slot")
 	}
 }

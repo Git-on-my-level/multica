@@ -171,17 +171,23 @@ func TestChildAttentionRecoveryCoalescesSiblingSignals(t *testing.T) {
 	}
 }
 
-func TestChildAttentionDistinctHandoffSurvivesExistingAssignment(t *testing.T) {
+func TestChildAttentionHandoffSurvivesExistingAssignment(t *testing.T) {
 	for _, status := range []string{"queued", "dispatched", "running"} {
 		t.Run(status, func(t *testing.T) {
 			f := newChildAttentionFixture(t)
 			f.fx.Task(t, f.agentID, dbfx.Cols{"runtime_id": f.runtimeID, "issue_id": f.parentID, "status": status})
 			f.child(t, "in_review")
 			if queued, err := f.service.RecoverChildAttention(context.Background(), 100); err != nil || queued != 1 {
-				t.Fatalf("recovery queued=%d err=%v; want one distinct handoff", queued, err)
+				t.Fatalf("recovery queued=%d err=%v; want one handoff", queued, err)
 			}
-			if f.commentCount(t) != 1 || f.taskCount(t) != 2 || f.signalCount(t) != 0 {
-				t.Fatalf("existing %s assignment swallowed handoff: comments=%d tasks=%d signals=%d; want 1/2/0", status, f.commentCount(t), f.taskCount(t), f.signalCount(t))
+			want := 2
+			if status == "queued" {
+				want = 1
+			}
+			covered := f.count(t, `SELECT count(*) FROM agent_task_queue t JOIN comment c ON c.id=t.trigger_comment_id
+				WHERE t.issue_id=$1 AND t.status='queued' AND c.author_type='system'`, f.parentID)
+			if covered != 1 || f.commentCount(t) != 1 || f.taskCount(t) != want || f.signalCount(t) != 0 {
+				t.Fatalf("existing %s assignment: covered=%d comments=%d tasks=%d signals=%d, want 1/1/%d/0", status, covered, f.commentCount(t), f.taskCount(t), f.signalCount(t), want)
 			}
 		})
 	}

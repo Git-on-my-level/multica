@@ -1594,7 +1594,6 @@ type commentAgentTrigger struct {
 type commentTriggerComputeOptions struct {
 	ThreadCommentID         pgtype.UUID
 	ExcludeTriggerCommentID pgtype.UUID
-	IssueWidePending        bool
 	// AuthoringTaskID is the server-trusted task that wrote an agent comment.
 	// It lets a worker result continue the exact guest squad-leader delegation
 	// without guessing from squad membership or the issue assignee.
@@ -2158,7 +2157,6 @@ func (h *Handler) triggerTasksForComment(ctx context.Context, issue db.Issue, co
 		ExcludeTriggerCommentID: comment.ID,
 		AuthoringTaskID:         comment.SourceTaskID,
 		OriginatorUserID:        originatorUserID,
-		IssueWidePending:        mentionsAgent,
 		handoffPlan:             handoffPlan,
 	}
 	triggers, targets := h.computeCommentAgentTriggers(ctx, issue, comment.Content, parentComment, actorType, actorID, computeOpts)
@@ -2670,7 +2668,7 @@ func (h *Handler) mergeCommentIntoPendingTask(ctx context.Context, issue db.Issu
 		NewRuntimeMcpOverlay:    overlay,
 		NewRuntimeConnectedApps: connectedApps,
 		HeadSha:                 headSha,
-		IssueWide:               trigger.Source == commentTriggerSourceMentionAgent || trigger.Source == commentTriggerSourceMentionSquadLeader,
+		IssueWide:               true,
 	})
 	if err != nil {
 		if isNotFound(err) {
@@ -2913,7 +2911,6 @@ func (h *Handler) computeCommentAgentTriggers(ctx context.Context, issue db.Issu
 	// `all` is neither "agent" nor "squad", so it is skipped inside
 	// resolveMentionedAgentCommentTriggers and never enqueues a run of its own.
 	if hasAgentOrSquadMention(mentions) {
-		opts.IssueWidePending = true
 		triggers, targets := h.resolveMentionedAgentCommentTriggers(ctx, issue, mentions, actorType, actorID, opts)
 		if handoffAuthor != nil {
 			triggers, targets = h.applyDirectSquadHandoff(ctx, issue, handoffAuthor, triggers, targets, opts)
@@ -3404,33 +3401,13 @@ func (h *Handler) hasPendingTaskForIssueAndAgent(ctx context.Context, issueID, a
 	// Key dedup on the reviewed head so re-pushing to the PR mid-review
 	// invalidates dedup and a fresh run enqueues against the new HEAD (TEN-356).
 	headSha := h.TaskService.ResolveIssueReviewSHAParam(ctx, issueID)
-	if opts.IssueWidePending {
-		if opts.ExcludeTriggerCommentID.Valid {
-			return h.Queries.HasPendingTaskForIssueAndAgentExcludingTriggerComment(ctx, db.HasPendingTaskForIssueAndAgentExcludingTriggerCommentParams{
-				IssueID: issueID, AgentID: agentID, ExcludeTriggerCommentID: opts.ExcludeTriggerCommentID, HeadSha: headSha,
-			})
-		}
-		return h.Queries.HasPendingTaskForIssueAndAgent(ctx, db.HasPendingTaskForIssueAndAgentParams{
-			IssueID: issueID, AgentID: agentID, HeadSha: headSha,
-		})
-	}
-	if !opts.ThreadCommentID.Valid {
-		return false, nil
-	}
 	if opts.ExcludeTriggerCommentID.Valid {
-		return h.Queries.HasPendingTaskForIssueAndAgentExcludingTriggerCommentInThread(ctx, db.HasPendingTaskForIssueAndAgentExcludingTriggerCommentInThreadParams{
-			ThreadCommentID:         opts.ThreadCommentID,
-			IssueID:                 issueID,
-			AgentID:                 agentID,
-			ExcludeTriggerCommentID: opts.ExcludeTriggerCommentID,
-			HeadSha:                 headSha,
+		return h.Queries.HasPendingTaskForIssueAndAgentExcludingTriggerComment(ctx, db.HasPendingTaskForIssueAndAgentExcludingTriggerCommentParams{
+			IssueID: issueID, AgentID: agentID, ExcludeTriggerCommentID: opts.ExcludeTriggerCommentID, HeadSha: headSha,
 		})
 	}
-	return h.Queries.HasPendingTaskForIssueAndAgentInThread(ctx, db.HasPendingTaskForIssueAndAgentInThreadParams{
-		ThreadCommentID: opts.ThreadCommentID,
-		IssueID:         issueID,
-		AgentID:         agentID,
-		HeadSha:         headSha,
+	return h.Queries.HasPendingTaskForIssueAndAgent(ctx, db.HasPendingTaskForIssueAndAgentParams{
+		IssueID: issueID, AgentID: agentID, HeadSha: headSha,
 	})
 }
 

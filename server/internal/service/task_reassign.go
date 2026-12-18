@@ -11,8 +11,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/attribution"
 	"github.com/multica-ai/multica/server/internal/util"
-	"github.com/multica-ai/multica/server/pkg/dbid"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
@@ -24,8 +24,8 @@ var (
 	// ErrReassignTargetUnavailable rejects archived or unbound target agents.
 	ErrReassignTargetUnavailable = errors.New("target agent is unavailable")
 	// ErrReassignTargetPendingSlotTaken reports that the target agent already
-	// has a dispatched/non-mergeable pending task for the same issue thread.
-	ErrReassignTargetPendingSlotTaken = errors.New("target agent already has a pending run for this thread")
+	// has a dispatched/non-mergeable pending task for the same issue.
+	ErrReassignTargetPendingSlotTaken = errors.New("target agent already has a pending run for this issue")
 )
 
 // ReassignQueuedTaskResult describes the outcome of switching a queued issue
@@ -73,7 +73,7 @@ func isDirectAssignQueuedTask(source db.AgentTaskQueue, issue db.Issue) bool {
 //   - Comment-triggered runs keep the original comment plan untouched and leave
 //     the issue assignee unchanged; direct-assign runs update the issue assignee
 //     to targetAgentID in the same transaction.
-//   - If targetAgentID already holds a queued task on the same issue thread, the
+//   - If targetAgentID already holds a queued task on the same issue, the
 //     comment plan folds into it instead of violating the unique pending-slot index.
 func (s *TaskService) ReassignQueuedIssueTask(
 	ctx context.Context,
@@ -177,6 +177,9 @@ func (s *TaskService) ReassignQueuedIssueTask(
 
 	var result ReassignQueuedTaskResult
 	err = s.runInTx(ctx, func(qtx *db.Queries) error {
+		if err := qtx.LockIssueTaskAdmission(ctx, db.LockIssueTaskAdmissionParams{IssueID: issue.ID, AgentID: targetAgentID}); err != nil {
+			return err
+		}
 		lockedSource, err := qtx.LockQueuedIssueTaskForReassign(ctx, db.LockQueuedIssueTaskForReassignParams{
 			ID:      sourceTaskID,
 			IssueID: issue.ID,
@@ -230,7 +233,7 @@ func (s *TaskService) ReassignQueuedIssueTask(
 		}
 
 		// Try coalescing into an existing queued task for the target agent on the
-		// same (issue, thread) first so we never trip the unique pending-slot index.
+		// same issue before creating another task.
 		merged, mergeErr := qtx.MergeReassignedCommentsIntoQueuedTask(ctx, db.MergeReassignedCommentsIntoQueuedTaskParams{
 			IssueID:                 issue.ID,
 			AgentID:                 targetAgentID,
@@ -254,6 +257,15 @@ func (s *TaskService) ReassignQueuedIssueTask(
 			targetTask = merged
 			result.Coalesced = true
 		case errors.Is(mergeErr, pgx.ErrNoRows):
+			pending, err := qtx.HasPendingTaskForIssueAndAgent(ctx, db.HasPendingTaskForIssueAndAgentParams{
+				IssueID: issue.ID, AgentID: targetAgentID,
+			})
+			if err != nil {
+				return err
+			}
+			if pending {
+				return ErrReassignTargetPendingSlotTaken
+			}
 			created, createErr := qtx.CreateAgentTask(ctx, db.CreateAgentTaskParams{
 				ID:                   dbid.NewV7(),
 				AgentID:              targetAgentID,

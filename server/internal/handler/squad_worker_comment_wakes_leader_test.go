@@ -260,14 +260,7 @@ func TestCreateComment_WorkerAgentCommentWakesSquadLeader_MUL4015(t *testing.T) 
 	}
 }
 
-// TestCreateComment_WorkerAgentCommentQueuesSeparatelyFromLeaderAssignment
-// pins the dedup behavior: when the squad leader ALREADY has a queued or
-// dispatched task on the issue, a worker's completion comment does not double-
-// enqueue a second leader task. This is the desired "coalescing" behavior in
-// production — the leader is going to run once and will observe the worker's
-// comment in that run. Regression coverage so nobody drops the dedup and
-// starts stacking duplicate leader runs.
-func TestCreateComment_WorkerAgentCommentQueuesSeparatelyFromLeaderAssignment(t *testing.T) {
+func TestCreateComment_WorkerAgentCommentMergesIntoLeaderAssignment(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
 	}
@@ -320,16 +313,16 @@ func TestCreateComment_WorkerAgentCommentQueuesSeparatelyFromLeaderAssignment(t 
 		t.Fatalf("CreateComment: expected 201, got %d: %s", w.Code, w.Body.String())
 	}
 
-	// The new comment thread queues independently of the assignment run.
-	var leaderTasks int
+	var leaderTasks, covered int
 	if err := testPool.QueryRow(ctx, `
-		SELECT count(*) FROM agent_task_queue
-		WHERE issue_id = $1 AND agent_id = $2 AND status = 'queued' AND is_leader_task = TRUE
-	`, issueID, fx.LeaderID).Scan(&leaderTasks); err != nil {
-		t.Fatalf("count leader tasks: %v", err)
+		SELECT count(*), count(c.id) FROM agent_task_queue t
+		LEFT JOIN comment c ON c.id=t.trigger_comment_id AND c.author_id=$3
+		WHERE t.issue_id = $1 AND t.agent_id = $2 AND t.status = 'queued' AND t.is_leader_task
+	`, issueID, fx.LeaderID, fx.OtherID).Scan(&leaderTasks, &covered); err != nil {
+		t.Fatal(err)
 	}
-	if leaderTasks != 2 {
-		t.Fatalf("expected separate assignment and comment tasks, got %d", leaderTasks)
+	if leaderTasks != 1 || covered != 1 {
+		t.Fatalf("expected one leader task covering the worker reply, got %d tasks and %d replies", leaderTasks, covered)
 	}
 }
 

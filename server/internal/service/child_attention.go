@@ -187,6 +187,13 @@ func (s *TaskService) recoverChildAttentionParent(ctx context.Context, parentID 
 	} else {
 		task, err = writer.EnqueueTaskForMention(ctx, parent, agentID, comment.ID, OriginDerived)
 	}
+	coalesced := errors.Is(err, ErrDuplicatePendingTask)
+	if coalesced {
+		task, err = q.MergeCoordinatorCommentIntoPendingTask(ctx, db.MergeCoordinatorCommentIntoPendingTaskParams{
+			IssueID: parent.ID, AgentID: agentID, CommentID: comment.ID,
+			TriggerSummary: writer.BuildCommentTriggerSummary(ctx, parent.WorkspaceID, comment.ID),
+		})
+	}
 	if err != nil {
 		return false, err
 	}
@@ -201,7 +208,11 @@ func (s *TaskService) recoverChildAttentionParent(ctx context.Context, parentID 
 			Payload: map[string]any{"comment": commentEventFields(comment.Comment()), "issue_title": parent.Title,
 				"issue_status": parent.Status, "issue_revision": comment.IssueRevision},
 		})
-		s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, task)
+		if coalesced {
+			s.BroadcastTaskCoalesced(ctx, task)
+		} else {
+			s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, task)
+		}
 	}
 	s.NotifyTaskEnqueued(ctx, task)
 	return true, nil
