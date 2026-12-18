@@ -58,7 +58,12 @@ const (
 	// healthy turns the watchdog killed. 60s clears that evidence with margin
 	// while keeping the fast-fail value (MUL-5542).
 	defaultCodexFirstTurnNoProgressTimeout = 60 * time.Second
-	defaultCodexHandshakeTimeout           = 30 * time.Second
+	// A fresh CODEX_HOME runs SQLite migrations before app-server accepts its
+	// stdio transport. Under host I/O pressure that cold startup can cross 30s;
+	// reused homes answer initialize in milliseconds. Give initialize the same
+	// bounded 60s budget as the heavier thread setup RPCs instead of killing a
+	// healthy migration halfway through.
+	defaultCodexHandshakeTimeout = 60 * time.Second
 	// defaultCodexTurnInterruptTimeout gives app-server a short, bounded window to
 	// finish an interrupted turn and report its final token usage before the
 	// process is torn down. This mirrors the native Codex stop flow without
