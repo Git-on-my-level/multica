@@ -711,3 +711,58 @@ func TestChildAttentionConcurrentWorkersDeliverOnce(t *testing.T) {
 		t.Fatalf("concurrent delivery total=%d comments=%d tasks=%d signals=%d; want 1/1/1/0", total, f.commentCount(t), f.taskCount(t), f.signalCount(t))
 	}
 }
+
+func TestChildAttentionAdmissionBeforeParentLock(t *testing.T) {
+	f := newChildAttentionFixture(t)
+	f.child(t, "in_review")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	parent := util.MustParseUUID(f.parentID)
+	if err := db.New(tx).LockIssueTaskAdmission(ctx, db.LockIssueTaskAdmissionParams{
+		IssueID: parent, AgentID: util.MustParseUUID(f.agentID),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.service.recoverChildAttentionParent(ctx, parent)
+		done <- err
+	}()
+	// Stop recovery at this transaction's advisory lock before taking the
+	// ordinary insert's owner locks. The old order formed a cycle here.
+	for {
+		var waiting bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT FROM pg_locks l WHERE locktype='advisory' AND NOT granted
+			AND pg_backend_pid() = ANY(pg_blocking_pids(l.pid)))`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("recovery exited before admission wait: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	var ok bool
+	if err := tx.QueryRow(ctx, `SELECT lock_task_owner_rows($1,$2,$3)`, f.agentID, f.parentID, f.runtimeID).Scan(&ok); err != nil || !ok {
+		t.Fatalf("ordinary owner lock: ok=%v err=%v", ok, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if f.signalCount(t) != 0 || f.commentCount(t) != 1 {
+		t.Fatal("child handoff did not commit")
+	}
+}

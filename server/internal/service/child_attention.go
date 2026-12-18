@@ -83,6 +83,14 @@ func (s *TaskService) recoverChildAttentionParent(ctx context.Context, parentID 
 	if agentLockErr != nil && !errors.Is(agentLockErr, pgx.ErrNoRows) {
 		return false, agentLockErr
 	}
+	// Ordinary admission holds this lock before the insert takes KEY SHARE
+	// on the issue. Take it before locking the parent FOR UPDATE too. The
+	// nested enqueue re-enters the same transaction lock after owner validation.
+	if lockedAgentID.Valid {
+		if err := q.LockIssueTaskAdmission(ctx, db.LockIssueTaskAdmissionParams{IssueID: parentID, AgentID: lockedAgentID}); err != nil {
+			return false, err
+		}
+	}
 	parent, parentErr := q.LockChildAttentionParent(ctx, parentID)
 	if parentErr != nil && !errors.Is(parentErr, pgx.ErrNoRows) {
 		return false, parentErr

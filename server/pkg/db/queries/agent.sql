@@ -2095,6 +2095,16 @@ WHERE issue_id = $1 AND status IN ('queued', 'dispatched', 'running', 'waiting_l
 -- Do not lock the agent row here: a runtime rebind may commit before INSERT.
 SELECT pg_advisory_xact_lock(hashtextextended('issue-task:' || sqlc.arg('issue_id')::uuid::text || ':' || sqlc.arg('agent_id')::uuid::text, 0));
 
+-- name: CancelStaleQueuedReview :exec
+-- Preserve the old run's trigger history without attributing it to the new
+-- commit. A concurrent claim wins if the task has already left the queue.
+UPDATE agent_task_queue
+SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
+    cancelled_by_type = 'system'
+WHERE issue_id = @issue_id AND agent_id = @agent_id
+  AND status = 'queued' AND context->>'wakeup_id' IS NULL
+  AND context->>'head_sha' IS DISTINCT FROM @head_sha::text;
+
 -- name: HasQueuedIssueTask :one
 -- A dispatched run has already received its inputs. It can have a queued
 -- successor, subject to the same-thread index and completion reconciliation.

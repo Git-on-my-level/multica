@@ -1522,6 +1522,28 @@ func (q *Queries) CancelQueuedIssueTaskForReassign(ctx context.Context, arg Canc
 	return i, err
 }
 
+const cancelStaleQueuedReview = `-- name: CancelStaleQueuedReview :exec
+UPDATE agent_task_queue
+SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
+    cancelled_by_type = 'system'
+WHERE issue_id = $1 AND agent_id = $2
+  AND status = 'queued' AND context->>'wakeup_id' IS NULL
+  AND context->>'head_sha' IS DISTINCT FROM $3::text
+`
+
+type CancelStaleQueuedReviewParams struct {
+	IssueID pgtype.UUID `json:"issue_id"`
+	AgentID pgtype.UUID `json:"agent_id"`
+	HeadSha string      `json:"head_sha"`
+}
+
+// Preserve the old run's trigger history without attributing it to the new
+// commit. A concurrent claim wins if the task has already left the queue.
+func (q *Queries) CancelStaleQueuedReview(ctx context.Context, arg CancelStaleQueuedReviewParams) error {
+	_, err := q.db.Exec(ctx, cancelStaleQueuedReview, arg.IssueID, arg.AgentID, arg.HeadSha)
+	return err
+}
+
 const cancelSupersededDeferredRetriesForRuntimes = `-- name: CancelSupersededDeferredRetriesForRuntimes :many
 UPDATE agent_task_queue r
 SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
