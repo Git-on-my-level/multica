@@ -71,7 +71,7 @@ Après l'envoi, le commentaire affiche d'abord « En attente de lecture par … 
 
 ## Regroupement des commentaires consécutifs
 
-Lorsqu'un agent explicitement @mentionné a déjà une exécution en file d'attente sur la même tâche, le commentaire rejoint cette exécution, même dans un autre fil. Si l'agent est déjà en cours d'exécution sur cette tâche, la mention rejoint son tour s'il accepte les compléments ; sinon, elle suit le parcours normal de mise en file. Vous pouvez ajouter des informations sans créer une nouvelle exécution complète pour chaque commentaire.
+Sur une même tâche, chaque agent peut avoir une exécution en cours et une en attente. Les commentaires qui sollicitent cet agent rejoignent l’exécution en attente, y compris les réponses et les mentions dans d’autres fils. Si l'agent est déjà en cours d'exécution sur cette tâche, la mention rejoint son tour s'il accepte les compléments ; sinon, elle suit le parcours normal de mise en file. Vous pouvez ajouter des informations sans créer une nouvelle exécution complète pour chaque commentaire.
 
 Lorsqu'un commentaire @mentionne plusieurs agents différents, chaque agent obtient sa propre exécution ; plusieurs mentions qui désignent le même agent n'en produisent qu'une seule.
 

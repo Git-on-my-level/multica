@@ -700,9 +700,7 @@ func TestDeleteCommentCancelsTriggeredTasks(t *testing.T) {
 	})
 }
 
-// TestCommentThreadsQueueSeparatelyFromAssignment verifies that each root
-// comment queues independently of other threads and the assignment task.
-func TestCommentThreadsQueueSeparatelyFromAssignment(t *testing.T) {
+func TestCommentThreadsMergeIntoAssignment(t *testing.T) {
 	agentID := getAgentID(t)
 	issueID := createIssueAssignedToAgent(t, "Coalescing test", agentID)
 	t.Cleanup(func() {
@@ -711,21 +709,18 @@ func TestCommentThreadsQueueSeparatelyFromAssignment(t *testing.T) {
 		resp.Body.Close()
 	})
 
-	// Distinct root comments must not merge with each other or the assignment.
 	first := postComment(t, issueID, "First comment", nil)
 	second := postComment(t, issueID, "Second comment", nil)
 
-	if n := countPendingTasks(t, issueID); n != 3 {
-		t.Fatalf("expected assignment plus two independent thread tasks, got %d", n)
+	if n := countPendingTasks(t, issueID); n != 1 {
+		t.Fatalf("expected one run for the assignment and both comments, got %d", n)
 	}
-	for _, id := range []string{first, second} {
-		var count int
-		if err := testPool.QueryRow(context.Background(), `SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND trigger_comment_id=$3 AND cardinality(coalesced_comment_ids)=0`, issueID, agentID, id).Scan(&count); err != nil {
-			t.Fatal(err)
-		}
-		if count != 1 {
-			t.Errorf("comment %s should own exactly one unmerged task, got %d", id, count)
-		}
+	var covered bool
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT trigger_comment_id = $3 AND coalesced_comment_ids = ARRAY[$4::uuid]
+		FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND status='queued'`,
+		issueID, agentID, second, first).Scan(&covered); err != nil || !covered {
+		t.Fatalf("expected both comments on the assignment run: covered=%t err=%v", covered, err)
 	}
 }
 

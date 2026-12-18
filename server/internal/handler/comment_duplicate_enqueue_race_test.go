@@ -242,28 +242,21 @@ func TestCommentEnqueueRaceDispatchedWinnerDurablyCoversLoser(t *testing.T) {
 	}
 }
 
-// TestCommentEnqueueRaceDifferentHeadNotCoalesced is the regression for Elon
-// round-2 must-fix 2 + round-7: a comment for a NEW head (PR updated A→B) collides
-// with the still-pending head-A task. It must NOT be folded into the head-A run
-// (TEN-356), and — per round 7 — it must NOT be reported as a fabricated deferred
-// either, since a point-in-time "an older task exists" cannot durably promise
-// coverage. The honest outcome is a non-success; the head-A task's completion
-// reconcile still covers the head-B comment best-effort, earning head-B coverage.
 func TestCommentEnqueueRaceDifferentHeadNotCoalesced(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
 	}
 	ctx := context.Background()
-	agentID, issueID, runtimeID := dupRaceFixture(t, "dup-race-headshift", 999313)
+	agentID, issueID, _ := dupRaceFixture(t, "dup-race-headshift", 999313)
 	agentUUID := util.MustParseUUID(agentID)
 
-	// Link a PR at head B so ResolveIssueReviewSHA returns B for new enqueues.
+	// Queue the first review before advancing the linked PR.
 	var prID string
 	if err := testPool.QueryRow(ctx, `
 		INSERT INTO github_pull_request (workspace_id, installation_id, repo_owner, repo_name, pr_number, title, state, html_url, pr_created_at, pr_updated_at, head_sha)
 		VALUES ($1, 1, 'multica-ai', 'multica', 999313, 'review PR', 'open', 'https://example.test/pr', now(), now(), $2)
 		RETURNING id
-	`, testWorkspaceID, dupRaceHeadB).Scan(&prID); err != nil {
+	`, testWorkspaceID, dupRaceHeadA).Scan(&prID); err != nil {
 		t.Fatalf("seed PR: %v", err)
 	}
 	t.Cleanup(func() {
@@ -283,67 +276,34 @@ func TestCommentEnqueueRaceDifferentHeadNotCoalesced(t *testing.T) {
 		t.Fatalf("load agent: %v", err)
 	}
 
-	// Pending winner stamped for the OLD head A (queued), and a NEWER head-B comment.
-	headAcommentID := insertDupRaceComment(t, issueID, "review head A", "6 minutes")
-	var winnerTaskID string
-	if err := testPool.QueryRow(ctx, `
-		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, trigger_comment_id, delivered_comment_ids, status, priority, created_at, context)
-		VALUES ($1, $2, $3, $4, ARRAY[$4::uuid], 'queued', 0, now() - interval '5 minutes', jsonb_build_object('head_sha', $5::text))
-		RETURNING id
-	`, agentID, runtimeID, issueID, headAcommentID, dupRaceHeadA).Scan(&winnerTaskID); err != nil {
-		t.Fatalf("insert head-A winner: %v", err)
-	}
-	headBcommentID := insertDupRaceComment(t, issueID, "please review head B", "1 minute")
-
 	trigger := commentAgentTrigger{Agent: agent, Source: commentTriggerSourceMentionAgent}
-	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, util.MustParseUUID(headBcommentID), []commentAgentTrigger{trigger})
-
-	// Not coalesced into the head-A run, and NOT a fabricated deferred either — a
-	// snapshot cannot durably promise the head-A task's reconcile will still cover
-	// this comment (Elon round 7). The honest outcome is a non-success; the head-A
-	// reconcile still covers it best-effort below.
-	if res := results[agentID]; res.status == DispatchDeferred || res.status == DispatchCoalesced || res.status == DispatchQueued {
-		t.Fatalf("different-head race: got success-shaped %q/%q, want a truthful non-success", res.status, res.reason)
+	enqueue := func(head string) string {
+		id := insertDupRaceComment(t, issueID, "review "+head, "1 minute")
+		results := testHandler.enqueueCommentAgentTriggers(ctx, issue, util.MustParseUUID(id), []commentAgentTrigger{trigger})
+		if res := results[agentID]; res.status != DispatchQueued {
+			t.Fatalf("head %s: got %q/%q, want queued", head, res.status, res.reason)
+		}
+		if got := coveringTaskHead(t, issueID, agentID, id); got != head {
+			t.Fatalf("review head = %q, want %q", got, head)
+		}
+		return id
 	}
-	if res := results[agentID]; res.status != DispatchBlocked || res.reason != ReasonInternalError {
-		t.Fatalf("different-head race: got %q/%q, want blocked/internal_error", res.status, res.reason)
+	a := enqueue(dupRaceHeadA)
+	if _, err := testPool.Exec(ctx, `UPDATE github_pull_request SET head_sha=$2 WHERE id=$1`, prID, dupRaceHeadB); err != nil {
+		t.Fatal(err)
 	}
-	// The head-A task is untouched: the head-B comment was NOT folded in, and the
-	// task still carries head A.
-	var headBinA bool
-	var winnerHead string
+	b := enqueue(dupRaceHeadB)
+	var queued, cancelled int
 	if err := testPool.QueryRow(ctx, `
-		SELECT $2::uuid = ANY(coalesced_comment_ids), COALESCE(context->>'head_sha','')
-		FROM agent_task_queue WHERE id = $1
-	`, winnerTaskID, headBcommentID).Scan(&headBinA, &winnerHead); err != nil {
-		t.Fatalf("read head-A winner: %v", err)
+		SELECT count(*) FILTER (WHERE status='queued'),
+		       count(*) FILTER (WHERE status='cancelled' AND trigger_comment_id=$3
+		           AND context->>'head_sha'=$4 AND NOT ($5::uuid = ANY(coalesced_comment_ids)))
+		FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2
+	`, issueID, agentID, a, dupRaceHeadA, b).Scan(&queued, &cancelled); err != nil {
+		t.Fatal(err)
 	}
-	if headBinA {
-		t.Fatal("head-B comment was wrongly folded into the head-A run (TEN-356 violation)")
-	}
-	if winnerHead != dupRaceHeadA {
-		t.Fatalf("head-A winner head_sha changed to %q, want unchanged %q", winnerHead, dupRaceHeadA)
-	}
-
-	// After the head-A task completes, reconcile enqueues fresh coverage for the
-	// newer head-B comment — and that follow-up is stamped for head B.
-	if _, err := testPool.Exec(ctx, `UPDATE agent_task_queue SET status = 'running', started_at = now() - interval '1 minute' WHERE id = $1`, winnerTaskID); err != nil {
-		t.Fatalf("advance head-A winner to running: %v", err)
-	}
-	if w := completeTaskViaHandler(t, winnerTaskID, "done"); w.Code != 200 {
-		t.Fatalf("complete head-A winner: got %d: %s", w.Code, w.Body.String())
-	}
-	var followupHead string
-	if err := testPool.QueryRow(ctx, `
-		SELECT COALESCE(context->>'head_sha','')
-		FROM agent_task_queue
-		WHERE issue_id = $1 AND agent_id = $2 AND status = 'queued'
-		ORDER BY created_at DESC LIMIT 1
-	`, issueID, agentID).Scan(&followupHead); err != nil {
-		t.Fatalf("read follow-up head: %v", err)
-	}
-	if followupHead != dupRaceHeadB {
-		t.Fatalf("follow-up head_sha = %q, want head B %q (head B must earn its own coverage)", followupHead, dupRaceHeadB)
+	if queued != 1 || cancelled != 1 {
+		t.Fatalf("want one queued B and one cancelled A, got %d queued, %d cancelled A", queued, cancelled)
 	}
 }
 
@@ -476,12 +436,6 @@ func TestCommentEnqueueRaceQueuedWinnerReattributesOriginator(t *testing.T) {
 	}
 }
 
-// TestCommentEnqueueRaceNewerDifferentHeadNotDeferred is the regression for Elon
-// round-5 must-fix: when the different-head task holding the slot is NEWER than
-// the losing comment (and the comment is not in its planned ids), completion
-// reconcile's `created_at > since` window never matches it — so the resolver must
-// NOT fabricate a deferred off "head differs". It returns a truthful non-success
-// (internal_error) instead, never a success-shaped outcome that drops the comment.
 func TestCommentEnqueueRaceNewerDifferentHeadNotDeferred(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
@@ -530,13 +484,11 @@ func TestCommentEnqueueRaceNewerDifferentHeadNotDeferred(t *testing.T) {
 	trigger := commentAgentTrigger{Agent: agent, Source: commentTriggerSourceMentionAgent}
 	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, util.MustParseUUID(loserCommentID), []commentAgentTrigger{trigger})
 
-	// Must NOT be a fabricated deferred — the newer head-A task cannot cover C.
-	res := results[agentID]
-	if res.status == DispatchDeferred || res.status == DispatchCoalesced || res.status == DispatchQueued {
-		t.Fatalf("newer different-head: got success-shaped %q/%q, want a truthful non-success (not deferred/coalesced/queued)", res.status, res.reason)
+	if res := results[agentID]; res.status != DispatchQueued {
+		t.Fatalf("current head: got %q/%q, want queued", res.status, res.reason)
 	}
-	if res.status != DispatchBlocked || res.reason != ReasonInternalError {
-		t.Fatalf("newer different-head: got %q/%q, want blocked/internal_error", res.status, res.reason)
+	if got := coveringTaskHead(t, issueID, agentID, loserCommentID); got != dupRaceHeadB {
+		t.Fatalf("comment covered by %q, want head B", got)
 	}
 	// The head-A winner was not mutated to fake coverage.
 	var folded bool
@@ -551,15 +503,6 @@ func TestCommentEnqueueRaceNewerDifferentHeadNotDeferred(t *testing.T) {
 	}
 }
 
-// TestCommentEnqueueRaceMixedCoveringAndNewerNotDeferred covers Elon rounds 6+9:
-// an OLDER different-head task and a NEWER one can coexist (running sits outside
-// the unique index). At decision time nothing has attached the comment, so the
-// resolver must return a truthful non-success rather than a fabricated deferred
-// (round 6). Draining the chain then pins the boundary of the hand-off: the newer
-// blocker is at a DIFFERENT head, so the obligation is NOT folded into it — that
-// would let an old-head run consume a current-head request (TEN-356, round 9).
-// This is the one documented best-effort shape; correctness rests on the fact
-// that nothing ever promised coverage here.
 func TestCommentEnqueueRaceMixedCoveringAndNewerNotDeferred(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
@@ -619,26 +562,17 @@ func TestCommentEnqueueRaceMixedCoveringAndNewerNotDeferred(t *testing.T) {
 	trigger := commentAgentTrigger{Agent: agent, Source: commentTriggerSourceMentionAgent}
 	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, util.MustParseUUID(loserCommentID), []commentAgentTrigger{trigger})
 
-	// Even though a covering (older) task exists, the newer one forbids deferral.
-	res := results[agentID]
-	if res.status == DispatchDeferred || res.status == DispatchCoalesced || res.status == DispatchQueued {
-		t.Fatalf("mixed covering+newer: got success-shaped %q/%q, want a truthful non-success", res.status, res.reason)
+	if res := results[agentID]; res.status != DispatchQueued {
+		t.Fatalf("current head: got %q/%q, want queued", res.status, res.reason)
 	}
-	if res.status != DispatchBlocked || res.reason != ReasonInternalError {
-		t.Fatalf("mixed covering+newer: got %q/%q, want blocked/internal_error", res.status, res.reason)
+	if got := coveringTaskHead(t, issueID, agentID, loserCommentID); got != dupRaceHeadB {
+		t.Fatalf("comment covered by %q, want head B", got)
 	}
-
-	// Draining the chain: A completes and its replay of C collides with the still-
-	// queued newer B, which is at a DIFFERENT head. The hand-off correctly declines
-	// to fold C there (that would let an old-head run consume it — TEN-356), so this
-	// is the one documented best-effort shape: C stays uncovered and the failure is
-	// logged at error. What matters for correctness is that the initial call never
-	// PROMISED coverage — it returned a non-success above.
 	if w := completeTaskViaHandler(t, taskA, "done"); w.Code != 200 {
 		t.Fatalf("complete A: %d: %s", w.Code, w.Body.String())
 	}
-	if commentCovered(t, issueID, agentID, loserCommentID, "queued") {
-		t.Fatal("C was folded into the different-head queued blocker (TEN-356 violation)")
+	if got := coveringTaskHead(t, issueID, agentID, loserCommentID); got != dupRaceHeadB {
+		t.Fatalf("after running task completed, comment covered by %q, want head B", got)
 	}
 }
 

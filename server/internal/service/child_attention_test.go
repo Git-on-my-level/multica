@@ -171,17 +171,23 @@ func TestChildAttentionRecoveryCoalescesSiblingSignals(t *testing.T) {
 	}
 }
 
-func TestChildAttentionDistinctHandoffSurvivesExistingAssignment(t *testing.T) {
+func TestChildAttentionHandoffSurvivesExistingAssignment(t *testing.T) {
 	for _, status := range []string{"queued", "dispatched", "running"} {
 		t.Run(status, func(t *testing.T) {
 			f := newChildAttentionFixture(t)
 			f.fx.Task(t, f.agentID, dbfx.Cols{"runtime_id": f.runtimeID, "issue_id": f.parentID, "status": status})
 			f.child(t, "in_review")
 			if queued, err := f.service.RecoverChildAttention(context.Background(), 100); err != nil || queued != 1 {
-				t.Fatalf("recovery queued=%d err=%v; want one distinct handoff", queued, err)
+				t.Fatalf("recovery queued=%d err=%v; want one handoff", queued, err)
 			}
-			if f.commentCount(t) != 1 || f.taskCount(t) != 2 || f.signalCount(t) != 0 {
-				t.Fatalf("existing %s assignment swallowed handoff: comments=%d tasks=%d signals=%d; want 1/2/0", status, f.commentCount(t), f.taskCount(t), f.signalCount(t))
+			want := 2
+			if status == "queued" {
+				want = 1
+			}
+			covered := f.count(t, `SELECT count(*) FROM agent_task_queue t JOIN comment c ON c.id=t.trigger_comment_id
+				WHERE t.issue_id=$1 AND t.status='queued' AND c.author_type='system'`, f.parentID)
+			if covered != 1 || f.commentCount(t) != 1 || f.taskCount(t) != want || f.signalCount(t) != 0 {
+				t.Fatalf("existing %s assignment: covered=%d comments=%d tasks=%d signals=%d, want 1/1/%d/0", status, covered, f.commentCount(t), f.taskCount(t), f.signalCount(t), want)
 			}
 		})
 	}
@@ -703,5 +709,60 @@ func TestChildAttentionConcurrentWorkersDeliverOnce(t *testing.T) {
 	}
 	if total != 1 || f.commentCount(t) != 1 || f.taskCount(t) != 1 || f.signalCount(t) != 0 {
 		t.Fatalf("concurrent delivery total=%d comments=%d tasks=%d signals=%d; want 1/1/1/0", total, f.commentCount(t), f.taskCount(t), f.signalCount(t))
+	}
+}
+
+func TestChildAttentionAdmissionBeforeParentLock(t *testing.T) {
+	f := newChildAttentionFixture(t)
+	f.child(t, "in_review")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	parent := util.MustParseUUID(f.parentID)
+	if err := db.New(tx).LockIssueTaskAdmission(ctx, db.LockIssueTaskAdmissionParams{
+		IssueID: parent, AgentID: util.MustParseUUID(f.agentID),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.service.recoverChildAttentionParent(ctx, parent)
+		done <- err
+	}()
+	// Stop recovery at this transaction's advisory lock before taking the
+	// ordinary insert's owner locks. The old order formed a cycle here.
+	for {
+		var waiting bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT FROM pg_locks l WHERE locktype='advisory' AND NOT granted
+			AND pg_backend_pid() = ANY(pg_blocking_pids(l.pid)))`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("recovery exited before admission wait: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	var ok bool
+	if err := tx.QueryRow(ctx, `SELECT lock_task_owner_rows($1,$2,$3)`, f.agentID, f.parentID, f.runtimeID).Scan(&ok); err != nil || !ok {
+		t.Fatalf("ordinary owner lock: ok=%v err=%v", ok, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if f.signalCount(t) != 0 || f.commentCount(t) != 1 {
+		t.Fatal("child handoff did not commit")
 	}
 }

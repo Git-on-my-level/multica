@@ -83,6 +83,14 @@ func (s *TaskService) recoverChildAttentionParent(ctx context.Context, parentID 
 	if agentLockErr != nil && !errors.Is(agentLockErr, pgx.ErrNoRows) {
 		return false, agentLockErr
 	}
+	// Ordinary admission holds this lock before the insert takes KEY SHARE
+	// on the issue. Take it before locking the parent FOR UPDATE too. The
+	// nested enqueue re-enters the same transaction lock after owner validation.
+	if lockedAgentID.Valid {
+		if err := q.LockIssueTaskAdmission(ctx, db.LockIssueTaskAdmissionParams{IssueID: parentID, AgentID: lockedAgentID}); err != nil {
+			return false, err
+		}
+	}
 	parent, parentErr := q.LockChildAttentionParent(ctx, parentID)
 	if parentErr != nil && !errors.Is(parentErr, pgx.ErrNoRows) {
 		return false, parentErr
@@ -187,6 +195,13 @@ func (s *TaskService) recoverChildAttentionParent(ctx context.Context, parentID 
 	} else {
 		task, err = writer.EnqueueTaskForMention(ctx, parent, agentID, comment.ID, OriginDerived)
 	}
+	coalesced := errors.Is(err, ErrDuplicatePendingTask)
+	if coalesced {
+		task, err = q.MergeCoordinatorCommentIntoPendingTask(ctx, db.MergeCoordinatorCommentIntoPendingTaskParams{
+			IssueID: parent.ID, AgentID: agentID, CommentID: comment.ID,
+			TriggerSummary: writer.BuildCommentTriggerSummary(ctx, parent.WorkspaceID, comment.ID),
+		})
+	}
 	if err != nil {
 		return false, err
 	}
@@ -201,7 +216,11 @@ func (s *TaskService) recoverChildAttentionParent(ctx context.Context, parentID 
 			Payload: map[string]any{"comment": commentEventFields(comment.Comment()), "issue_title": parent.Title,
 				"issue_status": parent.Status, "issue_revision": comment.IssueRevision},
 		})
-		s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, task)
+		if coalesced {
+			s.BroadcastTaskCoalesced(ctx, task)
+		} else {
+			s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, task)
+		}
 	}
 	s.NotifyTaskEnqueued(ctx, task)
 	return true, nil

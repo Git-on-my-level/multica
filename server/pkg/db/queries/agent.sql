@@ -2090,6 +2090,32 @@ SELECT EXISTS (SELECT 1 FROM agent_task_queue WHERE issue_id = $1);
 SELECT count(*) > 0 AS has_active FROM agent_task_queue
 WHERE issue_id = $1 AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory');
 
+-- name: LockIssueTaskAdmission :exec
+-- A separate statement gives the subsequent slot check a fresh snapshot.
+-- Do not lock the agent row here: a runtime rebind may commit before INSERT.
+SELECT pg_advisory_xact_lock(hashtextextended('issue-task:' || sqlc.arg('issue_id')::uuid::text || ':' || sqlc.arg('agent_id')::uuid::text, 0));
+
+-- name: CancelStaleQueuedReview :exec
+-- Preserve the old run's trigger history without attributing it to the new
+-- commit. A concurrent claim wins if the task has already left the queue.
+UPDATE agent_task_queue
+SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
+    cancelled_by_type = 'system'
+WHERE issue_id = @issue_id AND agent_id = @agent_id
+  AND status = 'queued' AND context->>'wakeup_id' IS NULL
+  AND context->>'head_sha' IS DISTINCT FROM @head_sha::text;
+
+-- name: HasQueuedIssueTask :one
+-- A dispatched run has already received its inputs. It can have a queued
+-- successor, subject to the same-thread index and completion reconciliation.
+SELECT EXISTS (
+    SELECT 1 FROM agent_task_queue
+    WHERE issue_id = @issue_id AND agent_id = @agent_id
+      AND context->>'wakeup_id' IS NULL
+      AND (status = 'queued'
+           OR (status = 'deferred' AND context->>'channel_issue_media_pending' = 'true'))
+);
+
 -- name: HasPendingTaskForIssueAndAgent :one
 -- Returns true if a specific agent already has a queued or dispatched task
 -- for the given issue, or the explicitly-marked deferred task whose channel
@@ -2243,7 +2269,7 @@ WHERE id = (
       AND (
           sqlc.narg('new_leader_squad_id')::uuid IS NULL
           OR (t.is_leader_task AND t.squad_id = sqlc.narg('new_leader_squad_id')::uuid)
-          OR (NOT t.is_leader_task AND t.squad_id IS NULL)
+          OR t.squad_id IS NULL
       )
       AND (@issue_wide::bool OR t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@new_trigger_comment_id::uuid))
       -- A claim returned to the queue after delivery failure must keep its
@@ -2332,7 +2358,6 @@ WHERE id = (
     SELECT t.id FROM agent_task_queue t
     WHERE t.context->>'wakeup_id' IS NULL AND t.issue_id = @issue_id
       AND t.agent_id = @agent_id
-      AND t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@comment_id::uuid)
       AND t.status IN ('dispatched', 'running', 'waiting_local_directory')
       AND (
           COALESCE(sqlc.narg('head_sha')::text, '') = ''
@@ -2344,10 +2369,10 @@ WHERE id = (
 AND status IN ('dispatched', 'running', 'waiting_local_directory')
 RETURNING id, coalesced_comment_ids;
 
--- name: MergeDelegatedFailureCommentIntoPendingTask :one
--- A delegated failure is a platform-owned input, not a new human instruction:
+-- name: MergeCoordinatorCommentIntoPendingTask :one
+-- Child attention and delegated failures are platform-owned inputs:
 -- fold it into the coordinator's pre-claim task without replacing that task's
--- attribution snapshot. The recovery comment is the newest input, so it becomes
+-- attribution snapshot. The system comment is the newest input, so it becomes
 -- the trigger and the prior trigger joins the coalesced plan. This preserves the
 -- claim/prompt invariant that trigger_comment_id names the newest comment while
 -- retaining the pending task's original human authority and connected apps.
@@ -2363,7 +2388,6 @@ WHERE id = (
     SELECT t.id FROM agent_task_queue t
     WHERE t.context->>'wakeup_id' IS NULL AND t.issue_id = @issue_id
       AND t.agent_id = @agent_id
-      AND t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@comment_id::uuid)
       AND (
           t.status = 'queued'
           OR (t.status = 'deferred' AND t.context->>'channel_issue_media_pending' = 'true')
@@ -2372,6 +2396,7 @@ WHERE id = (
       AND NOT (@comment_id::uuid = ANY(t.coalesced_comment_ids))
     ORDER BY t.created_at DESC
     LIMIT 1
+    FOR UPDATE OF t
 )
 RETURNING *;
 
@@ -2711,8 +2736,8 @@ RETURNING *;
 -- the claim loop promotes before it claims, that error blocked every claim on the
 -- runtime — including the rerun the operator was waiting for.
 --
--- Two fences: skip a row whose (issue, agent, thread) slot is already occupied, and
--- promote at most ONE row per (issue, agent, thread) so a single statement cannot collide
+-- Two fences: skip a row whose (issue, agent) slot is already occupied, and
+-- promote at most ONE row per (issue, agent) so a single statement cannot collide
 -- with itself. A skipped row stays deferred with fire_at in the past and is
 -- promoted by a later tick once the slot frees, so nothing is lost — the human's
 -- rerun simply goes first. Chat / quick-create rows (issue_id NULL) are outside
@@ -2721,7 +2746,7 @@ WITH due AS (
     SELECT t.id,
            t.issue_id,
            row_number() OVER (
-               PARTITION BY t.issue_id, t.agent_id, t.comment_thread_id
+               PARTITION BY t.issue_id, t.agent_id
                ORDER BY t.priority DESC, t.created_at ASC, t.id
            ) AS rn
     FROM agent_task_queue t
@@ -2740,7 +2765,6 @@ WITH due AS (
         SELECT 1 FROM agent_task_queue occupant
         WHERE occupant.issue_id = t.issue_id
           AND occupant.agent_id = t.agent_id
-          AND occupant.comment_thread_id IS NOT DISTINCT FROM t.comment_thread_id
           AND occupant.id <> t.id
           AND (
             occupant.status IN ('queued', 'dispatched')
@@ -2809,7 +2833,6 @@ WHERE t.runtime_id = ANY(@runtime_ids::uuid[])
       SELECT 1 FROM agent_task_queue occupant
       WHERE occupant.issue_id = t.issue_id
         AND occupant.agent_id = t.agent_id
-          AND occupant.comment_thread_id IS NOT DISTINCT FROM t.comment_thread_id
         AND occupant.id <> t.id
         AND (
           occupant.status IN ('queued', 'dispatched')
@@ -2826,7 +2849,7 @@ WITH due AS (
     SELECT t.id,
            t.issue_id,
            row_number() OVER (
-               PARTITION BY t.issue_id, t.agent_id, t.comment_thread_id
+               PARTITION BY t.issue_id, t.agent_id
                ORDER BY t.priority DESC, t.created_at ASC, t.id
            ) AS rn
     FROM agent_task_queue t
@@ -2845,7 +2868,6 @@ WITH due AS (
         SELECT 1 FROM agent_task_queue occupant
         WHERE occupant.issue_id = t.issue_id
           AND occupant.agent_id = t.agent_id
-          AND occupant.comment_thread_id IS NOT DISTINCT FROM t.comment_thread_id
           AND occupant.id <> t.id
           AND (
             occupant.status IN ('queued', 'dispatched')
@@ -3286,7 +3308,7 @@ FOR UPDATE;
 
 -- name: MergeReassignedCommentsIntoQueuedTask :one
 -- Folds a reassigned task's comment plan into an existing queued task for the
--- target agent on the same (issue, comment_thread) so the unique pending-slot
+-- target agent on the same issue so the unique pending-slot
 -- index is respected without dropping comments. For direct-assign tasks (when
 -- new_trigger_comment_id is NULL) it preserves the existing queued task's
 -- trigger while still returning it as the coalesced target.
@@ -3351,7 +3373,6 @@ WHERE id = (
       AND t.issue_id = @issue_id::uuid
       AND t.agent_id = @agent_id::uuid
       AND t.status = 'queued'
-      AND t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(sqlc.narg('new_trigger_comment_id')::uuid)
       AND (
           COALESCE(sqlc.narg('head_sha')::text, '') = ''
           OR t.context->>'head_sha' = sqlc.narg('head_sha')::text

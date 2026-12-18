@@ -16,15 +16,45 @@ const BlockersDoneInstruction = "All issues this issue was waiting for have ende
 
 // Ordinary admission consumes the release in the task's insert transaction.
 // Its completion before the scheduler's next pass must not create another run.
-func (s *TaskService) createIssueTaskWithBlockerRelease(ctx context.Context, origin RunOrigin, create func(*db.Queries) (db.AgentTaskQueue, error)) (db.AgentTaskQueue, error) {
-	if origin == OriginNamed {
-		return create(s.Queries)
-	}
+func (s *TaskService) createIssueTaskWithBlockerRelease(ctx context.Context, origin RunOrigin, params *db.CreateAgentTaskParams, rerun bool, create func(*db.Queries) (db.AgentTaskQueue, error)) (db.AgentTaskQueue, error) {
 	var task db.AgentTaskQueue
 	err := s.runInTx(ctx, func(q *db.Queries) error {
+		// Serialize the check and insert with other issue triggers. The
+		// database index alone only excludes duplicates in the same thread.
+		// Explicit reruns replace their own pending slot in RerunIssue.
+		if !rerun {
+			if err := q.LockIssueTaskAdmission(ctx, db.LockIssueTaskAdmissionParams{IssueID: params.IssueID, AgentID: params.AgentID}); err != nil {
+				return err
+			}
+			// Recheck after waiting so a delayed A request cannot evict B.
+			// Cancellation and insertion commit together or roll back together.
+			if params.HeadSha.Valid {
+				head, err := q.GetIssueReviewHeadSha(ctx, params.IssueID)
+				if err != nil {
+					return err
+				}
+				if head != params.HeadSha.String {
+					return ErrDuplicatePendingTask
+				}
+				if err := q.CancelStaleQueuedReview(ctx, db.CancelStaleQueuedReviewParams{
+					IssueID: params.IssueID, AgentID: params.AgentID, HeadSha: head,
+				}); err != nil {
+					return err
+				}
+			}
+			pending, err := q.HasQueuedIssueTask(ctx, db.HasQueuedIssueTaskParams{
+				IssueID: params.IssueID, AgentID: params.AgentID,
+			})
+			if err != nil {
+				return err
+			}
+			if pending {
+				return ErrDuplicatePendingTask
+			}
+		}
 		var err error
 		task, err = create(q)
-		if err != nil {
+		if err != nil || origin == OriginNamed {
 			return err
 		}
 		if err = q.AcknowledgeIssueBlockerRelease(ctx, task.ID); err != nil {
