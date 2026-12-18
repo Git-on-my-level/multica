@@ -1415,7 +1415,7 @@ func (s *TaskService) enqueueIssueTaskWithCommentPlan(ctx context.Context, issue
 		slog.Debug("task enqueue skipped: agent is archived", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agent.ID))
 		return db.AgentTaskQueue{}, fmt.Errorf("agent is archived")
 	}
-	if !agent.RuntimeID.Valid {
+	if !AgentHasRuntime(agent) {
 		slog.Error("task enqueue failed", "issue_id", util.UUIDToString(issue.ID), "error", "agent has no runtime")
 		return db.AgentTaskQueue{}, fmt.Errorf("agent has no runtime")
 	}
@@ -1609,7 +1609,7 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, iss
 		slog.Debug("mention task enqueue skipped: agent is archived", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID))
 		return db.AgentTaskQueue{}, fmt.Errorf("agent is archived")
 	}
-	if !agent.RuntimeID.Valid {
+	if !AgentHasRuntime(agent) {
 		slog.Error("mention task enqueue failed: agent has no runtime", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID))
 		return db.AgentTaskQueue{}, fmt.Errorf("agent has no runtime")
 	}
@@ -1789,7 +1789,7 @@ func (s *TaskService) enqueueQuickCreateTask(ctx context.Context, workspaceID, r
 	if agent.ArchivedAt.Valid {
 		return db.AgentTaskQueue{}, fmt.Errorf("agent is archived")
 	}
-	if !agent.RuntimeID.Valid {
+	if !AgentHasRuntime(agent) {
 		return db.AgentTaskQueue{}, fmt.Errorf("agent has no runtime")
 	}
 
@@ -1956,7 +1956,7 @@ func (s *TaskService) RetrySourceContextQuickCreate(ctx context.Context, workspa
 		return nil, ErrSourceContextRetryUnavailable
 	}
 	agent, err := s.Queries.GetAgent(ctx, parent.AgentID)
-	if err != nil || agent.ArchivedAt.Valid || !agent.RuntimeID.Valid {
+	if err != nil || agent.ArchivedAt.Valid || !AgentHasRuntime(agent) {
 		return nil, ErrSourceContextRetryUnavailable
 	}
 	if canInvoke != nil && !canInvoke(agent) {
@@ -2098,7 +2098,7 @@ func (s *TaskService) PrepareChatTaskEnqueue(
 	if agent.ArchivedAt.Valid {
 		return PreparedChatTaskEnqueue{}, ErrChatTaskAgentArchived
 	}
-	if !agent.RuntimeID.Valid {
+	if !AgentHasRuntime(agent) {
 		return PreparedChatTaskEnqueue{}, ErrChatTaskAgentNoRuntime
 	}
 
@@ -2243,7 +2243,7 @@ func (s *TaskService) enqueueChatTaskTx(
 	if agent.ArchivedAt.Valid {
 		return db.AgentTaskQueue{}, ErrChatTaskAgentArchived
 	}
-	if !agent.RuntimeID.Valid {
+	if !AgentHasRuntime(agent) {
 		return db.AgentTaskQueue{}, ErrChatTaskAgentNoRuntime
 	}
 
@@ -3982,12 +3982,20 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 		// A daemon may still hold a stale candidate after the agent is rebound.
 		// Reject it before doing capacity work. ClaimAgentTask repeats the fence
 		// before its state transition; the claim handler then rechecks the freshly
-		// loaded Agent before returning any payload. Runtime mutation paths settle
-		// the remaining queued rows: teardown and revocation cancel them, and
-		// UpdateAgent re-stamps them to the new runtime.
-		if runtimeID.Valid && agent.RuntimeID != runtimeID {
-			outcome = "runtime_mismatch"
-			return nil
+		// loaded Agent before returning any payload. For pooled agents
+		// (agent.RuntimeID NULL + valid RuntimeSelector), allow the claiming
+		// runtime through so ClaimAgentTask can atomically verify provider,
+		// capabilities, headroom, and visibility and stamp task.runtime_id.
+		if runtimeID.Valid {
+			if agent.RuntimeID.Valid {
+				if agent.RuntimeID != runtimeID {
+					outcome = "runtime_mismatch"
+					return nil
+				}
+			} else if !HasRuntimeSelector(agent.RuntimeSelector) {
+				outcome = "no_runtime"
+				return nil
+			}
 		}
 
 		t0 = time.Now()
@@ -8827,6 +8835,13 @@ func (s *TaskService) notifyTasksFinished(tasks []db.AgentTaskQueue) {
 	}
 }
 
+// NotifyPoolAgentMayHaveWork wakes every online runtime matching a pooled
+// agent's runtime_selector (e.g. after switching an agent to pooled mode or
+// raising its concurrency cap).
+func (s *TaskService) NotifyPoolAgentMayHaveWork(agentID pgtype.UUID) {
+	s.notifyMatchingOnlineRuntimes(agentID, "")
+}
+
 // notifyTaskAvailable runs after a task has been inserted: bumps the
 // runtime's invalidation version so any in-flight claim that is about
 // to write an "empty" verdict will have it rejected on read, then
@@ -8834,8 +8849,33 @@ func (s *TaskService) notifyTasksFinished(tasks []db.AgentTaskQueue) {
 // next poll. Order matters — Bump must happen before the wakeup,
 // otherwise the wakeup-driven claim could read the still-current
 // empty verdict and return null.
+//
+// For pooled tasks (runtime_id IS NULL), every online runtime matching the
+// agent's runtime_selector is bumped and woken so any eligible worker claims
+// without waiting out its empty-claim cache or poll interval.
 func (s *TaskService) notifyTaskAvailable(task db.AgentTaskQueue) {
-	s.notifyRuntimeMayHaveWork(task.RuntimeID, util.UUIDToString(task.ID))
+	if task.RuntimeID.Valid {
+		s.notifyRuntimeMayHaveWork(task.RuntimeID, util.UUIDToString(task.ID))
+		return
+	}
+	s.notifyMatchingOnlineRuntimes(task.AgentID, util.UUIDToString(task.ID))
+}
+
+func (s *TaskService) notifyMatchingOnlineRuntimes(agentID pgtype.UUID, taskID string) {
+	if !agentID.Valid || s.Queries == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	runtimeIDs, err := s.Queries.ListMatchingOnlineRuntimeIDsForAgent(ctx, agentID)
+	if err != nil {
+		slog.Debug("notify pooled task: list matching runtimes failed",
+			"agent_id", util.UUIDToString(agentID), "error", err)
+		return
+	}
+	for _, rid := range runtimeIDs {
+		s.notifyRuntimeMayHaveWork(rid, taskID)
+	}
 }
 
 // notifyRuntimeMayHaveWork is the shared bump-before-wakeup primitive for both

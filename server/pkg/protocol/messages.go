@@ -514,6 +514,19 @@ type ChatSessionUpdatedPayload struct {
 	UpdatedAt string  `json:"updated_at"`
 }
 
+// RuntimeHeadroom carries a daemon's live CPU/RAM utilization snapshot and
+// self-gating admission verdict. Persisted on agent_runtime.headroom so
+// pooled task routing can prefer or skip saturated runtimes.
+type RuntimeHeadroom struct {
+	CPUPct      float64 `json:"cpu_pct"`
+	RAMPct      float64 `json:"ram_pct"`
+	MaxCPUPct   float64 `json:"max_cpu_pct,omitempty"`
+	MaxRAMPct   float64 `json:"max_ram_pct,omitempty"`
+	Admitting   bool    `json:"admitting"`
+	ActiveTasks int     `json:"active_tasks,omitempty"`
+	MaxTasks    int     `json:"max_tasks,omitempty"`
+}
+
 // DaemonHeartbeatRequestPayload is sent from daemon to server over WebSocket
 // to update last_seen_at and pull pending actions for a single runtime.
 // Mirrors the body of POST /api/daemon/heartbeat so both transports share
@@ -523,7 +536,9 @@ type DaemonHeartbeatRequestPayload struct {
 	SupportsBatchImport bool   `json:"supports_batch_import,omitempty"`
 	// SupportsQueuedUpdate: the daemon can hold a deferrable update while
 	// busy and install it once idle (see DaemonHeartbeatPendingUpdate).
-	SupportsQueuedUpdate bool `json:"supports_queued_update,omitempty"`
+	SupportsQueuedUpdate bool             `json:"supports_queued_update,omitempty"`
+	Capabilities         []string         `json:"capabilities,omitempty"`
+	Headroom             *RuntimeHeadroom `json:"headroom,omitempty"`
 }
 
 // DaemonHeartbeatAckPayload is the server's reply to DaemonHeartbeatRequestPayload.

@@ -124,7 +124,7 @@ func (q *Queries) AcknowledgeExhaustedDelegatedFailureRecovery(ctx context.Conte
 const archiveAgent = `-- name: ArchiveAgent :one
 UPDATE agent SET archived_at = now(), archived_by = $2, updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type ArchiveAgentParams struct {
@@ -170,6 +170,7 @@ func (q *Queries) ArchiveAgent(ctx context.Context, arg ArchiveAgentParams) (Age
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -179,7 +180,7 @@ UPDATE agent
 SET archived_at = now(), archived_by = $1, updated_at = now()
 WHERE workspace_id = $2 AND owner_id = $3 AND archived_at IS NULL
   AND (system_key IS NULL OR system_key = '')
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type ArchiveAgentsByOwnerParams struct {
@@ -238,6 +239,7 @@ func (q *Queries) ArchiveAgentsByOwner(ctx context.Context, arg ArchiveAgentsByO
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -254,7 +256,7 @@ UPDATE agent
 SET archived_at = now(), archived_by = $1, updated_at = now()
 WHERE runtime_id = ANY($2::uuid[]) AND archived_at IS NULL
   AND (system_key IS NULL OR system_key = '')
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type ArchiveAgentsByRuntimeParams struct {
@@ -317,6 +319,7 @@ func (q *Queries) ArchiveAgentsByRuntime(ctx context.Context, arg ArchiveAgentsB
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -1681,10 +1684,11 @@ WITH codex_config AS MATERIALIZED (
            a.codex_model_admission_rejection = jsonb_build_array(c.runtime_id, c.configuration) AS rejected
     FROM codex_model_admission_config c
     JOIN agent a ON a.id = c.agent_id
-    WHERE c.agent_id = $2 AND c.runtime_id = $3
+    WHERE c.agent_id = $3 AND c.runtime_id = $1
 )
 UPDATE agent_task_queue
 SET status = 'dispatched',
+    runtime_id = $1,
     dispatched_at = now(),
     first_dispatched_at = now(),
     context = COALESCE(
@@ -1692,11 +1696,11 @@ SET status = 'dispatched',
          FROM codex_config),
         context - 'codex_model_admission'
     ),
-    prepare_lease_expires_at = now() + make_interval(secs => $1::double precision)
+    prepare_lease_expires_at = now() + make_interval(secs => $2::double precision)
 WHERE id = (
     SELECT atq.id FROM agent_task_queue atq
-    WHERE atq.agent_id = $2
-      AND atq.runtime_id = $3
+    WHERE atq.agent_id = $3
+      AND (atq.runtime_id = $1 OR atq.runtime_id IS NULL)
       AND atq.status = 'queued'
       AND ($4::boolean OR NOT EXISTS (
           SELECT 1 FROM codex_config WHERE rejected
@@ -1705,22 +1709,56 @@ WHERE id = (
       AND EXISTS (
           SELECT 1
           FROM agent a
-          JOIN agent_runtime r ON r.id = atq.runtime_id
+          JOIN agent_runtime r ON r.id = $1
           WHERE a.id = atq.agent_id
-            -- A task's persisted runtime is not authority after an agent rebind.
-            AND a.runtime_id = atq.runtime_id
-            -- Queued private-runtime rows are claimable so the handler can
-            -- settle an owner mismatch through the existing FailTask path
-            -- before daemon delivery. Public runtimes remain shareable across
-            -- agent owners; dispatched reclaim keeps its owner fence below.
-            AND (
-                r.visibility = 'public'
-                OR r.visibility = 'private'
-            )
             AND r.status = 'online'
-          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
+            AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
             AND COALESCE(r.last_seen_at, r.updated_at) >=
                 now() - make_interval(secs => $5::double precision)
+            AND (
+                (
+                    -- Pinned agent: task's persisted runtime must still match the agent's binding.
+                    atq.runtime_id = r.id
+                    AND a.runtime_id = r.id
+                    -- Queued private-runtime rows are claimable so the handler can
+                    -- settle an owner mismatch through the existing FailTask path
+                    -- before daemon delivery. Public runtimes remain shareable across
+                    -- agent owners; dispatched reclaim keeps its owner fence below.
+                    AND (
+                        r.visibility = 'public'
+                        OR r.visibility = 'private'
+                    )
+                )
+                OR (
+                    -- Pooled agent: match workspace, provider, required capabilities,
+                    -- headroom admission, and runtime access policy; runtime_id is
+                    -- stamped atomically by the outer UPDATE.
+                    atq.runtime_id IS NULL
+                    AND a.runtime_id IS NULL
+                    AND a.runtime_selector IS NOT NULL
+                    AND a.workspace_id = r.workspace_id
+                    AND a.archived_at IS NULL
+                    AND r.provider = (a.runtime_selector->>'provider')
+                    AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+                    AND COALESCE((r.headroom->>'admitting')::boolean, true)
+                    AND (
+                        r.visibility = 'public'
+                        OR (
+                            r.visibility = 'private'
+                            AND r.owner_id IS NOT NULL
+                            AND a.owner_id IS NOT NULL
+                            AND (
+                                r.owner_id = a.owner_id
+                                OR a.owner_id = ANY(r.shared_with)
+                                OR (
+                                    r.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                                    AND a.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
       )
       AND NOT EXISTS (
           SELECT 1 FROM agent_task_queue active
@@ -1762,9 +1800,9 @@ RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, c
 `
 
 type ClaimAgentTaskParams struct {
+	RuntimeID                 pgtype.UUID `json:"runtime_id"`
 	PrepareLeaseSecs          float64     `json:"prepare_lease_secs"`
 	AgentID                   pgtype.UUID `json:"agent_id"`
-	RuntimeID                 pgtype.UUID `json:"runtime_id"`
 	IgnoreCodexModelRejection bool        `json:"ignore_codex_model_rejection"`
 	RuntimeStaleSecs          float64     `json:"runtime_stale_secs"`
 }
@@ -1782,9 +1820,9 @@ type ClaimAgentTaskParams struct {
 // whose completion lookup would race over "most recent issue by this agent".
 func (q *Queries) ClaimAgentTask(ctx context.Context, arg ClaimAgentTaskParams) (AgentTaskQueue, error) {
 	row := q.db.QueryRow(ctx, claimAgentTask,
+		arg.RuntimeID,
 		arg.PrepareLeaseSecs,
 		arg.AgentID,
-		arg.RuntimeID,
 		arg.IgnoreCodexModelRejection,
 		arg.RuntimeStaleSecs,
 	)
@@ -1950,7 +1988,7 @@ func (q *Queries) ClaimChatFinalizeDeferred(ctx context.Context, id pgtype.UUID)
 const clearAgentComposioToolkitAllowlist = `-- name: ClearAgentComposioToolkitAllowlist :one
 UPDATE agent SET composio_toolkit_allowlist = NULL, updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 // Explicit NULL-clear for composio_toolkit_allowlist. The COALESCE-based
@@ -1997,6 +2035,7 @@ func (q *Queries) ClearAgentComposioToolkitAllowlist(ctx context.Context, id pgt
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -2004,7 +2043,7 @@ func (q *Queries) ClearAgentComposioToolkitAllowlist(ctx context.Context, id pgt
 const clearAgentMcpConfig = `-- name: ClearAgentMcpConfig :one
 UPDATE agent SET mcp_config = NULL, mcp_config_sealed = NULL, updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 func (q *Queries) ClearAgentMcpConfig(ctx context.Context, id pgtype.UUID) (Agent, error) {
@@ -2045,6 +2084,7 @@ func (q *Queries) ClearAgentMcpConfig(ctx context.Context, id pgtype.UUID) (Agen
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -2052,7 +2092,7 @@ func (q *Queries) ClearAgentMcpConfig(ctx context.Context, id pgtype.UUID) (Agen
 const clearAgentServiceTier = `-- name: ClearAgentServiceTier :one
 UPDATE agent SET service_tier = NULL, updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 // Explicit NULL-clear for service_tier. COALESCE-based UpdateAgent cannot
@@ -2095,6 +2135,7 @@ func (q *Queries) ClearAgentServiceTier(ctx context.Context, id pgtype.UUID) (Ag
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -2102,7 +2143,7 @@ func (q *Queries) ClearAgentServiceTier(ctx context.Context, id pgtype.UUID) (Ag
 const clearAgentThinkingLevel = `-- name: ClearAgentThinkingLevel :one
 UPDATE agent SET thinking_level = NULL, updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 // Explicit NULL-clear for thinking_level. COALESCE-based UpdateAgent cannot
@@ -2146,6 +2187,7 @@ func (q *Queries) ClearAgentThinkingLevel(ctx context.Context, id pgtype.UUID) (
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -2307,21 +2349,21 @@ func (q *Queries) CountRunningTasks(ctx context.Context, agentID pgtype.UUID) (i
 const createAgent = `-- name: CreateAgent :one
 INSERT INTO agent (
     workspace_id, name, description, avatar_url, runtime_mode,
-    runtime_config, runtime_id, visibility, max_concurrent_tasks, owner_id,
+    runtime_config, runtime_id, runtime_selector, visibility, max_concurrent_tasks, owner_id,
     instructions, custom_env, custom_args, mcp_config, model, thinking_level,
     service_tier, conversation_starters,
     composio_toolkit_allowlist, permission_mode,
     custom_env_sealed, custom_args_sealed, mcp_config_sealed
 ) VALUES (
     $1, $2, $3, $4, $5,
-    $6, $7, $8, $9, $10,
+    $6, $7, $18::jsonb, $8, $9, $10,
     $11, $12, $13, $14, $15, $16,
-    $17, COALESCE($18::jsonb, '[]'::jsonb),
-    $19::text[],
-    COALESCE($20, 'private'),
-    $21::bytea, $22::bytea, $23::bytea
+    $17, COALESCE($19::jsonb, '[]'::jsonb),
+    $20::text[],
+    COALESCE($21, 'private'),
+    $22::bytea, $23::bytea, $24::bytea
 )
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type CreateAgentParams struct {
@@ -2342,6 +2384,7 @@ type CreateAgentParams struct {
 	Model                    pgtype.Text `json:"model"`
 	ThinkingLevel            pgtype.Text `json:"thinking_level"`
 	ServiceTier              pgtype.Text `json:"service_tier"`
+	RuntimeSelector          []byte      `json:"runtime_selector"`
 	ConversationStarters     []byte      `json:"conversation_starters"`
 	ComposioToolkitAllowlist []string    `json:"composio_toolkit_allowlist"`
 	PermissionMode           interface{} `json:"permission_mode"`
@@ -2369,6 +2412,7 @@ func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent
 		arg.Model,
 		arg.ThinkingLevel,
 		arg.ServiceTier,
+		arg.RuntimeSelector,
 		arg.ConversationStarters,
 		arg.ComposioToolkitAllowlist,
 		arg.PermissionMode,
@@ -2412,6 +2456,7 @@ func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -2426,7 +2471,7 @@ INSERT INTO agent (
     'private', 'private', 1, $5, $6,
     '{}'::jsonb, '[]'::jsonb, $7, 'system', $8
 )
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type CreateAgentBuilderParams struct {
@@ -2491,6 +2536,7 @@ func (q *Queries) CreateAgentBuilder(ctx context.Context, arg CreateAgentBuilder
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -3181,18 +3227,28 @@ INSERT INTO agent_task_queue (
 )
 SELECT
     COALESCE($2::uuid, p.agent_id),
-    COALESCE($3::uuid,
-             CASE WHEN NOT COALESCE($4::boolean, false) THEN a.runtime_id END,
-             p.runtime_id),
+    CASE
+        WHEN $3::uuid IS NOT NULL THEN $3::uuid
+        WHEN NOT COALESCE($4::boolean, false)
+             AND NOT COALESCE($5::boolean, false)
+             AND $6::text IS NULL
+             AND a.runtime_id IS NULL
+             AND a.runtime_selector IS NOT NULL
+        THEN NULL
+        ELSE COALESCE(
+            CASE WHEN NOT COALESCE($4::boolean, false) THEN a.runtime_id END,
+            p.runtime_id
+        )
+    END,
     p.issue_id, p.chat_session_id, p.autopilot_run_id,
     p.doc_id, p.doc_thread_id, p.doc_comment_id,
-    CASE WHEN $5::timestamptz IS NOT NULL THEN 'deferred' ELSE 'queued' END,
+    CASE WHEN $7::timestamptz IS NOT NULL THEN 'deferred' ELSE 'queued' END,
     CASE WHEN p.chat_session_id IS NOT NULL THEN GREATEST(p.priority, 3) ELSE p.priority END,
     p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary,
-    CASE WHEN COALESCE($6::boolean, false)
+    CASE WHEN COALESCE($5::boolean, false)
          THEN COALESCE(p.context, '{}'::jsonb) || jsonb_build_object('same_session_retry', jsonb_build_object(
              'runtime_id', p.runtime_id, 'session_id', p.session_id))
-         WHEN $7::text IS NULL THEN p.context
+         WHEN $6::text IS NULL THEN p.context
          ELSE COALESCE(p.context, '{}'::jsonb) || jsonb_build_object('cursor_recovery', jsonb_build_object(
              'runtime_id', p.runtime_id, 'session_id', p.session_id))
     END,
@@ -3216,7 +3272,7 @@ SELECT
     $10,
     p.originator_source, p.delegated_from_task_id, p.rule_version_id,
     p.trigger_evidence_kind, p.trigger_evidence_ref_id, p.id,
-    p.chat_input_task_id, $5,
+    p.chat_input_task_id, $7,
     p.channel_context_revision,
     -- Carried for a wakeup's prompt and a workflow handoff's brief (MUL-7420);
     -- rows from before workflow_step existed may hold a retired assignment note.
@@ -3230,10 +3286,10 @@ LEFT JOIN agent a ON a.id = p.agent_id
 WHERE p.id = $1
   -- A Cursor recovery is safe only on the parent session and runtime.
   -- The agent enqueue lock serializes this insert with runtime rebinding.
-  AND ($7::text IS NULL OR (
+  AND ($6::text IS NULL OR (
       p.status = 'failed'
       AND p.failure_reason = 'agent_error.provider_network'
-      AND p.session_id = $7::text
+      AND p.session_id = $6::text
       AND p.runtime_id = $12::uuid
       AND COALESCE(jsonb_typeof(p.context), 'object') = 'object'
       AND p.retired_session_id IS DISTINCT FROM p.session_id
@@ -3241,7 +3297,7 @@ WHERE p.id = $1
   ))
   -- Require support in the original runtime's registration at insert time. A
   -- deferred retry cannot rely on a future upgrade. Claims check the live daemon.
-  AND (NOT COALESCE($6::boolean, false) OR (
+  AND (NOT COALESCE($5::boolean, false) OR (
       p.status = 'failed'
       AND NULLIF(btrim(p.session_id), '') IS NOT NULL
       AND NOT p.session_rollout_missing
@@ -3274,9 +3330,9 @@ type CreateRetryTaskParams struct {
 	TargetAgentID           pgtype.UUID        `json:"target_agent_id"`
 	TargetRuntimeID         pgtype.UUID        `json:"target_runtime_id"`
 	UnstartedHandoff        pgtype.Bool        `json:"unstarted_handoff"`
-	FireAt                  pgtype.Timestamptz `json:"fire_at"`
 	RequireSameSession      pgtype.Bool        `json:"require_same_session"`
 	RequiredResumeSessionID pgtype.Text        `json:"required_resume_session_id"`
+	FireAt                  pgtype.Timestamptz `json:"fire_at"`
 	MaxAttempts             pgtype.Int4        `json:"max_attempts"`
 	RuntimeMcpOverlay       []byte             `json:"runtime_mcp_overlay"`
 	RuntimeConnectedApps    []byte             `json:"runtime_connected_apps"`
@@ -3319,9 +3375,9 @@ func (q *Queries) CreateRetryTask(ctx context.Context, arg CreateRetryTaskParams
 		arg.TargetAgentID,
 		arg.TargetRuntimeID,
 		arg.UnstartedHandoff,
-		arg.FireAt,
 		arg.RequireSameSession,
 		arg.RequiredResumeSessionID,
+		arg.FireAt,
 		arg.MaxAttempts,
 		arg.RuntimeMcpOverlay,
 		arg.RuntimeConnectedApps,
@@ -3412,7 +3468,7 @@ INSERT INTO agent (
     $6, $7, $8, $9, $10,
     $11, '', '{}'::jsonb, '[]'::jsonb, 'user', $12
 )
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type CreateSystemUserAgentParams struct {
@@ -3493,6 +3549,7 @@ func (q *Queries) CreateSystemUserAgent(ctx context.Context, arg CreateSystemUse
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -4390,7 +4447,7 @@ func (q *Queries) FailUndeliveredDispatchedTasks(ctx context.Context, arg FailUn
 }
 
 const getAgent = `-- name: GetAgent :one
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE id = $1
 `
 
@@ -4432,12 +4489,13 @@ func (q *Queries) GetAgent(ctx context.Context, id pgtype.UUID) (Agent, error) {
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
 
 const getAgentBySystemKey = `-- name: GetAgentBySystemKey :one
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE workspace_id = $1 AND system_key = $2
 ORDER BY (archived_at IS NOT NULL) ASC, created_at ASC, id ASC
 LIMIT 1
@@ -4493,12 +4551,13 @@ func (q *Queries) GetAgentBySystemKey(ctx context.Context, arg GetAgentBySystemK
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
 
 const getAgentForClaimUpdate = `-- name: GetAgentForClaimUpdate :one
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE id = $1
 FOR UPDATE
 `
@@ -4541,12 +4600,13 @@ func (q *Queries) GetAgentForClaimUpdate(ctx context.Context, id pgtype.UUID) (A
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
 
 const getAgentForUpdate = `-- name: GetAgentForUpdate :one
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE id = $1
 FOR UPDATE
 `
@@ -4591,12 +4651,13 @@ func (q *Queries) GetAgentForUpdate(ctx context.Context, id pgtype.UUID) (Agent,
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
 
 const getAgentInWorkspace = `-- name: GetAgentInWorkspace :one
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE id = $1 AND workspace_id = $2 AND kind = 'user'
 `
 
@@ -4643,6 +4704,7 @@ func (q *Queries) GetAgentInWorkspace(ctx context.Context, arg GetAgentInWorkspa
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -5731,7 +5793,7 @@ func (q *Queries) LinkTaskToIssue(ctx context.Context, arg LinkTaskToIssueParams
 }
 
 const listActiveAgentsByRuntime = `-- name: ListActiveAgentsByRuntime :many
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE runtime_id = $1 AND archived_at IS NULL AND kind = 'user'
 ORDER BY name ASC
 `
@@ -5786,6 +5848,7 @@ func (q *Queries) ListActiveAgentsByRuntime(ctx context.Context, runtimeID pgtyp
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -5798,7 +5861,7 @@ func (q *Queries) ListActiveAgentsByRuntime(ctx context.Context, runtimeID pgtyp
 }
 
 const listActiveAgentsByRuntimeForUpdate = `-- name: ListActiveAgentsByRuntimeForUpdate :many
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE runtime_id = $1 AND archived_at IS NULL AND kind = 'user'
 ORDER BY name ASC
 FOR UPDATE
@@ -5855,6 +5918,7 @@ func (q *Queries) ListActiveAgentsByRuntimeForUpdate(ctx context.Context, runtim
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -6182,7 +6246,7 @@ func (q *Queries) ListAgentTasks(ctx context.Context, arg ListAgentTasksParams) 
 }
 
 const listAgents = `-- name: ListAgents :many
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE workspace_id = $1 AND archived_at IS NULL AND kind = 'user'
 ORDER BY created_at ASC
 `
@@ -6231,6 +6295,7 @@ func (q *Queries) ListAgents(ctx context.Context, workspaceID pgtype.UUID) ([]Ag
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -6243,7 +6308,7 @@ func (q *Queries) ListAgents(ctx context.Context, workspaceID pgtype.UUID) ([]Ag
 }
 
 const listAllAgents = `-- name: ListAllAgents :many
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE workspace_id = $1 AND kind = 'user'
 ORDER BY created_at ASC
 `
@@ -6292,6 +6357,7 @@ func (q *Queries) ListAllAgents(ctx context.Context, workspaceID pgtype.UUID) ([
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -6304,7 +6370,7 @@ func (q *Queries) ListAllAgents(ctx context.Context, workspaceID pgtype.UUID) ([
 }
 
 const listAllAgentsAnyKind = `-- name: ListAllAgentsAnyKind :many
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE workspace_id = $1
 ORDER BY created_at ASC
 `
@@ -6363,6 +6429,7 @@ func (q *Queries) ListAllAgentsAnyKind(ctx context.Context, workspaceID pgtype.U
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -6480,7 +6547,7 @@ func (q *Queries) ListChatFinalizeDeferredExpired(ctx context.Context, arg ListC
 }
 
 const listNonOwnerAgentsByRuntime = `-- name: ListNonOwnerAgentsByRuntime :many
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE runtime_id = $1
   AND owner_id IS DISTINCT FROM $2
   AND NOT COALESCE(owner_id = ANY($3::uuid[]), false)
@@ -6540,6 +6607,7 @@ func (q *Queries) ListNonOwnerAgentsByRuntime(ctx context.Context, arg ListNonOw
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -6552,7 +6620,7 @@ func (q *Queries) ListNonOwnerAgentsByRuntime(ctx context.Context, arg ListNonOw
 }
 
 const listNonOwnerAgentsByRuntimeForUpdate = `-- name: ListNonOwnerAgentsByRuntimeForUpdate :many
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE runtime_id = $1
   AND owner_id IS DISTINCT FROM $2
   AND NOT COALESCE(owner_id = ANY($3::uuid[]), false)
@@ -6612,6 +6680,7 @@ func (q *Queries) ListNonOwnerAgentsByRuntimeForUpdate(ctx context.Context, arg 
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -6945,9 +7014,43 @@ func (q *Queries) ListPendingDelegatedFailureRecoveries(ctx context.Context, max
 }
 
 const listPendingTasksByRuntime = `-- name: ListPendingTasksByRuntime :many
-SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id, transcript_purged_at, transcript_purged_by, first_dispatched_at, autopilot_overload_without_output FROM agent_task_queue
-WHERE runtime_id = $1 AND status IN ('queued', 'dispatched')
-ORDER BY priority DESC, created_at ASC
+SELECT atq.id, atq.agent_id, atq.issue_id, atq.status, atq.priority, atq.dispatched_at, atq.started_at, atq.completed_at, atq.result, atq.error, atq.created_at, atq.context, atq.runtime_id, atq.session_id, atq.work_dir, atq.trigger_comment_id, atq.chat_session_id, atq.autopilot_run_id, atq.attempt, atq.max_attempts, atq.parent_task_id, atq.failure_reason, atq.trigger_summary, atq.force_fresh_session, atq.is_leader_task, atq.wait_reason, atq.initiator_user_id, atq.handoff_note, atq.prepare_lease_expires_at, atq.squad_id, atq.runtime_mcp_overlay, atq.escalation_for_task_id, atq.fire_at, atq.originator_user_id, atq.runtime_connected_apps, atq.coalesced_comment_ids, atq.delivered_comment_ids, atq.chat_input_task_id, atq.chat_finalize_deferred_at, atq.originator_source, atq.delegated_from_task_id, atq.retry_of_task_id, atq.rerun_of_task_id, atq.rule_version_id, atq.trigger_evidence_kind, atq.trigger_evidence_ref_id, atq.accountable_user_id, atq.session_rollout_missing, atq.retired_session_id, atq.quick_actions_disabled, atq.regenerate_quick_actions_for, atq.branch_name, atq.durable_work_dir, atq.channel_context_revision, atq.comment_thread_id, atq.cancelled_by_type, atq.cancelled_by_id, atq.cancelled_by_name, atq.issue_snapshot, atq.workflow_step, atq.usage_squad_id, atq.doc_id, atq.doc_thread_id, atq.doc_comment_id, atq.transcript_purged_at, atq.transcript_purged_by, atq.first_dispatched_at, atq.autopilot_overload_without_output FROM agent_task_queue atq
+WHERE (
+    atq.runtime_id = $1 AND atq.status IN ('queued', 'dispatched')
+) OR (
+    atq.runtime_id IS NULL
+    AND atq.status = 'queued'
+    AND EXISTS (
+        SELECT 1
+        FROM agent a
+        JOIN agent_runtime r ON r.id = $1
+        WHERE a.id = atq.agent_id
+          AND a.runtime_id IS NULL
+          AND a.runtime_selector IS NOT NULL
+          AND a.workspace_id = r.workspace_id
+          AND a.archived_at IS NULL
+          AND r.provider = (a.runtime_selector->>'provider')
+          AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+          AND COALESCE((r.headroom->>'admitting')::boolean, true)
+          AND (
+              r.visibility = 'public'
+              OR (
+                  r.visibility = 'private'
+                  AND r.owner_id IS NOT NULL
+                  AND a.owner_id IS NOT NULL
+                  AND (
+                      r.owner_id = a.owner_id
+                      OR a.owner_id = ANY(r.shared_with)
+                      OR (
+                          r.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                          AND a.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                      )
+                  )
+              )
+          )
+    )
+)
+ORDER BY atq.priority DESC, atq.created_at ASC
 `
 
 func (q *Queries) ListPendingTasksByRuntime(ctx context.Context, runtimeID pgtype.UUID) ([]AgentTaskQueue, error) {
@@ -7041,19 +7144,50 @@ func (q *Queries) ListPendingTasksByRuntime(ctx context.Context, runtimeID pgtyp
 
 const listQueuedClaimCandidatesByRuntime = `-- name: ListQueuedClaimCandidatesByRuntime :many
 SELECT atq.id, atq.agent_id, atq.issue_id, atq.status, atq.priority, atq.dispatched_at, atq.started_at, atq.completed_at, atq.result, atq.error, atq.created_at, atq.context, atq.runtime_id, atq.session_id, atq.work_dir, atq.trigger_comment_id, atq.chat_session_id, atq.autopilot_run_id, atq.attempt, atq.max_attempts, atq.parent_task_id, atq.failure_reason, atq.trigger_summary, atq.force_fresh_session, atq.is_leader_task, atq.wait_reason, atq.initiator_user_id, atq.handoff_note, atq.prepare_lease_expires_at, atq.squad_id, atq.runtime_mcp_overlay, atq.escalation_for_task_id, atq.fire_at, atq.originator_user_id, atq.runtime_connected_apps, atq.coalesced_comment_ids, atq.delivered_comment_ids, atq.chat_input_task_id, atq.chat_finalize_deferred_at, atq.originator_source, atq.delegated_from_task_id, atq.retry_of_task_id, atq.rerun_of_task_id, atq.rule_version_id, atq.trigger_evidence_kind, atq.trigger_evidence_ref_id, atq.accountable_user_id, atq.session_rollout_missing, atq.retired_session_id, atq.quick_actions_disabled, atq.regenerate_quick_actions_for, atq.branch_name, atq.durable_work_dir, atq.channel_context_revision, atq.comment_thread_id, atq.cancelled_by_type, atq.cancelled_by_id, atq.cancelled_by_name, atq.issue_snapshot, atq.workflow_step, atq.usage_squad_id, atq.doc_id, atq.doc_thread_id, atq.doc_comment_id, atq.transcript_purged_at, atq.transcript_purged_by, atq.first_dispatched_at, atq.autopilot_overload_without_output FROM agent_task_queue atq
-WHERE atq.runtime_id = $1
+WHERE (atq.runtime_id = $1 OR atq.runtime_id IS NULL)
   AND atq.status = 'queued'
-      AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
+  AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
   AND EXISTS (
       -- Keep this authorization fence in sync with ClaimAgentTask.
       SELECT 1
       FROM agent a
-      JOIN agent_runtime r ON r.id = atq.runtime_id
+      JOIN agent_runtime r ON r.id = $1
       WHERE a.id = atq.agent_id
-        AND a.runtime_id = atq.runtime_id
         AND (
-            r.visibility = 'public'
-            OR r.visibility = 'private'
+            (
+                atq.runtime_id = r.id
+                AND a.runtime_id = r.id
+                AND (
+                    r.visibility = 'public'
+                    OR r.visibility = 'private'
+                )
+            )
+            OR (
+                atq.runtime_id IS NULL
+                AND a.runtime_id IS NULL
+                AND a.runtime_selector IS NOT NULL
+                AND a.workspace_id = r.workspace_id
+                AND a.archived_at IS NULL
+                AND r.provider = (a.runtime_selector->>'provider')
+                AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+                AND COALESCE((r.headroom->>'admitting')::boolean, true)
+                AND (
+                    r.visibility = 'public'
+                    OR (
+                        r.visibility = 'private'
+                        AND r.owner_id IS NOT NULL
+                        AND a.owner_id IS NOT NULL
+                        AND (
+                            r.owner_id = a.owner_id
+                            OR a.owner_id = ANY(r.shared_with)
+                            OR (
+                                r.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                                AND a.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                            )
+                        )
+                    )
+                )
+            )
         )
   )
 ORDER BY atq.priority DESC, atq.created_at ASC
@@ -7066,7 +7200,8 @@ ORDER BY atq.priority DESC, atq.created_at ASC
 // the result with rows that always lose the per-(issue, agent) race in
 // ClaimAgentTask, wasting CPU and a SELECT every poll cycle when the
 // runtime is busy on a long-running task. Backed by the partial index
-// idx_agent_task_queue_claim_candidates so the warm path is cheap.
+// idx_agent_task_queue_claim_candidates (and idx_agent_task_queue_pooled_queued
+// for pooled rows) so the warm path is cheap.
 func (q *Queries) ListQueuedClaimCandidatesByRuntime(ctx context.Context, runtimeID pgtype.UUID) ([]AgentTaskQueue, error) {
 	rows, err := q.db.Query(ctx, listQueuedClaimCandidatesByRuntime, runtimeID)
 	if err != nil {
@@ -7157,113 +7292,100 @@ func (q *Queries) ListQueuedClaimCandidatesByRuntime(ctx context.Context, runtim
 }
 
 const listQueuedClaimCandidatesByRuntimes = `-- name: ListQueuedClaimCandidatesByRuntimes :many
-SELECT atq.id, atq.agent_id, atq.issue_id, atq.status, atq.priority, atq.dispatched_at, atq.started_at, atq.completed_at, atq.result, atq.error, atq.created_at, atq.context, atq.runtime_id, atq.session_id, atq.work_dir, atq.trigger_comment_id, atq.chat_session_id, atq.autopilot_run_id, atq.attempt, atq.max_attempts, atq.parent_task_id, atq.failure_reason, atq.trigger_summary, atq.force_fresh_session, atq.is_leader_task, atq.wait_reason, atq.initiator_user_id, atq.handoff_note, atq.prepare_lease_expires_at, atq.squad_id, atq.runtime_mcp_overlay, atq.escalation_for_task_id, atq.fire_at, atq.originator_user_id, atq.runtime_connected_apps, atq.coalesced_comment_ids, atq.delivered_comment_ids, atq.chat_input_task_id, atq.chat_finalize_deferred_at, atq.originator_source, atq.delegated_from_task_id, atq.retry_of_task_id, atq.rerun_of_task_id, atq.rule_version_id, atq.trigger_evidence_kind, atq.trigger_evidence_ref_id, atq.accountable_user_id, atq.session_rollout_missing, atq.retired_session_id, atq.quick_actions_disabled, atq.regenerate_quick_actions_for, atq.branch_name, atq.durable_work_dir, atq.channel_context_revision, atq.comment_thread_id, atq.cancelled_by_type, atq.cancelled_by_id, atq.cancelled_by_name, atq.issue_snapshot, atq.workflow_step, atq.usage_squad_id, atq.doc_id, atq.doc_thread_id, atq.doc_comment_id, atq.transcript_purged_at, atq.transcript_purged_by, atq.first_dispatched_at, atq.autopilot_overload_without_output FROM agent_task_queue atq
-WHERE atq.runtime_id = ANY($1::uuid[])
-  AND atq.status = 'queued'
+WITH matched AS (
+    SELECT DISTINCT ON (atq.id)
+        atq.id,
+        atq.agent_id,
+        r.id AS runtime_id,
+        atq.priority,
+        atq.created_at
+    FROM agent_task_queue atq
+    JOIN agent a ON a.id = atq.agent_id
+    JOIN agent_runtime r ON r.id = ANY($1::uuid[])
+    WHERE atq.status = 'queued'
+      AND (atq.runtime_id = r.id OR atq.runtime_id IS NULL)
       AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
-  AND EXISTS (
-      -- Keep this authorization fence in sync with ClaimAgentTask.
-      SELECT 1
-      FROM agent a
-      JOIN agent_runtime r ON r.id = atq.runtime_id
-      WHERE a.id = atq.agent_id
-        AND a.runtime_id = atq.runtime_id
-        AND (
-            r.visibility = 'public'
-            OR r.visibility = 'private'
-        )
-  )
-ORDER BY atq.priority DESC, atq.created_at ASC
+      AND (
+          -- Keep this authorization fence in sync with ClaimAgentTask.
+          (
+              atq.runtime_id = r.id
+              AND a.runtime_id = r.id
+              AND (
+                  r.visibility = 'public'
+                  OR r.visibility = 'private'
+              )
+          )
+          OR (
+              atq.runtime_id IS NULL
+              AND a.runtime_id IS NULL
+              AND a.runtime_selector IS NOT NULL
+              AND a.workspace_id = r.workspace_id
+              AND a.archived_at IS NULL
+              AND r.provider = (a.runtime_selector->>'provider')
+              AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+              AND COALESCE((r.headroom->>'admitting')::boolean, true)
+              AND (
+                  r.visibility = 'public'
+                  OR (
+                      r.visibility = 'private'
+                      AND r.owner_id IS NOT NULL
+                      AND a.owner_id IS NOT NULL
+                      AND (
+                          r.owner_id = a.owner_id
+                          OR a.owner_id = ANY(r.shared_with)
+                          OR (
+                              r.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                              AND a.owner_id = ANY(private_runtime_policy_members(r.workspace_id))
+                          )
+                      )
+                  )
+              )
+          )
+      )
+    ORDER BY
+        atq.id,
+        COALESCE(
+            (SELECT MIN(ord)
+             FROM jsonb_array_elements_text(COALESCE(a.runtime_selector->'priority_order', '[]'::jsonb)) WITH ORDINALITY AS p(tag, ord)
+             WHERE r.capabilities @> jsonb_build_array(p.tag)),
+            2147483647
+        ) ASC,
+        r.id ASC
+)
+SELECT id, agent_id, runtime_id, priority, created_at
+FROM matched
+ORDER BY priority DESC, created_at ASC
 `
+
+type ListQueuedClaimCandidatesByRuntimesRow struct {
+	ID        pgtype.UUID        `json:"id"`
+	AgentID   pgtype.UUID        `json:"agent_id"`
+	RuntimeID pgtype.UUID        `json:"runtime_id"`
+	Priority  int32              `json:"priority"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
 
 // Batch variant of ListQueuedClaimCandidatesByRuntime (MUL-4257): returns
 // queued claim candidates across every runtime_id in the input set in ONE round
-// trip, so a daemon can list candidates for all of its runtimes with a single
-// query instead of one per runtime. Ordering matches the singular query
-// (priority, then FIFO) so the batch claim loop keeps the same fairness. The
-// runtime_id filter is served by the partial index
-// idx_agent_task_queue_claim_candidates; the cross-runtime ORDER BY still needs
-// a sort step (each runtime's slice is index-ordered, but merging several
-// runtimes' rows into one priority/FIFO order is not). The per-machine
-// candidate set is small, so this is cheap in practice.
-func (q *Queries) ListQueuedClaimCandidatesByRuntimes(ctx context.Context, runtimeIds []pgtype.UUID) ([]AgentTaskQueue, error) {
+// trip, covering both pinned tasks (atq.runtime_id = r.id) and pooled tasks
+// (atq.runtime_id IS NULL matched against r.provider + r.capabilities).
+// Returns the matched runtime_id (always non-NULL) so ClaimTasksForRuntimes
+// can attribute candidates and claim against the exact winning runtime.
+func (q *Queries) ListQueuedClaimCandidatesByRuntimes(ctx context.Context, runtimeIds []pgtype.UUID) ([]ListQueuedClaimCandidatesByRuntimesRow, error) {
 	rows, err := q.db.Query(ctx, listQueuedClaimCandidatesByRuntimes, runtimeIds)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []AgentTaskQueue{}
+	items := []ListQueuedClaimCandidatesByRuntimesRow{}
 	for rows.Next() {
-		var i AgentTaskQueue
+		var i ListQueuedClaimCandidatesByRuntimesRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.AgentID,
-			&i.IssueID,
-			&i.Status,
-			&i.Priority,
-			&i.DispatchedAt,
-			&i.StartedAt,
-			&i.CompletedAt,
-			&i.Result,
-			&i.Error,
-			&i.CreatedAt,
-			&i.Context,
 			&i.RuntimeID,
-			&i.SessionID,
-			&i.WorkDir,
-			&i.TriggerCommentID,
-			&i.ChatSessionID,
-			&i.AutopilotRunID,
-			&i.Attempt,
-			&i.MaxAttempts,
-			&i.ParentTaskID,
-			&i.FailureReason,
-			&i.TriggerSummary,
-			&i.ForceFreshSession,
-			&i.IsLeaderTask,
-			&i.WaitReason,
-			&i.InitiatorUserID,
-			&i.HandoffNote,
-			&i.PrepareLeaseExpiresAt,
-			&i.SquadID,
-			&i.RuntimeMcpOverlay,
-			&i.EscalationForTaskID,
-			&i.FireAt,
-			&i.OriginatorUserID,
-			&i.RuntimeConnectedApps,
-			&i.CoalescedCommentIds,
-			&i.DeliveredCommentIds,
-			&i.ChatInputTaskID,
-			&i.ChatFinalizeDeferredAt,
-			&i.OriginatorSource,
-			&i.DelegatedFromTaskID,
-			&i.RetryOfTaskID,
-			&i.RerunOfTaskID,
-			&i.RuleVersionID,
-			&i.TriggerEvidenceKind,
-			&i.TriggerEvidenceRefID,
-			&i.AccountableUserID,
-			&i.SessionRolloutMissing,
-			&i.RetiredSessionID,
-			&i.QuickActionsDisabled,
-			&i.RegenerateQuickActionsFor,
-			&i.BranchName,
-			&i.DurableWorkDir,
-			&i.ChannelContextRevision,
-			&i.CommentThreadID,
-			&i.CancelledByType,
-			&i.CancelledByID,
-			&i.CancelledByName,
-			&i.IssueSnapshot,
-			&i.WorkflowStep,
-			&i.UsageSquadID,
-			&i.DocID,
-			&i.DocThreadID,
-			&i.DocCommentID,
-			&i.TranscriptPurgedAt,
-			&i.TranscriptPurgedBy,
-			&i.FirstDispatchedAt,
-			&i.AutopilotOverloadWithoutOutput,
+			&i.Priority,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -7530,7 +7652,7 @@ func (q *Queries) ListUserAgentIDsByRuntime(ctx context.Context, runtimeID pgtyp
 }
 
 const listUserAgentsByRuntimeForUpdate = `-- name: ListUserAgentsByRuntimeForUpdate :many
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE runtime_id = $1 AND kind = 'user'
 ORDER BY id
 FOR UPDATE
@@ -7585,6 +7707,7 @@ func (q *Queries) ListUserAgentsByRuntimeForUpdate(ctx context.Context, runtimeI
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -7917,7 +8040,7 @@ func (q *Queries) ListWorkspaceWorkingAgents(ctx context.Context, arg ListWorksp
 }
 
 const lockAgentForAutopilotAssignment = `-- name: LockAgentForAutopilotAssignment :one
-SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection FROM agent
+SELECT id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector FROM agent
 WHERE id = $1 AND workspace_id = $2 AND kind = 'user'
 FOR SHARE
 `
@@ -7974,6 +8097,7 @@ func (q *Queries) LockAgentForAutopilotAssignment(ctx context.Context, arg LockA
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -8974,15 +9098,29 @@ func (q *Queries) MergeReassignedCommentsIntoQueuedTask(ctx context.Context, arg
 const nextDeferredTaskFireAtForRuntimes = `-- name: NextDeferredTaskFireAtForRuntimes :one
 SELECT MIN(fire_at)::timestamptz
 FROM agent_task_queue t
-WHERE t.runtime_id = ANY($1::uuid[])
+WHERE (t.runtime_id = ANY($1::uuid[]) OR t.runtime_id IS NULL)
   AND t.status = 'deferred'
   AND EXISTS (
     SELECT 1 FROM agent_runtime r
-    WHERE r.id = t.runtime_id
+    JOIN agent a ON a.id = t.agent_id
+    WHERE r.id = ANY($1::uuid[])
       AND r.status = 'online'
-          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
+      AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
       AND COALESCE(r.last_seen_at, r.updated_at) >=
           now() - make_interval(secs => $2::double precision)
+      AND (
+          t.runtime_id = r.id
+          OR (
+              t.runtime_id IS NULL
+              AND a.runtime_id IS NULL
+              AND a.runtime_selector IS NOT NULL
+              AND a.workspace_id = r.workspace_id
+              AND a.archived_at IS NULL
+              AND r.provider = (a.runtime_selector->>'provider')
+              AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+              AND COALESCE((r.headroom->>'admitting')::boolean, true)
+          )
+      )
   )
   AND (
     t.fire_at > now()
@@ -9113,16 +9251,30 @@ WITH due AS (
                ORDER BY t.priority DESC, t.created_at ASC, t.id
            ) AS rn
     FROM agent_task_queue t
-    WHERE t.runtime_id = $1
+    WHERE (t.runtime_id = $1 OR t.runtime_id IS NULL)
       AND t.status = 'deferred'
       AND t.fire_at <= now()
       AND EXISTS (
         SELECT 1 FROM agent_runtime r
-        WHERE r.id = t.runtime_id
+        JOIN agent a ON a.id = t.agent_id
+        WHERE r.id = $1
           AND r.status = 'online'
           AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
           AND COALESCE(r.last_seen_at, r.updated_at) >=
               now() - make_interval(secs => $2::double precision)
+          AND (
+              t.runtime_id = r.id
+              OR (
+                  t.runtime_id IS NULL
+                  AND a.runtime_id IS NULL
+                  AND a.runtime_selector IS NOT NULL
+                  AND a.workspace_id = r.workspace_id
+                  AND a.archived_at IS NULL
+                  AND r.provider = (a.runtime_selector->>'provider')
+                  AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+                  AND COALESCE((r.headroom->>'admitting')::boolean, true)
+              )
+          )
       )
       AND NOT EXISTS (
         SELECT 1 FROM agent_task_queue occupant
@@ -9259,16 +9411,30 @@ WITH due AS (
                ORDER BY t.priority DESC, t.created_at ASC, t.id
            ) AS rn
     FROM agent_task_queue t
-    WHERE t.runtime_id = ANY($1::uuid[])
+    WHERE (t.runtime_id = ANY($1::uuid[]) OR t.runtime_id IS NULL)
       AND t.status = 'deferred'
       AND t.fire_at <= now()
       AND EXISTS (
         SELECT 1 FROM agent_runtime r
-        WHERE r.id = t.runtime_id
+        JOIN agent a ON a.id = t.agent_id
+        WHERE r.id = ANY($1::uuid[])
           AND r.status = 'online'
           AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
           AND COALESCE(r.last_seen_at, r.updated_at) >=
               now() - make_interval(secs => $2::double precision)
+          AND (
+              t.runtime_id = r.id
+              OR (
+                  t.runtime_id IS NULL
+                  AND a.runtime_id IS NULL
+                  AND a.runtime_selector IS NOT NULL
+                  AND a.workspace_id = r.workspace_id
+                  AND a.archived_at IS NULL
+                  AND r.provider = (a.runtime_selector->>'provider')
+                  AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+                  AND COALESCE((r.headroom->>'admitting')::boolean, true)
+              )
+          )
       )
       AND NOT EXISTS (
         SELECT 1 FROM agent_task_queue occupant
@@ -9384,6 +9550,39 @@ func (q *Queries) PromoteDueDeferredTasksForRuntimes(ctx context.Context, arg Pr
 	return items, nil
 }
 
+const reassignPendingAgentTasksToPool = `-- name: ReassignPendingAgentTasksToPool :one
+WITH fence AS MATERIALIZED (
+    SELECT lock_task_owner_rows($1, NULL, NULL) AS ok
+),
+reassigned AS (
+    UPDATE agent_task_queue
+    SET runtime_id = NULL,
+        session_id = CASE WHEN context ? 'same_session_retry' THEN NULL ELSE session_id END
+    WHERE agent_id = $1
+      AND status IN ('queued', 'deferred')
+      AND runtime_id IS NOT NULL
+      AND (SELECT ok FROM fence)
+    RETURNING id
+)
+SELECT
+    (SELECT ok FROM fence) AS fence_ok,
+    (SELECT count(*) FROM reassigned) AS reassigned_tasks
+`
+
+type ReassignPendingAgentTasksToPoolRow struct {
+	FenceOk         bool  `json:"fence_ok"`
+	ReassignedTasks int64 `json:"reassigned_tasks"`
+}
+
+// Releases an agent's queued/deferred tasks back to runtime_id = NULL when the
+// agent switches from a pinned runtime to a capability-matched runtime_selector.
+func (q *Queries) ReassignPendingAgentTasksToPool(ctx context.Context, agentID pgtype.UUID) (ReassignPendingAgentTasksToPoolRow, error) {
+	row := q.db.QueryRow(ctx, reassignPendingAgentTasksToPool, agentID)
+	var i ReassignPendingAgentTasksToPoolRow
+	err := row.Scan(&i.FenceOk, &i.ReassignedTasks)
+	return i, err
+}
+
 const reassignPendingAgentTasksToRuntime = `-- name: ReassignPendingAgentTasksToRuntime :one
 WITH fence AS MATERIALIZED (
     SELECT lock_task_owner_rows($1, NULL, $2) AS ok
@@ -9438,7 +9637,7 @@ SET runtime_id = $1,
     model = $3,
     updated_at = now()
 WHERE id = $4 AND kind = 'system' AND system_key LIKE 'agent_builder:%'
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type RebindAgentBuilderRuntimeParams struct {
@@ -9507,6 +9706,7 @@ func (q *Queries) RebindAgentBuilderRuntime(ctx context.Context, arg RebindAgent
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -10138,7 +10338,7 @@ SET status = desired.status,
     updated_at = now()
 FROM desired
 WHERE a.id = $1 AND a.status IS DISTINCT FROM desired.status
-RETURNING a.id, a.workspace_id, a.name, a.avatar_url, a.runtime_mode, a.runtime_config, a.visibility, a.status, a.max_concurrent_tasks, a.owner_id, a.created_at, a.updated_at, a.description, a.runtime_id, a.instructions, a.archived_at, a.archived_by, a.custom_env, a.custom_args, a.mcp_config, a.model, a.thinking_level, a.composio_toolkit_allowlist, a.permission_mode, a.kind, a.system_key, a.disabled_runtime_skills, a.service_tier, a.conversation_starters, a.custom_env_sealed, a.custom_args_sealed, a.mcp_config_sealed, a.tool_details_visibility, a.codex_model_admission_rejection
+RETURNING a.id, a.workspace_id, a.name, a.avatar_url, a.runtime_mode, a.runtime_config, a.visibility, a.status, a.max_concurrent_tasks, a.owner_id, a.created_at, a.updated_at, a.description, a.runtime_id, a.instructions, a.archived_at, a.archived_by, a.custom_env, a.custom_args, a.mcp_config, a.model, a.thinking_level, a.composio_toolkit_allowlist, a.permission_mode, a.kind, a.system_key, a.disabled_runtime_skills, a.service_tier, a.conversation_starters, a.custom_env_sealed, a.custom_args_sealed, a.mcp_config_sealed, a.tool_details_visibility, a.codex_model_admission_rejection, a.runtime_selector
 `
 
 // Persisted agent.status has no queued/resource-wait bucket. Keep dispatched
@@ -10184,6 +10384,7 @@ func (q *Queries) RefreshAgentStatusFromTasks(ctx context.Context, id pgtype.UUI
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -10263,14 +10464,17 @@ func (q *Queries) RegisterPlannedCommentForActiveTask(ctx context.Context, arg R
 
 const requeueAgentTaskAfterClaimFailure = `-- name: RequeueAgentTaskAfterClaimFailure :one
 WITH enqueue_agent AS MATERIALIZED (
-    SELECT a.id, a.runtime_id FROM agent a
+    SELECT a.id, a.runtime_id, a.runtime_selector FROM agent a
     WHERE a.id = (SELECT agent_id FROM agent_task_queue WHERE id = $1)
       AND lock_task_owner_rows(a.id, NULL, NULL)
     FOR KEY SHARE OF a
 )
 UPDATE agent_task_queue AS task
 SET status = 'queued',
-    runtime_id = COALESCE(enqueue_agent.runtime_id, task.runtime_id),
+    runtime_id = CASE
+        WHEN enqueue_agent.runtime_id IS NULL AND enqueue_agent.runtime_selector IS NOT NULL THEN NULL
+        ELSE COALESCE(enqueue_agent.runtime_id, task.runtime_id)
+    END,
     dispatched_at = NULL,
     first_dispatched_at = NULL,
     prepare_lease_expires_at = NULL,
@@ -10282,7 +10486,14 @@ WHERE task.id = $1
   AND task.status = 'dispatched'
   AND task.started_at IS NULL
   AND task.dispatched_at = $3
-  AND lock_task_owner_rows(task.agent_id, task.issue_id, COALESCE(enqueue_agent.runtime_id, task.runtime_id))
+  AND lock_task_owner_rows(
+      task.agent_id,
+      task.issue_id,
+      CASE
+          WHEN enqueue_agent.runtime_id IS NULL AND enqueue_agent.runtime_selector IS NOT NULL THEN NULL
+          ELSE COALESCE(enqueue_agent.runtime_id, task.runtime_id)
+      END
+  )
 RETURNING task.id, task.agent_id, task.issue_id, task.status, task.priority, task.dispatched_at, task.started_at, task.completed_at, task.result, task.error, task.created_at, task.context, task.runtime_id, task.session_id, task.work_dir, task.trigger_comment_id, task.chat_session_id, task.autopilot_run_id, task.attempt, task.max_attempts, task.parent_task_id, task.failure_reason, task.trigger_summary, task.force_fresh_session, task.is_leader_task, task.wait_reason, task.initiator_user_id, task.handoff_note, task.prepare_lease_expires_at, task.squad_id, task.runtime_mcp_overlay, task.escalation_for_task_id, task.fire_at, task.originator_user_id, task.runtime_connected_apps, task.coalesced_comment_ids, task.delivered_comment_ids, task.chat_input_task_id, task.chat_finalize_deferred_at, task.originator_source, task.delegated_from_task_id, task.retry_of_task_id, task.rerun_of_task_id, task.rule_version_id, task.trigger_evidence_kind, task.trigger_evidence_ref_id, task.accountable_user_id, task.session_rollout_missing, task.retired_session_id, task.quick_actions_disabled, task.regenerate_quick_actions_for, task.branch_name, task.durable_work_dir, task.channel_context_revision, task.comment_thread_id, task.cancelled_by_type, task.cancelled_by_id, task.cancelled_by_name, task.issue_snapshot, task.workflow_step, task.usage_squad_id, task.doc_id, task.doc_thread_id, task.doc_comment_id, task.transcript_purged_at, task.transcript_purged_by, task.first_dispatched_at, task.autopilot_overload_without_output
 `
 
@@ -10501,7 +10712,7 @@ func (q *Queries) RequeueSameSessionRecoveryForDiscovery(ctx context.Context, ar
 const restoreAgent = `-- name: RestoreAgent :one
 UPDATE agent SET archived_at = NULL, archived_by = NULL, updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 func (q *Queries) RestoreAgent(ctx context.Context, id pgtype.UUID) (Agent, error) {
@@ -10542,6 +10753,7 @@ func (q *Queries) RestoreAgent(ctx context.Context, id pgtype.UUID) (Agent, erro
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -10876,7 +11088,7 @@ UPDATE agent
 SET owner_id = $1, updated_at = now()
 WHERE workspace_id = $2 AND owner_id = $3
   AND kind = 'user' AND system_key IS NOT NULL AND system_key <> ''
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type TransferProductAgentsOwnerParams struct {
@@ -10934,6 +11146,7 @@ func (q *Queries) TransferProductAgentsOwner(ctx context.Context, arg TransferPr
 			&i.McpConfigSealed,
 			&i.ToolDetailsVisibility,
 			&i.CodexModelAdmissionRejection,
+			&i.RuntimeSelector,
 		); err != nil {
 			return nil, err
 		}
@@ -10952,33 +11165,40 @@ UPDATE agent SET
     avatar_url = COALESCE($4, avatar_url),
     runtime_config = COALESCE($5, runtime_config),
     runtime_mode = COALESCE($6, runtime_mode),
-    runtime_id = COALESCE($7, runtime_id),
-    visibility = COALESCE($8, visibility),
-    permission_mode = COALESCE($9, permission_mode),
-    status = COALESCE($10, status),
-    max_concurrent_tasks = COALESCE($11, max_concurrent_tasks),
-    instructions = COALESCE($12, instructions),
+    runtime_id = CASE
+        WHEN COALESCE($7::bool, FALSE) THEN NULL
+        ELSE COALESCE($8, runtime_id)
+    END,
+    runtime_selector = CASE
+        WHEN COALESCE($9::bool, FALSE) THEN $10::jsonb
+        ELSE runtime_selector
+    END,
+    visibility = COALESCE($11, visibility),
+    permission_mode = COALESCE($12, permission_mode),
+    status = COALESCE($13, status),
+    max_concurrent_tasks = COALESCE($14, max_concurrent_tasks),
+    instructions = COALESCE($15, instructions),
     -- custom_env is written only by UpdateAgentCustomEnv, as a sealed pair.
-    custom_args = COALESCE($13, custom_args),
+    custom_args = COALESCE($16, custom_args),
     -- A custom_args write always replaces the sealed sibling too (NULL when
     -- the write is plaintext), so an older sealed value cannot outrank it.
-    custom_args_sealed = CASE WHEN $13::jsonb IS NULL THEN custom_args_sealed
-                              ELSE $14::bytea END,
+    custom_args_sealed = CASE WHEN $16::jsonb IS NULL THEN custom_args_sealed
+                              ELSE $17::bytea END,
     -- mcp_config is written as a pair when set_mcp_config is true: a sealed
     -- write stores NULL plaintext, which COALESCE could not express.
-    mcp_config = CASE WHEN $15::bool THEN $16::jsonb
+    mcp_config = CASE WHEN $18::bool THEN $19::jsonb
                       ELSE mcp_config END,
-    mcp_config_sealed = CASE WHEN $15::bool THEN $17::bytea
+    mcp_config_sealed = CASE WHEN $18::bool THEN $20::bytea
                              ELSE mcp_config_sealed END,
-    model = COALESCE($18, model),
-    thinking_level = COALESCE($19, thinking_level),
-    service_tier = COALESCE($20, service_tier),
-    conversation_starters = COALESCE($21, conversation_starters),
-    composio_toolkit_allowlist = COALESCE($22::text[], composio_toolkit_allowlist),
-    tool_details_visibility = COALESCE($23, tool_details_visibility),
+    model = COALESCE($21, model),
+    thinking_level = COALESCE($22, thinking_level),
+    service_tier = COALESCE($23, service_tier),
+    conversation_starters = COALESCE($24, conversation_starters),
+    composio_toolkit_allowlist = COALESCE($25::text[], composio_toolkit_allowlist),
+    tool_details_visibility = COALESCE($26, tool_details_visibility),
     updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type UpdateAgentParams struct {
@@ -10988,7 +11208,10 @@ type UpdateAgentParams struct {
 	AvatarUrl                pgtype.Text `json:"avatar_url"`
 	RuntimeConfig            []byte      `json:"runtime_config"`
 	RuntimeMode              pgtype.Text `json:"runtime_mode"`
+	ClearRuntimeID           pgtype.Bool `json:"clear_runtime_id"`
 	RuntimeID                pgtype.UUID `json:"runtime_id"`
+	SetRuntimeSelector       pgtype.Bool `json:"set_runtime_selector"`
+	RuntimeSelector          []byte      `json:"runtime_selector"`
 	Visibility               pgtype.Text `json:"visibility"`
 	PermissionMode           pgtype.Text `json:"permission_mode"`
 	Status                   pgtype.Text `json:"status"`
@@ -11021,7 +11244,10 @@ func (q *Queries) UpdateAgent(ctx context.Context, arg UpdateAgentParams) (Agent
 		arg.AvatarUrl,
 		arg.RuntimeConfig,
 		arg.RuntimeMode,
+		arg.ClearRuntimeID,
 		arg.RuntimeID,
+		arg.SetRuntimeSelector,
+		arg.RuntimeSelector,
 		arg.Visibility,
 		arg.PermissionMode,
 		arg.Status,
@@ -11075,6 +11301,7 @@ func (q *Queries) UpdateAgent(ctx context.Context, arg UpdateAgentParams) (Agent
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -11083,7 +11310,7 @@ const updateAgentCustomEnv = `-- name: UpdateAgentCustomEnv :one
 UPDATE agent
 SET custom_env = $2, custom_env_sealed = $3::bytea, updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type UpdateAgentCustomEnvParams struct {
@@ -11135,6 +11362,7 @@ func (q *Queries) UpdateAgentCustomEnv(ctx context.Context, arg UpdateAgentCusto
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }
@@ -11143,7 +11371,7 @@ const updateAgentDisabledRuntimeSkills = `-- name: UpdateAgentDisabledRuntimeSki
 UPDATE agent
 SET disabled_runtime_skills = $2, updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, codex_model_admission_rejection, runtime_selector
 `
 
 type UpdateAgentDisabledRuntimeSkillsParams struct {
@@ -11189,6 +11417,7 @@ func (q *Queries) UpdateAgentDisabledRuntimeSkills(ctx context.Context, arg Upda
 		&i.McpConfigSealed,
 		&i.ToolDetailsVisibility,
 		&i.CodexModelAdmissionRejection,
+		&i.RuntimeSelector,
 	)
 	return i, err
 }

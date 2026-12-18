@@ -67,6 +67,9 @@ type AgentResponse struct {
 	// it with a bound-but-offline runtime (a different user story: reconnect the
 	// machine vs. pick a new one).
 	RuntimeBound bool `json:"runtime_bound"`
+	// RuntimeSelector, when non-nil, targets a capability-matched pool of
+	// runtimes instead of a single pinned RuntimeID.
+	RuntimeSelector *service.RuntimeSelector `json:"runtime_selector,omitempty"`
 	// RuntimeAvailability is the coarse liveness projection for a runtime that
 	// may be hidden from the caller's runtime list. It deliberately carries no
 	// timestamp, device, owner, configuration, or credential fields; clients
@@ -206,11 +209,17 @@ func (h *Handler) agentToResponse(a db.Agent) AgentResponse {
 	// owner-only gate below can decide.
 	composioAllowlist := a.ComposioToolkitAllowlist
 
+	var runtimeSelector *service.RuntimeSelector
+	if sel, ok := service.ParseRuntimeSelector(a.RuntimeSelector); ok {
+		runtimeSelector = &sel
+	}
+
 	return AgentResponse{
 		ID:                       uuidToString(a.ID),
 		WorkspaceID:              uuidToString(a.WorkspaceID),
 		RuntimeID:                uuidToString(a.RuntimeID),
-		RuntimeBound:             a.RuntimeID.Valid,
+		RuntimeBound:             a.RuntimeID.Valid || runtimeSelector != nil,
+		RuntimeSelector:          runtimeSelector,
 		Name:                     a.Name,
 		Description:              a.Description,
 		Instructions:             a.Instructions,
@@ -1486,6 +1495,7 @@ type CreateAgentRequest struct {
 	ConversationStarters []AgentConversationStarter `json:"conversation_starters"`
 	AvatarURL            *string                    `json:"avatar_url"`
 	RuntimeID            string                     `json:"runtime_id"`
+	RuntimeSelector      *service.RuntimeSelector   `json:"runtime_selector,omitempty"`
 	RuntimeConfig        any                        `json:"runtime_config"`
 	CustomEnv            map[string]string          `json:"custom_env"`
 	CustomArgs           []string                   `json:"custom_args"`
@@ -1588,8 +1598,15 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("description must be %d characters or fewer", maxAgentDescriptionLength))
 		return
 	}
-	if req.RuntimeID == "" {
-		writeError(w, http.StatusBadRequest, "runtime_id is required")
+	req.RuntimeID = strings.TrimSpace(req.RuntimeID)
+	hasRuntimeID := req.RuntimeID != ""
+	hasRuntimeSelector := req.RuntimeSelector != nil
+	if !hasRuntimeID && !hasRuntimeSelector {
+		writeError(w, http.StatusBadRequest, "runtime_id or runtime_selector is required")
+		return
+	}
+	if hasRuntimeID && hasRuntimeSelector {
+		writeError(w, http.StatusBadRequest, "specify either runtime_id or runtime_selector, not both")
 		return
 	}
 	conversationStarters, err := normaliseAgentConversationStarters(req.ConversationStarters)
@@ -1605,9 +1622,26 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	runtimeUUID, ok := parseUUIDOrBadRequest(w, req.RuntimeID, "runtime_id")
-	if !ok {
-		return
+	var runtimeUUID pgtype.UUID
+	if hasRuntimeID {
+		runtimeUUID, ok = parseUUIDOrBadRequest(w, req.RuntimeID, "runtime_id")
+		if !ok {
+			return
+		}
+	}
+	var runtimeSelectorBytes []byte
+	var normalizedSelector service.RuntimeSelector
+	if hasRuntimeSelector {
+		normalizedSelector, err = service.NormalizeRuntimeSelector(*req.RuntimeSelector)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		runtimeSelectorBytes, err = json.Marshal(normalizedSelector)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid runtime_selector")
+			return
+		}
 	}
 	wsUUID, ok := parseUUIDOrBadRequest(w, workspaceID, "workspace id")
 	if !ok {
@@ -1625,24 +1659,34 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, permErr.Error())
 		return
 	}
-	runtime, err := h.Queries.GetAgentRuntimeForWorkspace(r.Context(), db.GetAgentRuntimeForWorkspaceParams{
-		ID:          runtimeUUID,
-		WorkspaceID: wsUUID,
-	})
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid runtime_id")
-		return
-	}
 
 	member, ok := h.workspaceMember(w, r, workspaceID)
 	if !ok {
 		return
 	}
-	if !h.requireRuntimePlacement(w, r, h.Queries, runtime, member.UserID, false, "this runtime is private; ask its owner to grant you access before creating agents") {
-		return
+
+	var runtime db.AgentRuntime
+	var targetProvider, targetRuntimeMode string
+	if hasRuntimeID {
+		runtime, err = h.Queries.GetAgentRuntimeForWorkspace(r.Context(), db.GetAgentRuntimeForWorkspaceParams{
+			ID:          runtimeUUID,
+			WorkspaceID: wsUUID,
+		})
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid runtime_id")
+			return
+		}
+		if !h.requireRuntimePlacement(w, r, h.Queries, runtime, member.UserID, false, "this runtime is private; ask its owner to grant you access before creating agents") {
+			return
+		}
+		targetProvider = runtime.Provider
+		targetRuntimeMode = runtime.RuntimeMode
+	} else {
+		targetProvider = normalizedSelector.Provider
+		targetRuntimeMode = runtimeModeForSelectorProvider(targetProvider)
 	}
 
-	if err := agent.ValidateCustomArgs(runtime.Provider, req.CustomArgs); err != nil {
+	if err := agent.ValidateCustomArgs(targetProvider, req.CustomArgs); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1650,7 +1694,7 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, maskedCustomArgsError)
 		return
 	}
-	if runtime.Provider == "qoder_cloud" {
+	if targetProvider == "qoder_cloud" {
 		raw, _ := json.Marshal(req.RuntimeConfig)
 		if err := validateQoderAgentConfig(raw); err != nil {
 			writeError(w, 400, err.Error())
@@ -1667,20 +1711,20 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 	// Pi has a fixed token universe and a daemon-discovered per-model subset.
 	// Per-model gaps are enforced by the daemon at execution time (MUL-2339):
 	// combination-invalid values are logged and omitted from the invocation.
-	if !agent.IsKnownThinkingValue(runtime.Provider, req.ThinkingLevel) {
-		writeError(w, http.StatusBadRequest, thinkingLevelRejection(runtime.Provider, req.ThinkingLevel))
+	if !agent.IsKnownThinkingValue(targetProvider, req.ThinkingLevel) {
+		writeError(w, http.StatusBadRequest, thinkingLevelRejection(targetProvider, req.ThinkingLevel))
 		return
 	}
 	// For ACP-catalog providers the provider name is not the capability answer
 	// — this runtime's own discovered catalog is. Keeps a Hermes Agent user's
 	// clear 400 instead of accepting a level the daemon would later drop.
-	if req.ThinkingLevel != "" {
-		switch h.acpThinkingDecision(r.Context(), runtime.Provider, runtime.ID, req.Model, req.ThinkingLevel) {
+	if req.ThinkingLevel != "" && hasRuntimeID {
+		switch h.acpThinkingDecision(r.Context(), targetProvider, runtime.ID, req.Model, req.ThinkingLevel) {
 		case acpEffortAbsent:
-			writeError(w, http.StatusBadRequest, thinkingCapabilityRejection(runtime.Provider))
+			writeError(w, http.StatusBadRequest, thinkingCapabilityRejection(targetProvider))
 			return
 		case acpEffortUnknown:
-			writeError(w, http.StatusBadRequest, thinkingCapabilityUnknownRejection(runtime.Provider))
+			writeError(w, http.StatusBadRequest, thinkingCapabilityUnknownRejection(targetProvider))
 			return
 		}
 	}
@@ -1688,13 +1732,13 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 	// their own default model out of sight — it would save cleanly, show as set,
 	// and then run at a different level. Reject it here instead of letting the
 	// daemon drop it silently at launch (MUL-7412).
-	if agent.ThinkingLevelRejectedWithoutModel(runtime.Provider) &&
+	if agent.ThinkingLevelRejectedWithoutModel(targetProvider) &&
 		req.ThinkingLevel != "" && strings.TrimSpace(req.Model) == "" {
-		writeError(w, http.StatusBadRequest, thinkingNeedsExplicitModelRejection(runtime.Provider))
+		writeError(w, http.StatusBadRequest, thinkingNeedsExplicitModelRejection(targetProvider))
 		return
 	}
-	if !agent.IsKnownServiceTier(runtime.Provider, req.ServiceTier) {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("service_tier %q is not a recognised value for runtime %q", req.ServiceTier, runtime.Provider))
+	if !agent.IsKnownServiceTier(targetProvider, req.ServiceTier) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("service_tier %q is not a recognised value for runtime %q", req.ServiceTier, targetProvider))
 		return
 	}
 
@@ -1807,13 +1851,16 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	runtime, err = qtx.LockAgentRuntimeForAccessChange(r.Context(), runtimeUUID)
-	if err != nil || runtime.WorkspaceID != wsUUID {
-		writeError(w, http.StatusBadRequest, "invalid runtime_id")
-		return
-	}
-	if !h.requireRuntimePlacement(w, r, qtx, runtime, member.UserID, true, "this runtime is private; ask its owner to grant you access before creating agents") {
-		return
+	if hasRuntimeID {
+		runtime, err = qtx.LockAgentRuntimeForAccessChange(r.Context(), runtimeUUID)
+		if err != nil || runtime.WorkspaceID != wsUUID {
+			writeError(w, http.StatusBadRequest, "invalid runtime_id")
+			return
+		}
+		if !h.requireRuntimePlacement(w, r, qtx, runtime, member.UserID, true, "this runtime is private; ask its owner to grant you access before creating agents") {
+			return
+		}
+		targetRuntimeMode = runtime.RuntimeMode
 	}
 
 	created, err := qtx.CreateAgent(r.Context(), db.CreateAgentParams{
@@ -1822,9 +1869,10 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 		Description:              req.Description,
 		Instructions:             req.Instructions,
 		AvatarUrl:                avatarURL,
-		RuntimeMode:              runtime.RuntimeMode,
+		RuntimeMode:              targetRuntimeMode,
 		RuntimeConfig:            rc,
 		RuntimeID:                runtime.ID,
+		RuntimeSelector:          runtimeSelectorBytes,
 		Visibility:               perm.legacyVisibility(),
 		PermissionMode:           perm.mode,
 		MaxConcurrentTasks:       req.MaxConcurrentTasks,
@@ -1879,9 +1927,14 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 	invocationAdmission.admitted(r.Context())
 	slog.Info("agent created", append(logger.RequestAttrs(r), "agent_id", uuidToString(created.ID), "name", created.Name, "workspace_id", workspaceID)...)
 
-	if runtime.Status == "online" {
+	if hasRuntimeID && runtime.Status == "online" {
 		h.TaskService.ReconcileAgentStatus(r.Context(), created.ID)
 		created, _ = h.Queries.GetAgent(r.Context(), created.ID)
+	} else if hasRuntimeSelector {
+		if matching, listErr := h.Queries.ListMatchingOnlineRuntimeIDsForAgent(r.Context(), created.ID); listErr == nil && len(matching) > 0 {
+			h.TaskService.ReconcileAgentStatus(r.Context(), created.ID)
+			created, _ = h.Queries.GetAgent(r.Context(), created.ID)
+		}
 	}
 
 	resp := h.agentToResponse(created)
@@ -1918,6 +1971,7 @@ type UpdateAgentRequest struct {
 	ConversationStarters *[]AgentConversationStarter `json:"conversation_starters"`
 	AvatarURL            *string                     `json:"avatar_url"`
 	RuntimeID            *string                     `json:"runtime_id"`
+	RuntimeSelector      *service.RuntimeSelector    `json:"runtime_selector,omitempty"`
 	RuntimeConfig        any                         `json:"runtime_config"`
 	// custom_env is intentionally NOT updatable through this endpoint.
 	// Use `PUT /api/agents/{id}/env` for env changes — that path admits
@@ -2284,14 +2338,49 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Resolve the runtime that will be in force after this update so the
-	// thinking_level validation hits the right provider enum. When the
-	// request doesn't move the agent, we still need to load the *current*
-	// runtime to validate a thinking_level change. Resolve once and reuse.
+	// Resolve the runtime (or capability selector) that will be in force after
+	// this update so provider-specific validation hits the right provider enum.
 	targetRuntimeID := existing.RuntimeID
 	targetProvider := ""
-	if req.RuntimeID != nil {
-		runtimeUUID, ok := parseUUIDOrBadRequest(w, *req.RuntimeID, "runtime_id")
+	rawSelector, hasSelectorKey := rawFields["runtime_selector"]
+	clearingSelector := hasSelectorKey && bytes.Equal(bytes.TrimSpace(rawSelector), []byte("null"))
+	settingSelector := hasSelectorKey && !clearingSelector
+	settingRuntimeID := req.RuntimeID != nil && strings.TrimSpace(*req.RuntimeID) != ""
+	if settingRuntimeID && settingSelector {
+		writeError(w, http.StatusBadRequest, "specify either runtime_id or runtime_selector, not both")
+		return
+	}
+	if clearingSelector && !settingRuntimeID && !existing.RuntimeID.Valid {
+		writeError(w, http.StatusBadRequest, "cannot clear runtime_selector without specifying runtime_id")
+		return
+	}
+	if settingSelector {
+		if req.RuntimeSelector == nil {
+			writeError(w, http.StatusBadRequest, "invalid runtime_selector")
+			return
+		}
+		normSel, selErr := service.NormalizeRuntimeSelector(*req.RuntimeSelector)
+		if selErr != nil {
+			writeError(w, http.StatusBadRequest, selErr.Error())
+			return
+		}
+		selBytes, selErr := json.Marshal(normSel)
+		if selErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid runtime_selector")
+			return
+		}
+		params.ClearRuntimeID = pgtype.Bool{Bool: true, Valid: true}
+		params.SetRuntimeSelector = pgtype.Bool{Bool: true, Valid: true}
+		params.RuntimeSelector = selBytes
+		params.RuntimeMode = pgtype.Text{String: runtimeModeForSelectorProvider(normSel.Provider), Valid: true}
+		targetRuntimeID = pgtype.UUID{}
+		targetProvider = normSel.Provider
+	} else if clearingSelector {
+		params.SetRuntimeSelector = pgtype.Bool{Bool: true, Valid: true}
+		params.RuntimeSelector = nil
+	}
+	if settingRuntimeID {
+		runtimeUUID, ok := parseUUIDOrBadRequest(w, strings.TrimSpace(*req.RuntimeID), "runtime_id")
 		if !ok {
 			return
 		}
@@ -2321,14 +2410,20 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		params.RuntimeID = runtime.ID
+		params.SetRuntimeSelector = pgtype.Bool{Bool: true, Valid: true}
+		params.RuntimeSelector = nil
 		params.RuntimeMode = pgtype.Text{String: runtime.RuntimeMode, Valid: true}
 		targetRuntimeID = runtime.ID
 		targetProvider = runtime.Provider
+	} else if !settingSelector && !targetRuntimeID.Valid {
+		if sel, ok := service.ParseRuntimeSelector(existing.RuntimeSelector); ok {
+			targetProvider = sel.Provider
+		}
 	}
 	// Validate the settings the agent will have after this update, not only the
 	// fields in the request: a Qoder agent must never be left with settings the
 	// bridge refuses at run time.
-	runtimeChange := req.RuntimeConfig != nil || req.RuntimeID != nil
+	runtimeChange := req.RuntimeConfig != nil || settingRuntimeID || settingSelector
 	if runtimeChange || req.CustomArgs != nil || req.McpConfig != nil || req.Model != nil || req.ThinkingLevel != nil || req.ServiceTier != nil {
 		provider := targetProvider
 		if provider == "" {
@@ -2339,7 +2434,7 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if req.CustomArgs != nil || req.RuntimeID != nil {
+		if req.CustomArgs != nil || settingRuntimeID || settingSelector {
 			var customArgs []string
 			if req.CustomArgs != nil {
 				customArgs = *req.CustomArgs
@@ -2472,7 +2567,7 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Model != nil {
 		params.Model = pgtype.Text{String: *req.Model, Valid: true}
-	} else if req.RuntimeID != nil && existing.Model.Valid && agent.ModelKnownIncompatibleWithProvider(targetProvider, existing.Model.String) {
+	} else if (settingRuntimeID || settingSelector) && existing.Model.Valid && agent.ModelKnownIncompatibleWithProvider(targetProvider, existing.Model.String) {
 		// Model is runtime-native. When moving an agent across known provider
 		// families and the caller did not choose a replacement model, clear the
 		// old value so the new runtime falls back to its own default instead of
@@ -2512,17 +2607,19 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, thinkingLevelRejection(provider, value))
 				return
 			}
-			switch h.acpThinkingDecision(r.Context(), provider, targetRuntimeID, effectiveModelValue(params, existing), value) {
-			case acpEffortAbsent:
-				writeError(w, http.StatusBadRequest, thinkingCapabilityRejection(provider))
-				return
-			case acpEffortUnknown:
-				writeError(w, http.StatusBadRequest, thinkingCapabilityUnknownRejection(provider))
-				return
+			if targetRuntimeID.Valid {
+				switch h.acpThinkingDecision(r.Context(), provider, targetRuntimeID, effectiveModelValue(params, existing), value) {
+				case acpEffortAbsent:
+					writeError(w, http.StatusBadRequest, thinkingCapabilityRejection(provider))
+					return
+				case acpEffortUnknown:
+					writeError(w, http.StatusBadRequest, thinkingCapabilityUnknownRejection(provider))
+					return
+				}
 			}
 			params.ThinkingLevel = pgtype.Text{String: value, Valid: true}
 		}
-	} else if req.RuntimeID != nil && existing.ThinkingLevel.Valid && existing.ThinkingLevel.String != "" {
+	} else if (settingRuntimeID || settingSelector) && existing.ThinkingLevel.Valid && existing.ThinkingLevel.String != "" {
 		// Runtime is changing but the caller didn't touch thinking_level.
 		// If the existing value is not in the new provider's enum at all,
 		// preserving it would smuggle a literal-invalid token to the daemon.
@@ -2543,13 +2640,15 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, existingThinkingLevelRejection(provider, existing.ThinkingLevel.String))
 			return
 		}
-		switch h.acpThinkingDecision(r.Context(), provider, targetRuntimeID, effectiveModelValue(params, existing), existing.ThinkingLevel.String) {
-		case acpEffortAbsent:
-			writeError(w, http.StatusBadRequest, existingThinkingCapabilityRejection(provider, existing.ThinkingLevel.String))
-			return
-		case acpEffortUnknown:
-			writeError(w, http.StatusBadRequest, existingThinkingCapabilityUnknownRejection(provider, existing.ThinkingLevel.String))
-			return
+		if targetRuntimeID.Valid {
+			switch h.acpThinkingDecision(r.Context(), provider, targetRuntimeID, effectiveModelValue(params, existing), existing.ThinkingLevel.String) {
+			case acpEffortAbsent:
+				writeError(w, http.StatusBadRequest, existingThinkingCapabilityRejection(provider, existing.ThinkingLevel.String))
+				return
+			case acpEffortUnknown:
+				writeError(w, http.StatusBadRequest, existingThinkingCapabilityUnknownRejection(provider, existing.ThinkingLevel.String))
+				return
+			}
 		}
 	}
 
@@ -2596,7 +2695,7 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 			}
 			params.ServiceTier = pgtype.Text{String: value, Valid: true}
 		}
-	} else if req.RuntimeID != nil && existing.ServiceTier.Valid && existing.ServiceTier.String != "" {
+	} else if (settingRuntimeID || settingSelector) && existing.ServiceTier.Valid && existing.ServiceTier.String != "" {
 		provider := targetProvider
 		if provider == "" {
 			var ok bool
@@ -2668,7 +2767,8 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 	// Set when queued/deferred rows were re-stamped, so the new runtime's daemon
 	// is woken after commit instead of waiting out its empty-claim cache.
 	var pendingMovedTo pgtype.UUID
-	if req.RuntimeID != nil {
+	var pendingMovedToPool bool
+	if settingRuntimeID {
 		member, ok := h.workspaceMember(w, r, uuidToString(existing.WorkspaceID))
 		if !ok {
 			return
@@ -2726,6 +2826,40 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 			}
 			pendingMovedTo = runtime.ID
 		}
+	} else if settingSelector {
+		bindingTx, err = h.TxStarter.Begin(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to start agent binding transaction")
+			return
+		}
+		defer bindingTx.Rollback(r.Context())
+		updateQueries = h.Queries.WithTx(bindingTx)
+		if _, err := updateQueries.LockWorkspaceForChatSessionCreate(r.Context(), existing.WorkspaceID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "workspace not found")
+			} else {
+				writeError(w, http.StatusInternalServerError, "failed to lock workspace")
+			}
+			return
+		}
+		locked, err := updateQueries.GetAgentForUpdate(r.Context(), existing.ID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to lock agent")
+			return
+		}
+		if locked.RuntimeID.Valid {
+			reassignment, err := updateQueries.ReassignPendingAgentTasksToPool(r.Context(), existing.ID)
+			if err != nil {
+				slog.Warn("update agent: reassign pending tasks to pool failed", append(logger.RequestAttrs(r), "error", err, "agent_id", id)...)
+				writeError(w, http.StatusInternalServerError, "failed to move queued tasks to runtime pool")
+				return
+			}
+			if !reassignment.FenceOk {
+				writeError(w, http.StatusConflict, "the agent was removed while switching to runtime pool")
+				return
+			}
+		}
+		pendingMovedToPool = true
 	}
 	updated, err := updateQueries.UpdateAgent(r.Context(), params)
 	if err != nil {
@@ -2756,6 +2890,8 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 		}
 		if pendingMovedTo.Valid {
 			h.TaskService.NotifyRuntimeMayHaveWork(pendingMovedTo)
+		} else if pendingMovedToPool && h.TaskService != nil {
+			h.TaskService.NotifyPoolAgentMayHaveWork(updated.ID)
 		}
 	}
 	// A cap change can make the agent's queued work claimable right away
@@ -2763,8 +2899,12 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 	// cap change does, instead of leaving the queue to the daemon's next poll.
 	// A runtime switch above already woke the same runtime.
 	capChanged := req.MaxConcurrentTasks != nil && *req.MaxConcurrentTasks != existing.MaxConcurrentTasks
-	if capChanged && updated.RuntimeID.Valid && updated.RuntimeID != pendingMovedTo && h.TaskService != nil {
-		h.TaskService.NotifyRuntimeCapacityChanged(updated.RuntimeID)
+	if capChanged && h.TaskService != nil {
+		if updated.RuntimeID.Valid && updated.RuntimeID != pendingMovedTo {
+			h.TaskService.NotifyRuntimeCapacityChanged(updated.RuntimeID)
+		} else if !updated.RuntimeID.Valid && !pendingMovedToPool && service.HasRuntimeSelector(updated.RuntimeSelector) {
+			h.TaskService.NotifyPoolAgentMayHaveWork(updated.ID)
+		}
 	}
 
 	// Nullable runtime overrides: null/empty in the request means explicitly
@@ -2876,6 +3016,15 @@ func (h *Handler) attachAgentSkills(ctx context.Context, resp *AgentResponse, ag
 	}
 	resp.Skills = out
 	return nil
+}
+
+func runtimeModeForSelectorProvider(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "qoder_cloud", "multica_agent":
+		return "cloud"
+	default:
+		return "local"
+	}
 }
 
 // resolveAgentProvider returns the provider name for the runtime that

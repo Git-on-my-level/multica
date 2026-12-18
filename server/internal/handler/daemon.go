@@ -353,8 +353,10 @@ type DaemonRegisterRequest struct {
 		// runtime_profile (MUL-3284). Empty = built-in runtime (legacy path).
 		// Type carries the protocol family for both built-in and custom rows
 		// so task routing (agent.New) is unchanged.
-		ProfileID   string `json:"profile_id"`
-		FailureCode string `json:"failure_code,omitempty"`
+		ProfileID    string                    `json:"profile_id"`
+		FailureCode  string                    `json:"failure_code,omitempty"`
+		Capabilities []string                  `json:"capabilities,omitempty"`
+		Headroom     *protocol.RuntimeHeadroom `json:"headroom,omitempty"`
 	} `json:"runtimes"`
 	FailedProfiles []struct {
 		FailureCode string `json:"failure_code"`
@@ -830,6 +832,15 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 			metadata, _ = json.Marshal(values)
 		}
 
+		var capabilitiesJSON []byte
+		if len(runtime.Capabilities) > 0 {
+			capabilitiesJSON, _ = json.Marshal(service.NormalizeRuntimeCapabilities(runtime.Capabilities))
+		}
+		var headroomJSON []byte
+		if runtime.Headroom != nil {
+			headroomJSON, _ = json.Marshal(runtime.Headroom)
+		}
+
 		var registered db.AgentRuntime
 		var inserted bool
 		isCustom := strings.TrimSpace(runtime.ProfileID) != ""
@@ -855,9 +866,11 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 						RuntimeMode: "local",
 						Provider:    agent.ProfileRuntimeType(profile.RuntimeType, profile.ProtocolFamily),
 						Status:      status,
-						DeviceInfo:  deviceInfo,
-						Metadata:    metadata,
-						OwnerID:     ownerID,
+						DeviceInfo:   deviceInfo,
+						Metadata:     metadata,
+						Capabilities: capabilitiesJSON,
+						Headroom:     headroomJSON,
+						OwnerID:      ownerID,
 						ProfileID:   profileUUID,
 						// Ownership fence: zero (no fence) on the daemon-token
 						// path, the caller on the user-credential path.
@@ -917,6 +930,8 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 				Visibility:     prow.Visibility,
 				SharedWith:     prow.SharedWith,
 				ProfileID:      prow.ProfileID,
+				Capabilities:   prow.Capabilities,
+				Headroom:       prow.Headroom,
 			}
 		} else {
 			row, err := qtx.UpsertAgentRuntime(r.Context(), db.UpsertAgentRuntimeParams{
@@ -926,9 +941,11 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 				RuntimeMode: runtime.RuntimeMode,
 				Provider:    provider,
 				Status:      status,
-				DeviceInfo:  deviceInfo,
-				Metadata:    metadata,
-				OwnerID:     ownerID,
+				DeviceInfo:   deviceInfo,
+				Metadata:     metadata,
+				Capabilities: capabilitiesJSON,
+				Headroom:     headroomJSON,
+				OwnerID:      ownerID,
 				// See the profile branch: the SQL fence that backs the
 				// pre-check against a concurrent registration.
 				RequiredOwnerID: ownerID,
@@ -971,6 +988,8 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 				Visibility:     row.Visibility,
 				SharedWith:     row.SharedWith,
 				ProfileID:      row.ProfileID,
+				Capabilities:   row.Capabilities,
+				Headroom:       row.Headroom,
 			}
 		}
 
@@ -1897,6 +1916,26 @@ func (h *Handler) processHeartbeat(ctx context.Context, runtimeID string, req pr
 
 	slog.Debug("daemon heartbeat", "runtime_id", runtimeID)
 
+	if len(req.Capabilities) > 0 || req.Headroom != nil {
+		if runtimeUUID, parseErr := util.ParseUUID(runtimeID); parseErr == nil {
+			var capsJSON, headroomJSON []byte
+			if len(req.Capabilities) > 0 {
+				capsJSON, _ = json.Marshal(service.NormalizeRuntimeCapabilities(req.Capabilities))
+			}
+			if req.Headroom != nil {
+				headroomJSON, _ = json.Marshal(req.Headroom)
+			}
+			if updateErr := h.Queries.UpdateAgentRuntimeCapabilitiesAndHeadroom(ctx, db.UpdateAgentRuntimeCapabilitiesAndHeadroomParams{
+				Capabilities: capsJSON,
+				Headroom:     headroomJSON,
+				ID:           runtimeUUID,
+			}); updateErr != nil {
+				slog.Debug("heartbeat: persist capabilities/headroom failed",
+					"runtime_id", runtimeID, "error", updateErr)
+			}
+		}
+	}
+
 	ack := &protocol.DaemonHeartbeatAckPayload{
 		RuntimeID:          runtimeID,
 		Status:             "ok",
@@ -2792,7 +2831,7 @@ func (h *Handler) finalizeClaimDelivery(
 		if aerr != nil {
 			return fmt.Errorf("re-read agent for delivery authorization: %w", aerr)
 		}
-		if agent.RuntimeID != task.RuntimeID {
+		if !service.AgentPermitsClaimRuntime(agent, locked) {
 			return &service.ClaimDeliveryAuthzError{
 				Reason: "error_agent_runtime_changed",
 				Detail: "agent runtime changed before delivery",
@@ -3394,7 +3433,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 	// changing task state, but Agent mutations do not stay locked through HTTP
 	// response assembly. Recheck the freshly loaded Agent here so a rebind or
 	// owner change that committed after the claim cannot reach the daemon.
-	if agent.RuntimeID != task.RuntimeID {
+	if !service.AgentPermitsClaimRuntime(agent, runtime) {
 		slog.Warn("daemon claim: agent runtime changed before delivery; refusing dispatch",
 			"task_id", uuidToString(task.ID),
 			"agent_id", uuidToString(task.AgentID),

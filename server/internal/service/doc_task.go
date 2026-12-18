@@ -53,7 +53,7 @@ func (s *TaskService) EnqueueDocCommentTask(ctx context.Context, agent db.Agent,
 	if agent.ArchivedAt.Valid {
 		return db.AgentTaskQueue{}, false, fmt.Errorf("agent is archived")
 	}
-	if !agent.RuntimeID.Valid {
+	if !AgentHasRuntime(agent) {
 		return db.AgentTaskQueue{}, false, fmt.Errorf("agent has no runtime")
 	}
 	threadID := comment.ID

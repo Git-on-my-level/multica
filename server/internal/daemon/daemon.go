@@ -801,6 +801,11 @@ type Daemon struct {
 	pauseClaims    bool // when true, the batch poller skips claiming
 	claimsInFlight int  // pollers that have decided to claim but haven't yet handed the task off to handleTask
 
+	// headroomGate self-gates task claims when local CPU or RAM exceeds the
+	// configured ceilings and supplies the live headroom snapshot sent on
+	// registration and heartbeats.
+	headroomGate *HeadroomGate
+
 	activeEnvRootsMu   sync.Mutex
 	activeEnvRootsCond *sync.Cond      // signalled when an in-flight env-root GC mutation finishes
 	activeEnvRoots     map[string]int  // env root guard key -> reference count (handles reuse paths marked twice)
@@ -927,6 +932,7 @@ func New(cfg Config, logger *slog.Logger) *Daemon {
 		workspaceChanges:            newWorkspaceChangeSignal(),
 		wsRPC:                       newWSRPCClient(wsRPCResponseGrace),
 		environments:                newEnvironmentService(cfg, client, environmentIgnoreCommands(cfg.Agents), logger),
+		headroomGate:                NewHeadroomGateFromEnv(defaultHeadroomSamplerFactory()),
 	}
 	d.activeEnvRootsCond = sync.NewCond(&d.activeEnvRootsMu)
 	d.activeStoresCond = sync.NewCond(&d.activeStoresMu)
@@ -3208,7 +3214,7 @@ func (d *Daemon) registerRuntimesForWorkspaceBatchLocked(ctx context.Context, wo
 		"device_name":       d.cfg.DeviceName,
 		"cli_version":       d.cfg.CLIVersion,
 		"launched_by":       d.cfg.LaunchedBy,
-		"runtimes":          runtimes,
+		"runtimes":          d.enrichRegisterRuntimes(ctx, runtimes),
 		"failed_profiles":   failedProfiles,
 	}
 
@@ -3253,7 +3259,7 @@ func (d *Daemon) registerBuiltinRuntimesForWorkspaceLocked(ctx context.Context, 
 		"device_name":       d.cfg.DeviceName,
 		"cli_version":       d.cfg.CLIVersion,
 		"launched_by":       d.cfg.LaunchedBy,
-		"runtimes":          runtimes,
+		"runtimes":          d.enrichRegisterRuntimes(ctx, runtimes),
 		// Deliberately empty: this call carries no profiles, so it must not
 		// report profile failures either.
 		"failed_profiles": []map[string]string{},
@@ -4901,7 +4907,7 @@ func (d *Daemon) runHeartbeatTick(ctx context.Context, rid string) bool {
 	// (or the 150s stale flip) races the write-side broken pipe. Duplicate
 	// last_seen bumps are cheap; skipped HTTP ticks are not.
 	d.logger.Debug("heartbeat: HTTP tick", "runtime_id", rid)
-	resp, err := d.client.SendHeartbeat(ctx, rid)
+	resp, err := d.client.SendHeartbeatWithPayload(ctx, d.buildHeartbeatPayload(ctx, rid))
 	if err != nil {
 		if ctx.Err() == nil {
 			if isRuntimeNotFoundError(err) {
@@ -5051,7 +5057,7 @@ func (d *Daemon) handlePendingWorkHint(runtimeID, kind string) {
 		return
 	}
 	hbCtx, cancel := context.WithTimeout(ctx, pendingWorkHeartbeatTimeout)
-	resp, err := d.client.SendHeartbeat(hbCtx, runtimeID)
+	resp, err := d.client.SendHeartbeatWithPayload(hbCtx, d.buildHeartbeatPayload(hbCtx, runtimeID))
 	cancel()
 	if err != nil {
 		if isRuntimeNotFoundError(err) {
@@ -5812,6 +5818,22 @@ func (d *Daemon) runBatchPoller(pollerCtx, parentCtx context.Context, sem chan i
 
 		runtimeIDs := d.claimableRuntimeIDs()
 		if len(runtimeIDs) == 0 {
+			if err := sleepWithContextOrWakeup(pollerCtx, d.cfg.PollInterval, wakeup); err != nil {
+				return
+			}
+			continue
+		}
+
+		// Self-gating headroom check: pause claiming new tasks while host CPU
+		// or RAM is above ceiling so overloaded workers stop taking pool work
+		// and advertise admitting=false on heartbeats until load subsides.
+		if hr := d.currentHeadroom(pollerCtx); hr != nil && !hr.Admitting {
+			d.logger.Info("headroom gate: skipping task claim",
+				"cpu_pct", hr.CPUPct,
+				"max_cpu_pct", hr.MaxCPUPct,
+				"ram_pct", hr.RAMPct,
+				"max_ram_pct", hr.MaxRAMPct,
+			)
 			if err := sleepWithContextOrWakeup(pollerCtx, d.cfg.PollInterval, wakeup); err != nil {
 				return
 			}
