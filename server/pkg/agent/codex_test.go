@@ -3291,9 +3291,9 @@ func TestResolveCodexHandshakeTimeouts(t *testing.T) {
 		wantThread time.Duration
 	}{
 		{
-			name:       "separate defaults",
-			wantBase:   defaultCodexHandshakeTimeout,
-			wantThread: defaultCodexThreadHandshakeTimeout,
+			name:       "cold initialize and thread setup both get 60 seconds",
+			wantBase:   60 * time.Second,
+			wantThread: 60 * time.Second,
 		},
 		{
 			name:       "legacy global override remains global",
