@@ -45,7 +45,7 @@ Current isolated overlays:
 | Host-local Devin ACP | `server/pkg/agent/devin.go` + BuiltinRuntimes `devin` (`devin acp`; no cloud Devin; no root `--permission-mode`) |
 | ZCode (Z.ai) ACP family | `server/pkg/agent/zcode.go` + probe for `zcode-acp-server`; migration `9018` (port of upstream #6987, which numbers it 469) |
 | Subscription account pools | `server/internal/daemon/account_pool_fork.go` (+ hooks in `runTask`), `server/internal/daemon/account_pool_facts_fork.go` (`drain_before_reset` and `soonest_reset` fallback), `server/internal/cli/account_pools_fork.go`, `multica runtime accounts` (`cmd_runtime_accounts_fork.go`), `account`/`accounts` on rate-limit snapshots and the runtime Limits section |
-| Owner-run wakeup originator (David, 2026-12-20, ev_c442bd3e) | `server/internal/handler/issue_wakeup_originator_fork.go` + one call in `CreateIssueWakeup`; allowlisted agents' live, originator-less task-token runs register wakeups as the agent's owner |
+| Owner-run wakeup create (SCA-1754) | `server/internal/handler/issue_wakeup_originator_fork.go` + one fallback in `CreateIssueWakeup` (POST only): an allowlisted agent's live, originator-less task-token run creates wakeups as the agent's owner |
 | Issue-search comment prefilter | Migration `9033` (`idx_comment_content_search_trgm`); the comment prefilter and boolean `matched_comments` layer in `buildSearchQuery` (`server/internal/handler/issue.go`); `plan_cache_mode` in `runSearchQuery` (`search.go`). On a sync that rewrites issue search, keep one indexable `LOWER(c.content) LIKE` prefilter and keep lowered text out of the aggregate sort, or drop `9033` in the same change. See `server/cmd/migrate/README.md`. |
 
 The durable workspace event stream is **retired** (ruling R24, 2026-11-16), not

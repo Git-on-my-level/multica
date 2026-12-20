@@ -33,7 +33,7 @@ func TestIssueWakeupOwnerRunWithoutHumanOriginator(t *testing.T) {
 		t.Fatalf("unlisted agent got a wakeup: %d %s", rec.Code, rec.Body.String())
 	}
 
-	wakeupOwnerRunAgents[agent] = "test owner"
+	wakeupOwnerRunAgents[agent] = struct{}{}
 	t.Cleanup(func() { delete(wakeupOwnerRunAgents, agent) })
 
 	// A member credential that only claims the agent headers borrows nothing.
@@ -51,6 +51,17 @@ func TestIssueWakeupOwnerRunWithoutHumanOriginator(t *testing.T) {
 	}
 	if uuidToString(got.CreatedBy) != testUserID || uuidToString(got.SourceTaskID) != task || uuidToString(got.AgentID) != agent {
 		t.Fatalf("wakeup attribution: created_by=%s source=%s agent=%s", uuidToString(got.CreatedBy), uuidToString(got.SourceTaskID), uuidToString(got.AgentID))
+	}
+
+	// Updating an existing rule still needs a human originator.
+	put := withURLParams(newRequest("PUT", "/", map[string]any{"kind": "at", "after_seconds": 900, "instruction": "rewrite"}), "id", issue, "wakeupID", uuidToString(got.ID))
+	put.Header.Set("X-Agent-ID", agent)
+	put.Header.Set("X-Task-ID", task)
+	put.Header.Set("X-Actor-Source", "task_token")
+	putRec := httptest.NewRecorder()
+	testHandler.CreateIssueWakeup(putRec, put)
+	if putRec.Code != 403 {
+		t.Fatalf("owner run updated an existing wakeup: %d %s", putRec.Code, putRec.Body.String())
 	}
 
 	// A finished run lends nothing.
