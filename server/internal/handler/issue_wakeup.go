@@ -216,7 +216,7 @@ func (h *Handler) CreateIssueWakeup(w http.ResponseWriter, r *http.Request) {
 	if in.AgentID == "" && actorType == "agent" {
 		in.AgentID = actorID
 	}
-	originator := h.invokeOriginatorFromRequest(r, actorType, actorID)
+	originator := h.wakeupOriginatorFromRequest(r, actorType, actorID)
 	if originator == "" {
 		writeError(w, 403, "a human originator is required")
 		return
