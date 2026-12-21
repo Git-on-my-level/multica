@@ -23,8 +23,9 @@ type accountFacts struct {
 	SchemaVersion int       `json:"schema_version"`
 	GeneratedAt   time.Time `json:"generated_at"`
 	Accounts      []struct {
-		ID      string              `json:"id"`
-		Windows []accountFactWindow `json:"windows"`
+		ID                    string              `json:"id"`
+		ResetCreditsAvailable float64             `json:"reset_credits_available"`
+		Windows               []accountFactWindow `json:"windows"`
 	} `json:"accounts"`
 }
 
@@ -37,21 +38,23 @@ type accountFactWindow struct {
 
 func readAccountFacts(path string) (accountFacts, bool) {
 	var facts accountFacts
+	ok := readAccountJSON(path, &facts)
+	return facts, ok && facts.SchemaVersion == 1 && !facts.GeneratedAt.IsZero() && facts.Accounts != nil
+}
+
+func readAccountJSON(path string, dst any) bool {
 	// Refuse special files without blocking on a FIFO at a misconfigured path.
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return facts, false
+		return false
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() > accountFactsMaxBytes {
-		return facts, false
+		return false
 	}
 	body, err := io.ReadAll(io.LimitReader(file, accountFactsMaxBytes+1))
-	if err != nil || len(body) > accountFactsMaxBytes || json.Unmarshal(body, &facts) != nil {
-		return facts, false
-	}
-	return facts, facts.SchemaVersion == 1 && !facts.GeneratedAt.IsZero() && facts.Accounts != nil
+	return err == nil && len(body) <= accountFactsMaxBytes && json.Unmarshal(body, dst) == nil
 }
 
 // loadFacts does file I/O before taking the pool mutex. The legacy policy

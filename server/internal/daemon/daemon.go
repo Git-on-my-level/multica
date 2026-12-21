@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -805,6 +806,7 @@ type Daemon struct {
 	// configured ceilings and supplies the live headroom snapshot sent on
 	// registration and heartbeats.
 	headroomGate *HeadroomGate
+	quotaGate    *quotaGate
 
 	activeEnvRootsMu   sync.Mutex
 	activeEnvRootsCond *sync.Cond      // signalled when an in-flight env-root GC mutation finishes
@@ -933,6 +935,7 @@ func New(cfg Config, logger *slog.Logger) *Daemon {
 		wsRPC:                       newWSRPCClient(wsRPCResponseGrace),
 		environments:                newEnvironmentService(cfg, client, environmentIgnoreCommands(cfg.Agents), logger),
 		headroomGate:                NewHeadroomGateFromEnv(defaultHeadroomSamplerFactory()),
+		quotaGate:                   newQuotaGate(),
 	}
 	d.activeEnvRootsCond = sync.NewCond(&d.activeEnvRootsMu)
 	d.activeStoresCond = sync.NewCond(&d.activeStoresMu)
@@ -2420,15 +2423,24 @@ func (d *Daemon) allRuntimeIDs() []string {
 // active tasks settle. Only claims exclude a held provider.
 func (d *Daemon) claimableRuntimeIDs() []string {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	var ids []string
+	var candidates []Runtime
 	for _, ws := range d.workspaces {
 		for _, id := range ws.runtimeIDs {
 			rt := d.runtimeIndex[id]
 			if d.runtimeDemotedLocked(rt) {
 				continue
 			}
-			ids = append(ids, id)
+			rt.ID = id
+			candidates = append(candidates, rt)
+		}
+	}
+	d.mu.Unlock()
+
+	// Quota inputs are local files. Never hold the daemon lock across I/O.
+	var ids []string
+	for _, rt := range candidates {
+		if d.runtimeQuota(rt).Admitting {
+			ids = append(ids, rt.ID)
 		}
 	}
 	return ids
@@ -5876,6 +5888,14 @@ func (d *Daemon) runBatchPoller(pollerCtx, parentCtx context.Context, sem chan i
 		// queued task until the TTL (#7452). Intersect with the live runtime set
 		// so a runtime deleted since it was woken (#7969) is never force-rechecked.
 		forceRecheck := d.filterLiveRuntimes(d.drainWokenRuntimes())
+		// Keep a suspended runtime's wakeup for its next eligible claim.
+		forceRecheck = slices.DeleteFunc(forceRecheck, func(id string) bool {
+			if slices.Contains(runtimeIDs, id) {
+				return false
+			}
+			d.noteWokenRuntime(id)
+			return true
+		})
 		claimResult, err := d.claimTasksWithAdmission(pollerCtx, runtimeIDs, len(slots), forceRecheck)
 		if err != nil {
 			d.exitClaim()
