@@ -2,9 +2,12 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -70,6 +73,8 @@ func newQuotaGate() *quotaGate {
 	return g
 }
 
+var quotaAccountHint = regexp.MustCompile(`(?:^|[^a-z0-9])(claude|codex)-([0-9]+)(?:$|[^a-z0-9])`)
+
 func (g *quotaGate) account(rt Runtime, command string) string {
 	provider := strings.ToLower(rt.Provider)
 	for _, key := range []string{rt.ProfileID, rt.Name, provider} {
@@ -78,15 +83,25 @@ func (g *quotaGate) account(rt Runtime, command string) string {
 		}
 	}
 	hints := strings.ReplaceAll(strings.ToLower(command+" "+rt.Name+" "+rt.ProfileID), "_", "-")
+	// Name the account a hint points at; an account the facts do not list
+	// then fails open instead of borrowing the default account's quota.
+	numbered := func(family string) string {
+		for _, m := range quotaAccountHint.FindAllStringSubmatch(hints, -1) {
+			if m[1] == family {
+				return family + "-" + m[2]
+			}
+		}
+		return ""
+	}
 	switch provider {
 	case "claude", "claude-code":
-		if strings.Contains(hints, "claude-2") {
-			return "claude-2"
+		if id := numbered("claude"); id != "" {
+			return id
 		}
 		return "claude-1"
 	case "codex":
-		if strings.Contains(hints, "codex-2") {
-			return "codex-2"
+		if id := numbered("codex"); id != "" && id != "codex-1" {
+			return id
 		}
 		return "codex"
 	case "cursor":
@@ -122,14 +137,18 @@ func loadQuotaSnapshot() *quotaSnapshot {
 		return nil
 	}
 	seen := make(map[string]bool)
-	for _, a := range facts.Accounts {
+	for i, a := range facts.Accounts {
 		if strings.TrimSpace(a.ID) == "" || seen[a.ID] || a.ResetCreditsAvailable < 0 {
 			return nil
 		}
 		seen[a.ID] = true
-		for _, w := range a.Windows {
+		for j, w := range a.Windows {
 			if strings.TrimSpace(w.Name) == "" || w.UsedRatio == nil || *w.UsedRatio < 0 {
 				return nil
+			}
+			// Same default as the account pool's loadFacts.
+			if w.ObservedAt.IsZero() {
+				facts.Accounts[i].Windows[j].ObservedAt = facts.GeneratedAt
 			}
 		}
 	}
@@ -169,8 +188,10 @@ func loadQuotaSnapshot() *quotaSnapshot {
 		scoring.FinalDrainCeiling <= 0 || scoring.FinalDrainCeiling > 1 {
 		return nil
 	}
-	var raw json.RawMessage
-	if !readAccountJSON(path("AGENTCTL_ROUTE_OVERRIDES", ".local/state/agentctl/route-overrides.json"), &raw) {
+	// No overrides file means no overrides; an unreadable one fails open.
+	raw := json.RawMessage(`[]`)
+	overridesPath := path("AGENTCTL_ROUTE_OVERRIDES", ".local/state/agentctl/route-overrides.json")
+	if _, err := os.Stat(overridesPath); !errors.Is(err, fs.ErrNotExist) && !readAccountJSON(overridesPath, &raw) {
 		return nil
 	}
 	// agentctl accepts both a bare array and the v1 envelope.
@@ -342,6 +363,11 @@ func (s *quotaSnapshot) evaluate(id string, now time.Time) quotaDecision {
 }
 
 func (d *Daemon) runtimeQuota(rt Runtime) quotaDecision {
+	// A built-in runtime backed by an account pool picks its account after
+	// claim, and that selection already weighs each account's quota.
+	if rt.ProfileID == "" && d.accountPool != nil && len(d.accountPool.providers[strings.ToLower(rt.Provider)]) > 1 {
+		return quotaDecision{Admitting: true}
+	}
 	var command string
 	if rt.ProfileID != "" && d.quotaGate != nil {
 		d.mu.Lock()

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/multica-ai/multica/server/internal/cli"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
@@ -64,6 +65,9 @@ func TestQuotaAccountMapping(t *testing.T) {
 		{"codex", "", "", "/bin/codex_2", "codex-2"},
 		{"claude", "", "", "", "claude-1"},
 		{"claude-code", "", "claude_2", "", "claude-2"},
+		{"claude", "", "", "/bin/claude-3", "claude-3"},
+		{"codex", "codex-3", "", "", "codex-3"},
+		{"codex", "", "", "/opt/codex-1/codex", "codex"},
 		{"cursor", "", "", "", ""},
 		{"cursor", "cursor-1", "", "", "cursor-1"},
 		{"cursor", "cursor-2", "", "", "cursor-2"},
@@ -114,7 +118,15 @@ func TestQuotaFailOpen(t *testing.T) {
 				case "directory":
 					t.Setenv(k, t.TempDir())
 				}
-				if q := gate.EvaluateRuntime(rt, ""); !q.Admitting || q.account != "" {
+				q := gate.EvaluateRuntime(rt, "")
+				if k == "AGENTCTL_ROUTE_OVERRIDES" && problem == "missing" {
+					// No overrides file means no overrides, not no gate.
+					if q.Admitting || q.reason != "quota_ceiling" {
+						t.Fatalf("missing overrides disabled the gate: %+v", q)
+					}
+					return
+				}
+				if !q.Admitting || q.account != "" {
 					t.Fatalf("unexpected quota: %+v", q)
 				}
 			})
@@ -133,6 +145,26 @@ func TestQuotaFailOpen(t *testing.T) {
 				t.Fatal("invalid facts blocked claim")
 			}
 		})
+	}
+}
+
+func TestQuotaObservedAtDefaultsToGeneratedAt(t *testing.T) {
+	g := quotaFixture(t)
+	writeQuotaInput(t, "MULTICA_CAPACITY_FACTS", strings.ReplaceAll(quotaTestFacts, `"observed_at":"2026-12-21T00:00:00Z",`, ""))
+	if q := g.EvaluateRuntime(Runtime{Provider: "codex"}, ""); q.Admitting || q.reason != "quota_ceiling" {
+		t.Fatalf("window without observed_at disabled the gate: %+v", q)
+	}
+}
+
+func TestQuotaAccountPoolRuntimeAdmits(t *testing.T) {
+	d := &Daemon{quotaGate: quotaFixture(t), accountPool: &accountPool{providers: map[string][]cli.AccountSpec{
+		"codex": {{ID: cli.DefaultAccountID}, {ID: "codex-2"}},
+	}}}
+	if !d.runtimeQuota(Runtime{Provider: "codex"}).Admitting {
+		t.Fatal("pooled built-in runtime blocked on the default account's quota")
+	}
+	if d.runtimeQuota(Runtime{Provider: "codex", ProfileID: "p"}).Admitting {
+		t.Fatal("custom profile runtime should still be gated")
 	}
 }
 
