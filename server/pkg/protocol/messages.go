@@ -518,13 +518,18 @@ type ChatSessionUpdatedPayload struct {
 // self-gating admission verdict. Persisted on agent_runtime.headroom so
 // pooled task routing can prefer or skip saturated runtimes.
 type RuntimeHeadroom struct {
-	CPUPct      float64 `json:"cpu_pct"`
-	RAMPct      float64 `json:"ram_pct"`
-	MaxCPUPct   float64 `json:"max_cpu_pct,omitempty"`
-	MaxRAMPct   float64 `json:"max_ram_pct,omitempty"`
-	Admitting   bool    `json:"admitting"`
-	ActiveTasks int     `json:"active_tasks,omitempty"`
-	MaxTasks    int     `json:"max_tasks,omitempty"`
+	QuotaAccount   string   `json:"quota_account,omitempty"`
+	QuotaUsedRatio *float64 `json:"quota_used_ratio,omitempty"`
+	QuotaCeiling   *float64 `json:"quota_ceiling,omitempty"`
+	QuotaAdmitting *bool    `json:"quota_admitting,omitempty"`
+	QuotaReason    string   `json:"quota_reason,omitempty"`
+	CPUPct         float64  `json:"cpu_pct"`
+	RAMPct         float64  `json:"ram_pct"`
+	MaxCPUPct      float64  `json:"max_cpu_pct,omitempty"`
+	MaxRAMPct      float64  `json:"max_ram_pct,omitempty"`
+	Admitting      bool     `json:"admitting"`
+	ActiveTasks    int      `json:"active_tasks,omitempty"`
+	MaxTasks       int      `json:"max_tasks,omitempty"`
 }
 
 // DaemonHeartbeatRequestPayload is sent from daemon to server over WebSocket

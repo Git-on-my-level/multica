@@ -357,6 +357,7 @@ func (d *Daemon) enrichRegisterRuntimes(ctx context.Context, entries []map[strin
 		enriched["capabilities"] = DetectRuntimeCapabilities(entry["type"])
 		if hr != nil {
 			hrCopy := *hr
+			d.applyRuntimeQuota(&hrCopy, Runtime{Provider: entry["type"], Name: entry["name"], ProfileID: entry["profile_id"]})
 			enriched["headroom"] = &hrCopy
 		}
 		out = append(out, enriched)
@@ -373,7 +374,9 @@ func (d *Daemon) buildHeartbeatPayload(ctx context.Context, runtimeID string) pr
 	}
 	if rt := d.findRuntime(runtimeID); rt != nil {
 		payload.Capabilities = DetectRuntimeCapabilities(rt.Provider)
+		if payload.Headroom != nil {
+			d.applyRuntimeQuota(payload.Headroom, *rt)
+		}
 	}
 	return payload
 }
-
