@@ -156,15 +156,29 @@ func TestQuotaObservedAtDefaultsToGeneratedAt(t *testing.T) {
 	}
 }
 
-func TestQuotaAccountPoolRuntimeAdmits(t *testing.T) {
-	d := &Daemon{quotaGate: quotaFixture(t), accountPool: &accountPool{providers: map[string][]cli.AccountSpec{
-		"codex": {{ID: cli.DefaultAccountID}, {ID: "codex-2"}},
-	}}}
-	if !d.runtimeQuota(Runtime{Provider: "codex"}).Admitting {
-		t.Fatal("pooled built-in runtime blocked on the default account's quota")
+func TestQuotaAccountPoolRuntime(t *testing.T) {
+	pool := func(ids ...string) *accountPool {
+		specs := []cli.AccountSpec{{ID: cli.DefaultAccountID, FactsID: ids[0]}}
+		for _, id := range ids[1:] {
+			specs = append(specs, cli.AccountSpec{ID: id, FactsID: id})
+		}
+		return &accountPool{providers: map[string][]cli.AccountSpec{"codex": specs}}
+	}
+	d := &Daemon{quotaGate: quotaFixture(t), accountPool: pool("codex", "codex-2")}
+	if q := d.runtimeQuota(Runtime{Provider: "codex"}); !q.Admitting || q.account != "codex-2" {
+		t.Fatalf("pooled runtime should admit on codex-2's headroom: %+v", q)
 	}
 	if d.runtimeQuota(Runtime{Provider: "codex", ProfileID: "p"}).Admitting {
 		t.Fatal("custom profile runtime should still be gated")
+	}
+	writeQuotaInput(t, "AGENTCTL_ROUTE_OVERRIDES", `{"schema_version":1,"overrides":[{"action":"exclude","target":"codex-2","expires_at":"2027-01-01T00:00:00Z"}]}`)
+	d.quotaGate.nextRead = time.Time{}
+	if q := d.runtimeQuota(Runtime{Provider: "codex"}); q.Admitting {
+		t.Fatalf("pool with every account over its ceiling admitted: %+v", q)
+	}
+	d.accountPool = pool("", "codex-2")
+	if !d.runtimeQuota(Runtime{Provider: "codex"}).Admitting {
+		t.Fatal("pool account without a facts id should fail open")
 	}
 }
 

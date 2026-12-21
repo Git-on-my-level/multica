@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -274,12 +275,17 @@ type quotaDecision struct {
 }
 
 func (g *quotaGate) EvaluateRuntime(rt Runtime, command string) quotaDecision {
-	open := quotaDecision{Admitting: true}
 	if g == nil {
-		return open
+		return quotaDecision{Admitting: true}
 	}
-	id := g.account(rt, command)
-	if id == "" {
+	return g.evaluateAccounts(g.account(rt, command))
+}
+
+// evaluateAccounts admits when any named account is under its ceiling, and
+// fails open when an account cannot be named.
+func (g *quotaGate) evaluateAccounts(ids ...string) quotaDecision {
+	open := quotaDecision{Admitting: true}
+	if g == nil || len(ids) == 0 || slices.Contains(ids, "") {
 		return open
 	}
 	g.mu.Lock()
@@ -293,7 +299,13 @@ func (g *quotaGate) EvaluateRuntime(rt Runtime, command string) quotaDecision {
 	if s == nil {
 		return open
 	}
-	return s.evaluate(id, now)
+	var q quotaDecision
+	for _, id := range ids {
+		if q = s.evaluate(id, now); q.Admitting {
+			return q
+		}
+	}
+	return q
 }
 
 func (s *quotaSnapshot) evaluate(id string, now time.Time) quotaDecision {
@@ -364,9 +376,15 @@ func (s *quotaSnapshot) evaluate(id string, now time.Time) quotaDecision {
 
 func (d *Daemon) runtimeQuota(rt Runtime) quotaDecision {
 	// A built-in runtime backed by an account pool picks its account after
-	// claim, and that selection already weighs each account's quota.
-	if rt.ProfileID == "" && d.accountPool != nil && len(d.accountPool.providers[strings.ToLower(rt.Provider)]) > 1 {
-		return quotaDecision{Admitting: true}
+	// claim, so admit while any pooled account is under its ceiling.
+	if rt.ProfileID == "" && d.accountPool != nil {
+		if pool := d.accountPool.providers[strings.ToLower(rt.Provider)]; len(pool) > 1 {
+			ids := make([]string, len(pool))
+			for i, spec := range pool {
+				ids[i] = spec.FactsID
+			}
+			return d.quotaGate.evaluateAccounts(ids...)
+		}
 	}
 	var command string
 	if rt.ProfileID != "" && d.quotaGate != nil {
