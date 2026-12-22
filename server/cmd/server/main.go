@@ -927,6 +927,7 @@ func main() {
 	if err := schedulerMgr.Register(scheduler.PluginHookScheduleDispatchJob(queries, h.PluginService)); err != nil {
 		slog.Warn("scheduler: failed to register plugin_hook_schedule_dispatch job", "error", err)
 	}
+	registerHeadroomBacklogPull(schedulerMgr, taskSvc)
 	// MUL-10578: finishes account deletions — leaving or deleting the
 	// account's workspaces and removing its personal data — and retries any
 	// the deletion request's own pass did not finish.
