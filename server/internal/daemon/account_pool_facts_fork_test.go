@@ -203,6 +203,7 @@ func TestAccountPoolDrainFailoverTransfersTheReservation(t *testing.T) {
 func TestAccountPoolStatusShowsFactsWithConfiguredLimits(t *testing.T) {
 	p, root := newTestPool(t, "codex", "codex-2")
 	t.Setenv(cli.TaskConfigRootEnv, root)
+	t.Setenv("CODEX_HOME", p.codexSharedHome())
 	p.factsFile = filepath.Join(root, "facts.json")
 	now := time.Now().UTC().Truncate(time.Second)
 	firstReset := now.Add(24 * time.Hour)
