@@ -187,6 +187,7 @@ A nova tentativa automática cobre apenas as falhas transitórias abaixo e se ap
 | Codex travado sem saída útil | 2 por padrão |
 | Falha ao baixar o pacote de skill | 2 por padrão (o processo do agente ainda não começou nesse ponto; pacotes já baixados vêm do cache local) |
 | Interrupção de rede da ferramenta | Até 3; a última tentativa começa após um intervalo de cerca de 5 segundos |
+| Limite de uso do provedor atingido ou falta de capacidade, quando o agente usa um pool de runtimes | Até 3; cada tentativa abre uma nova sessão em outro runtime, e as tentativas param quando nenhum runtime tem cota restante |
 
 Todos os demais motivos de falha (autenticação, cota, configuração, modelo e assim por diante) nunca são repetidos automaticamente; corrija a causa primeiro e tente novamente manualmente.
 

@@ -5925,6 +5925,7 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 		launcherPeer     *db.Agent
 		peerOverlay      runtimeMCPOverlayData
 		wantRetry        bool
+		poolFailover     bool
 		retryOverlay     runtimeMCPOverlayData
 		retryFireAt      pgtype.Timestamptz
 		retryMaxAttempts pgtype.Int4
@@ -5932,7 +5933,8 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 	hermesStartupFailure := taskfailure.HermesGatewayStartingDeadline(errMsg)
 	// Restoring a Trae session replays history, but the next prompt can still
 	// execute the same tool again. Older reporters cannot certify this turn.
-	if (retryableReasons[failureReason] || hermesStartupFailure) && (report.NoToolCallsStarted || !taskfailure.IsTraePromptStreamDisconnect(errMsg)) {
+	mayFailOver := launcherClaim == nil && failureReason == string(taskfailure.ReasonAgentProviderQuotaLimit)
+	if (retryableReasons[failureReason] || hermesStartupFailure || mayFailOver) && (report.NoToolCallsStarted || !taskfailure.IsTraePromptStreamDisconnect(errMsg)) {
 		if parent, perr := s.Queries.GetAgentTask(ctx, taskID); perr != nil {
 			slog.Warn("fail task auto-retry: load parent failed",
 				"task_id", util.UUIDToString(taskID), "error", perr)
@@ -5960,6 +5962,14 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 			wantRetry = ordinaryRetry || startupRecovery
 			if launcherClaim != nil {
 				wantRetry = launcherRecoveryEligible(parent, ordinaryRetry)
+			} else if poolFailoverEligible(failureReason, parent) {
+				if agent, aerr := s.Queries.GetAgent(ctx, parent.AgentID); aerr != nil {
+					slog.Warn("fail task pool failover: load agent failed",
+						"task_id", util.UUIDToString(taskID), "error", aerr)
+				} else if agentIsPooled(agent) {
+					poolFailover = true
+					wantRetry = true
+				}
 			}
 			if wantRetry {
 				// Persist the reason-aware effective budget into the child so the
@@ -5971,6 +5981,11 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 				// fire_at NULL so the child is created immediately-claimable.
 				if delay := taskRetryDelay(failureReason, parent); delay > 0 {
 					retryFireAt = pgtype.Timestamptz{Time: time.Now().Add(delay), Valid: true}
+				}
+				if poolFailover {
+					// Another subscription has nothing to wait out.
+					retryFireAt = pgtype.Timestamptz{}
+					retryMaxAttempts = poolFailoverBudget(parent)
 				}
 				if agent, aerr := s.Queries.GetAgent(ctx, parent.AgentID); aerr != nil {
 					// Best-effort: a missing overlay is not retry-fatal — the child
@@ -6157,7 +6172,9 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 		} else if failureReason == string(taskfailure.ReasonRuntimeOffline) || isInterruptedDaemonRecovery(failureReason, t) {
 			createRetry = createRetry && retryEligible(failureReason, t)
 		}
-		if createRetry && failureReason == string(taskfailure.ReasonAgentProviderCapacityOrRateLimit) {
+		if createRetry && poolFailover {
+			createRetry = poolFailoverEligible(failureReason, t)
+		} else if createRetry && failureReason == string(taskfailure.ReasonAgentProviderCapacityOrRateLimit) {
 			createRetry = retryEligible(failureReason, t)
 		}
 		if createRetry && launcherClaim == nil {
@@ -6224,10 +6241,22 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 				RuntimeMcpOverlay:       chosenOverlay.Overlay,
 				RuntimeConnectedApps:    chosenOverlay.ConnectedApps,
 			}
+			if poolFailover {
+				params.RequiredResumeSessionID = pgtype.Text{}
+				params.RequireSameSession = pgtype.Bool{}
+			}
 			var child db.AgentTaskQueue
 			var cerr error
 			if !targetAgent.Valid {
 				_, cerr = qtx.LockAgentForTaskEnqueue(ctx, t.AgentID)
+			}
+			if cerr == nil && poolFailover {
+				params.PoolFailover, cerr = nextPoolFailover(ctx, qtx, t)
+				if cerr == nil && params.PoolFailover == nil {
+					// Every runtime in the pool is exhausted, or the agent was
+					// pinned meanwhile: the failure stands.
+					cerr = pgx.ErrNoRows
+				}
 			}
 			if cerr == nil {
 				if launcherClaim == nil && hermesStartupFailure {
@@ -6278,6 +6307,7 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 					"task_id", util.UUIDToString(taskID),
 					"runtime_id", util.UUIDToString(t.RuntimeID),
 					"same_session_required", params.RequireSameSession.Bool,
+					"pool_failover", poolFailover,
 					"issue_id", util.UUIDToString(t.IssueID),
 					"agent_id", util.UUIDToString(t.AgentID),
 				)

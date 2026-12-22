@@ -1741,6 +1741,8 @@ WHERE id = (
                     AND r.provider = (a.runtime_selector->>'provider')
                     AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
                     AND COALESCE((r.headroom->>'admitting')::boolean, true)
+                    AND NOT COALESCE(atq.context->'pool_failover'->'runtime_ids' ? r.id::text, false)
+                    AND NOT COALESCE(atq.context->'pool_failover'->'accounts' ? (r.headroom->>'quota_account'), false)
                     AND (
                         r.visibility = 'public'
                         OR (
@@ -2951,7 +2953,8 @@ INSERT INTO agent_task_queue (
     originator_source, rerun_of_task_id, id
 )
 SELECT
-    p.agent_id, COALESCE(a.runtime_id, p.runtime_id), 'queued', p.priority, p.context,
+    p.agent_id, COALESCE(a.runtime_id, p.runtime_id), 'queued', p.priority,
+    p.context - 'pool_failover',
     TRUE, p.is_leader_task, p.squad_id, p.usage_squad_id,
     $1, $1,
     $2, $3,
@@ -3245,7 +3248,9 @@ SELECT
     CASE WHEN $7::timestamptz IS NOT NULL THEN 'deferred' ELSE 'queued' END,
     CASE WHEN p.chat_session_id IS NOT NULL THEN GREATEST(p.priority, 3) ELSE p.priority END,
     p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary,
-    CASE WHEN COALESCE($5::boolean, false)
+    CASE WHEN $8::jsonb IS NOT NULL
+         THEN COALESCE(p.context, '{}'::jsonb) || jsonb_build_object('pool_failover', $8::jsonb)
+         WHEN COALESCE($5::boolean, false)
          THEN COALESCE(p.context, '{}'::jsonb) || jsonb_build_object('same_session_retry', jsonb_build_object(
              'runtime_id', p.runtime_id, 'session_id', p.session_id))
          WHEN $6::text IS NULL THEN p.context
@@ -3253,13 +3258,14 @@ SELECT
              'runtime_id', p.runtime_id, 'session_id', p.session_id))
     END,
     CASE WHEN p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity'
+              OR $8::jsonb IS NOT NULL
               OR COALESCE($3::uuid,
                           CASE WHEN NOT COALESCE($4::boolean, false) THEN a.runtime_id END,
                           p.runtime_id) IS DISTINCT FROM p.runtime_id THEN NULL
          ELSE p.session_id END,
     p.work_dir,
     p.attempt + CASE WHEN COALESCE($4::boolean, false) THEN 0 ELSE 1 END,
-    COALESCE($8::int, p.max_attempts), p.id,
+    COALESCE($9::int, p.max_attempts), p.id,
     CASE WHEN COALESCE($4::boolean, false)
          THEN p.force_fresh_session OR $2::uuid IS NOT NULL
          ELSE p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity' END,
@@ -3268,8 +3274,8 @@ SELECT
     p.usage_squad_id,
     p.originator_user_id,
     p.accountable_user_id,
-    $9,
     $10,
+    $11,
     p.originator_source, p.delegated_from_task_id, p.rule_version_id,
     p.trigger_evidence_kind, p.trigger_evidence_ref_id, p.id,
     p.chat_input_task_id, $7,
@@ -3280,7 +3286,7 @@ SELECT
     -- A retry continues its parent's work, so it keeps the parent's step (MUL-7420).
     p.workflow_step,
     -- Named new_task_id, not id: $1 above is the PARENT task's id.
-    COALESCE($11::uuid, gen_random_uuid())
+    COALESCE($12::uuid, gen_random_uuid())
 FROM agent_task_queue p
 LEFT JOIN agent a ON a.id = p.agent_id
 WHERE p.id = $1
@@ -3290,7 +3296,7 @@ WHERE p.id = $1
       p.status = 'failed'
       AND p.failure_reason = 'agent_error.provider_network'
       AND p.session_id = $6::text
-      AND p.runtime_id = $12::uuid
+      AND p.runtime_id = $13::uuid
       AND COALESCE(jsonb_typeof(p.context), 'object') = 'object'
       AND p.retired_session_id IS DISTINCT FROM p.session_id
       AND a.runtime_id = p.runtime_id
@@ -3333,6 +3339,7 @@ type CreateRetryTaskParams struct {
 	RequireSameSession      pgtype.Bool        `json:"require_same_session"`
 	RequiredResumeSessionID pgtype.Text        `json:"required_resume_session_id"`
 	FireAt                  pgtype.Timestamptz `json:"fire_at"`
+	PoolFailover            []byte             `json:"pool_failover"`
 	MaxAttempts             pgtype.Int4        `json:"max_attempts"`
 	RuntimeMcpOverlay       []byte             `json:"runtime_mcp_overlay"`
 	RuntimeConnectedApps    []byte             `json:"runtime_connected_apps"`
@@ -3369,6 +3376,11 @@ type CreateRetryTaskParams struct {
 // attempt was consumed. It can move the preserved input to an eligible peer,
 // or keep it deferred on the original health-gated runtime without losing it
 // to a newer pending task. All ordinary retry callers leave it NULL.
+//
+// pool_failover is the accumulated {runtime_ids, accounts} exclusion of a
+// pooled task whose provider capacity ran out. The child goes back to the pool
+// without the parent's session, and every pooled claim fence honours the
+// exclusion, so no later attempt lands on an exhausted runtime again.
 func (q *Queries) CreateRetryTask(ctx context.Context, arg CreateRetryTaskParams) (AgentTaskQueue, error) {
 	row := q.db.QueryRow(ctx, createRetryTask,
 		arg.ID,
@@ -3378,6 +3390,7 @@ func (q *Queries) CreateRetryTask(ctx context.Context, arg CreateRetryTaskParams
 		arg.RequireSameSession,
 		arg.RequiredResumeSessionID,
 		arg.FireAt,
+		arg.PoolFailover,
 		arg.MaxAttempts,
 		arg.RuntimeMcpOverlay,
 		arg.RuntimeConnectedApps,
@@ -7032,6 +7045,8 @@ WHERE (
           AND r.provider = (a.runtime_selector->>'provider')
           AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
           AND COALESCE((r.headroom->>'admitting')::boolean, true)
+          AND NOT COALESCE(atq.context->'pool_failover'->'runtime_ids' ? r.id::text, false)
+          AND NOT COALESCE(atq.context->'pool_failover'->'accounts' ? (r.headroom->>'quota_account'), false)
           AND (
               r.visibility = 'public'
               OR (
@@ -7171,6 +7186,8 @@ WHERE (atq.runtime_id = $1 OR atq.runtime_id IS NULL)
                 AND r.provider = (a.runtime_selector->>'provider')
                 AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
                 AND COALESCE((r.headroom->>'admitting')::boolean, true)
+                AND NOT COALESCE(atq.context->'pool_failover'->'runtime_ids' ? r.id::text, false)
+                AND NOT COALESCE(atq.context->'pool_failover'->'accounts' ? (r.headroom->>'quota_account'), false)
                 AND (
                     r.visibility = 'public'
                     OR (
@@ -7324,6 +7341,8 @@ WITH matched AS (
               AND r.provider = (a.runtime_selector->>'provider')
               AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
               AND COALESCE((r.headroom->>'admitting')::boolean, true)
+              AND NOT COALESCE(atq.context->'pool_failover'->'runtime_ids' ? r.id::text, false)
+              AND NOT COALESCE(atq.context->'pool_failover'->'accounts' ? (r.headroom->>'quota_account'), false)
               AND (
                   r.visibility = 'public'
                   OR (
@@ -9119,6 +9138,8 @@ WHERE (t.runtime_id = ANY($1::uuid[]) OR t.runtime_id IS NULL)
               AND r.provider = (a.runtime_selector->>'provider')
               AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
               AND COALESCE((r.headroom->>'admitting')::boolean, true)
+              AND NOT COALESCE(t.context->'pool_failover'->'runtime_ids' ? r.id::text, false)
+              AND NOT COALESCE(t.context->'pool_failover'->'accounts' ? (r.headroom->>'quota_account'), false)
           )
       )
   )
@@ -9273,6 +9294,8 @@ WITH due AS (
                   AND r.provider = (a.runtime_selector->>'provider')
                   AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
                   AND COALESCE((r.headroom->>'admitting')::boolean, true)
+                  AND NOT COALESCE(t.context->'pool_failover'->'runtime_ids' ? r.id::text, false)
+                  AND NOT COALESCE(t.context->'pool_failover'->'accounts' ? (r.headroom->>'quota_account'), false)
               )
           )
       )
@@ -9433,6 +9456,8 @@ WITH due AS (
                   AND r.provider = (a.runtime_selector->>'provider')
                   AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
                   AND COALESCE((r.headroom->>'admitting')::boolean, true)
+                  AND NOT COALESCE(t.context->'pool_failover'->'runtime_ids' ? r.id::text, false)
+                  AND NOT COALESCE(t.context->'pool_failover'->'accounts' ? (r.headroom->>'quota_account'), false)
               )
           )
       )

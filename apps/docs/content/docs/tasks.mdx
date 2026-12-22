@@ -193,6 +193,7 @@ Automatic retry covers only the transient faults below, and only applies to runs
 | Codex stalled with no meaningful output | 2 by default |
 | Skill bundle download failure | 2 by default (the agent process has not started at this point; already-downloaded bundles come from the local cache) |
 | Tool network interruption | Up to 3; the final attempt starts after a delay of about 5 seconds |
+| Provider usage limit reached or at capacity, when the agent targets a pool of runtimes | Up to 3; each attempt starts a fresh session on a different runtime, and retrying stops when no runtime with quota is left |
 
 For other failures such as authentication, quota, configuration, or model errors, fix the cause before retrying manually. A terminal Codex safety refusal on an issue run requires the new member comment described above.
 

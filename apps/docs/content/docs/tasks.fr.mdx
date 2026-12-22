@@ -193,6 +193,7 @@ La relance automatique ne couvre que les défaillances transitoires ci-dessous, 
 | Codex bloqué sans sortie utile | 2 par défaut |
 | Échec du téléchargement du bundle de skills | 2 par défaut (le processus de l'agent n'a pas encore démarré à ce stade ; les bundles déjà téléchargés proviennent du cache local) |
 | Interruption réseau de l'outil | Jusqu'à 3 ; la dernière tentative démarre après un délai d'environ 5 secondes |
+| Limite d'utilisation du fournisseur atteinte ou capacité insuffisante, lorsque l'agent cible un pool de runtimes | Jusqu'à 3 ; chaque tentative ouvre une nouvelle session sur un autre runtime, et les relances cessent quand aucun runtime n'a de quota restant |
 
 Pour les autres échecs, par exemple d’authentification, de quota, de configuration ou de modèle, corrigez la cause avant de relancer manuellement. Un refus de sécurité définitif de Codex sur une tâche exige le nouveau commentaire décrit ci-dessus.
 
