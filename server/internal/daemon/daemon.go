@@ -8784,7 +8784,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}
 	// Fork: pick the subscription account before anything reads the resume
 	// pointer, so a task moving accounts builds a cold prompt (account_pool_fork.go).
-	taskAccount := d.selectTaskAccount(provider, &task, usesCustomProfileCommand, taskLog)
+	taskAccount, err := d.selectTaskAccount(provider, &task, usesCustomProfileCommand, taskLog)
+	if err != nil {
+		return TaskResult{}, err
+	}
 	if task.RequireSameSession && task.PriorSessionID == "" {
 		return TaskResult{}, errors.New("automatic recovery cannot use the original session's account")
 	}

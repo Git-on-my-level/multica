@@ -18,12 +18,14 @@ var drainTestNow = time.Date(2026, 11, 24, 5, 30, 0, 0, time.UTC)
 func newDrainPool(t *testing.T, provider, defaultID, extraID, policy string) *accountPool {
 	t.Helper()
 	p, root := newTestPool(t, provider, extraID)
+	sharedCodexHome := p.codexSharedHome
 	p = newAccountPool(&cli.AccountPoolsConfig{
 		Policy:          policy,
 		FactsFile:       filepath.Join(root, "facts.json"),
 		DefaultFactsIDs: map[string]string{provider: defaultID},
 		Accounts:        map[string][]cli.AccountSpec{provider: p.providers[provider][1:]},
 	}, "", p.log)
+	p.codexSharedHome = sharedCodexHome
 	p.now = func() time.Time { return drainTestNow }
 	return p
 }
@@ -143,13 +145,19 @@ func TestAccountPoolDrainDebitsAndRetiresOnObservation(t *testing.T) {
 	writeAccountFacts(t, p, drainTestNow, codexDrainFacts(0.96, 0.16))
 	p.now = func() time.Time { return drainTestNow.Add(time.Second) }
 	log := slog.New(slog.DiscardHandler)
-	first := d.selectTaskAccount("codex", &Task{}, false, log)
+	first, err := d.selectTaskAccount("codex", &Task{}, false, log)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if first.spec.ID != "default" {
 		t.Fatalf("first task selected %s, want default", first.spec.ID)
 	}
 	expectNext := func(want string) {
 		t.Helper()
-		next := d.selectTaskAccount("codex", &Task{}, false, log)
+		next, err := d.selectTaskAccount("codex", &Task{}, false, log)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer next.release()
 		if next.spec.ID != want {
 			t.Fatalf("next task selected %s, want %s", next.spec.ID, want)
@@ -169,7 +177,10 @@ func TestAccountPoolDrainFailoverTransfersTheReservation(t *testing.T) {
 	d := &Daemon{accountPool: p}
 	writeAccountFacts(t, p, drainTestNow, codexDrainFacts(0.96, 0.16))
 	log := slog.New(slog.DiscardHandler)
-	lease := d.selectTaskAccount("codex", &Task{}, false, log)
+	lease, err := d.selectTaskAccount("codex", &Task{}, false, log)
+	if err != nil {
+		t.Fatal(err)
+	}
 	observeFirst := lease.observeRateLimits(nil)
 	lease.attempted = true
 	if !lease.failover(agent.Result{Status: "failed", Error: "You've hit your weekly limit"}, log) {

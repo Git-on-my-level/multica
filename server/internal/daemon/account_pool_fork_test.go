@@ -35,7 +35,7 @@ func newTestPool(t *testing.T, provider string, ids ...string) (*accountPool, st
 			if err := os.MkdirAll(home, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"id":"`+id+`"}`), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"OPENAI_API_KEY":"`+id+`"}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			specs = append(specs, cli.AccountSpec{ID: id, Home: home})
@@ -51,7 +51,7 @@ func newTestPool(t *testing.T, provider string, ids ...string) (*accountPool, st
 	if err := os.MkdirAll(defaultHome, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(defaultHome, "auth.json"), []byte(`{"id":"default"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(defaultHome, "auth.json"), []byte(`{"OPENAI_API_KEY":"default"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	p := newAccountPool(&cli.AccountPoolsConfig{Accounts: map[string][]cli.AccountSpec{provider: specs}}, filepath.Join(root, "state.json"), slog.New(slog.DiscardHandler))
@@ -157,6 +157,16 @@ func TestRankSkipsMissingLogin(t *testing.T) {
 	}
 }
 
+func TestRankSkipsCodexLoginWithoutAuthMaterial(t *testing.T) {
+	p, _ := newTestPool(t, "codex", "codex-2")
+	if err := os.WriteFile(filepath.Join(p.codexSharedHome(), "auth.json"), []byte(`{"OPENAI_API_KEY":null,"tokens":null}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := rankedIDs(p, "codex"); len(got) != 1 || got[0] != "codex-2" {
+		t.Fatalf("rank = %v, want [codex-2]", got)
+	}
+}
+
 func TestSelectTaskAccountStaysOnSessionAccount(t *testing.T) {
 	p, _ := newTestPool(t, "claude", "claude-2")
 	d := &Daemon{accountPool: p}
@@ -165,7 +175,10 @@ func TestSelectTaskAccountStaysOnSessionAccount(t *testing.T) {
 	setSnapshot(p, "claude", "default", snapshotWith(agent.RateLimitWindow{Kind: "weekly", UsedPercent: pct(50), ResetsAt: at(72 * time.Hour)}))
 	setSnapshot(p, "claude", "claude-2", snapshotWith(agent.RateLimitWindow{Kind: "weekly", UsedPercent: pct(10), ResetsAt: at(time.Hour)}))
 	task := Task{PriorSessionID: "sess-1"}
-	lease := d.selectTaskAccount("claude", &task, false, slog.New(slog.DiscardHandler))
+	lease, err := d.selectTaskAccount("claude", &task, false, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if lease == nil || lease.spec.ID != "default" {
 		t.Fatalf("lease = %+v, want default", lease)
 	}
@@ -180,7 +193,10 @@ func TestSelectTaskAccountDropsResumeWhenSessionAccountIsSpent(t *testing.T) {
 	setSnapshot(p, "claude", "claude-2", snapshotWith(agent.RateLimitWindow{Kind: "weekly", UsedPercent: pct(99), ResetsAt: at(time.Hour)}))
 	p.state.Sessions = map[string]accountBound{accountKey("claude", "sess-2"): {Account: "claude-2", At: poolTestNow}}
 	task := Task{PriorSessionID: "sess-2"}
-	lease := d.selectTaskAccount("claude", &task, false, slog.New(slog.DiscardHandler))
+	lease, err := d.selectTaskAccount("claude", &task, false, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if lease == nil || lease.spec.ID != "default" {
 		t.Fatalf("lease = %+v, want default", lease)
 	}
@@ -193,13 +209,13 @@ func TestSelectTaskAccountBypass(t *testing.T) {
 	p, _ := newTestPool(t, "claude", "claude-2")
 	d := &Daemon{accountPool: p}
 	log := slog.New(slog.DiscardHandler)
-	if d.selectTaskAccount("claude", &Task{}, true, log) != nil {
+	if lease, err := d.selectTaskAccount("claude", &Task{}, true, log); err != nil || lease != nil {
 		t.Fatal("custom runtime commands bypass the pool")
 	}
-	if d.selectTaskAccount("claude", &Task{Agent: &AgentData{CustomEnv: map[string]string{"ANTHROPIC_API_KEY": "k"}}}, false, log) != nil {
+	if lease, err := d.selectTaskAccount("claude", &Task{Agent: &AgentData{CustomEnv: map[string]string{"ANTHROPIC_API_KEY": "k"}}}, false, log); err != nil || lease != nil {
 		t.Fatal("an agent pinned by custom_env bypasses the pool")
 	}
-	if d.selectTaskAccount("codex", &Task{}, false, log) != nil {
+	if lease, err := d.selectTaskAccount("codex", &Task{}, false, log); err != nil || lease != nil {
 		t.Fatal("a provider without accounts has no lease")
 	}
 }
@@ -208,7 +224,10 @@ func TestFailoverMarksExhaustedAndMovesOn(t *testing.T) {
 	p, _ := newTestPool(t, "claude", "claude-2")
 	d := &Daemon{accountPool: p}
 	log := slog.New(slog.DiscardHandler)
-	lease := d.selectTaskAccount("claude", &Task{}, false, log)
+	lease, err := d.selectTaskAccount("claude", &Task{}, false, log)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if lease.spec.ID != "default" {
 		t.Fatalf("first pick = %s", lease.spec.ID)
 	}
@@ -274,15 +293,40 @@ func TestApplyEnvCodexRelinksAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(taskHome, "auth.json"))
-	if err != nil || string(raw) != `{"id":"codex-2"}` {
+	if err != nil || string(raw) != `{"OPENAI_API_KEY":"codex-2"}` {
 		t.Fatalf("auth.json = %q, %v", raw, err)
 	}
 	lease.spec = p.providers["codex"][0]
 	if err := lease.applyEnv(map[string]string{}, taskHome); err != nil {
 		t.Fatal(err)
 	}
-	if raw, _ := os.ReadFile(filepath.Join(taskHome, "auth.json")); string(raw) != `{"id":"default"}` {
+	if raw, _ := os.ReadFile(filepath.Join(taskHome, "auth.json")); string(raw) != `{"OPENAI_API_KEY":"default"}` {
 		t.Fatalf("auth.json after switching back = %q", raw)
+	}
+}
+
+func TestApplyEnvCodexRejectsLoginWithoutAuthMaterial(t *testing.T) {
+	p, root := newTestPool(t, "codex", "codex-2")
+	if err := os.WriteFile(filepath.Join(root, "codex-2", "auth.json"), []byte(`{"OPENAI_API_KEY":null,"tokens":null}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lease := &taskAccount{pool: p, provider: "codex", spec: p.providers["codex"][1], tried: map[string]bool{}}
+	if err := lease.applyEnv(map[string]string{}, filepath.Join(root, "task-codex-home")); err == nil {
+		t.Fatal("empty login must fail before Codex can launch")
+	}
+}
+
+func TestSelectTaskAccountRefusesWhenNoCodexLoginHasAuthMaterial(t *testing.T) {
+	p, root := newTestPool(t, "codex", "codex-2")
+	for _, path := range []string{filepath.Join(p.codexSharedHome(), "auth.json"), filepath.Join(root, "codex-2", "auth.json")} {
+		if err := os.WriteFile(path, []byte(`{"OPENAI_API_KEY":null,"tokens":null}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := &Daemon{accountPool: p}
+	lease, err := d.selectTaskAccount("codex", &Task{}, false, slog.New(slog.DiscardHandler))
+	if err == nil || lease != nil {
+		t.Fatalf("selection = (%v, %v), want a pre-launch error and no lease", lease, err)
 	}
 }
 

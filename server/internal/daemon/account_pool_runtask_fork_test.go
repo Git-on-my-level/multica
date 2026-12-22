@@ -86,7 +86,10 @@ cat >/dev/null
 	}
 
 	// The spent account stays out of the way for the next task.
-	next := d.selectTaskAccount("claude", &Task{}, false, logger)
+	next, err := d.selectTaskAccount("claude", &Task{}, false, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if next == nil || next.spec.ID != "claude-2" {
 		t.Fatalf("next task account = %+v, want claude-2", next)
 	}

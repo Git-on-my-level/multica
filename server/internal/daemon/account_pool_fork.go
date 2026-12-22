@@ -261,13 +261,14 @@ func accountPressure(s *agent.RateLimitSnapshot, now time.Time) (ratio float64, 
 }
 
 // usable reports whether the account's credentials are present on this
-// machine. A missing login is skipped rather than launched into a failure.
+// machine. A missing or empty login is skipped rather than launched into a
+// provider request that has no credential to send.
 func (p *accountPool) usable(provider string, spec cli.AccountSpec) bool {
-	if spec.ID == cli.DefaultAccountID {
-		return true
-	}
 	switch provider {
 	case "claude":
+		if spec.ID == cli.DefaultAccountID {
+			return true
+		}
 		if spec.Executable != "" {
 			info, err := os.Stat(spec.Executable)
 			if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
@@ -281,10 +282,48 @@ func (p *accountPool) usable(provider string, spec cli.AccountSpec) bool {
 		}
 		return true
 	case "codex":
-		_, err := os.Stat(filepath.Join(spec.Home, "auth.json"))
-		return err == nil
+		home := spec.Home
+		if spec.ID == cli.DefaultAccountID {
+			home = p.codexSharedHome()
+		}
+		return validateCodexAuth(filepath.Join(home, "auth.json")) == nil
 	}
 	return false
+}
+
+func validateCodexAuth(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var doc struct {
+		OpenAIAPIKey string `json:"OPENAI_API_KEY"`
+		Tokens       *struct {
+			AccessToken string `json:"access_token"`
+		} `json:"tokens"`
+		PersonalAccessToken string          `json:"personal_access_token"`
+		AgentIdentity       json.RawMessage `json:"agent_identity"`
+		BedrockAPIKey       json.RawMessage `json:"bedrock_api_key"`
+		BedrockAccessKeys   json.RawMessage `json:"bedrock_access_keys"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("parse auth.json: %w", err)
+	}
+	if strings.TrimSpace(doc.OpenAIAPIKey) != "" || strings.TrimSpace(doc.PersonalAccessToken) != "" ||
+		(doc.Tokens != nil && strings.TrimSpace(doc.Tokens.AccessToken) != "") {
+		return nil
+	}
+	for _, material := range []json.RawMessage{doc.AgentIdentity, doc.BedrockAPIKey, doc.BedrockAccessKeys} {
+		var text string
+		if json.Unmarshal(material, &text) == nil && strings.TrimSpace(text) != "" {
+			return nil
+		}
+		var object map[string]json.RawMessage
+		if json.Unmarshal(material, &object) == nil && len(object) > 0 {
+			return nil
+		}
+	}
+	return errors.New("auth.json contains no credentials")
 }
 
 type accountCandidate struct {
@@ -380,15 +419,15 @@ var accountPoolPinnedEnv = map[string][]string{
 // agent whose custom_env selects its own login). When the task would resume
 // a session owned by a different account than the one picked, the resume is
 // dropped so the run starts fresh with the continuity notice.
-func (d *Daemon) selectTaskAccount(provider string, task *Task, customCommand bool, taskLog *slog.Logger) *taskAccount {
+func (d *Daemon) selectTaskAccount(provider string, task *Task, customCommand bool, taskLog *slog.Logger) (*taskAccount, error) {
 	p := d.accountPool
 	if p == nil || customCommand || len(p.providers[provider]) == 0 {
-		return nil
+		return nil, nil
 	}
 	if task.Agent != nil {
 		for _, key := range accountPoolPinnedEnv[provider] {
 			if strings.TrimSpace(task.Agent.CustomEnv[key]) != "" {
-				return nil
+				return nil, nil
 			}
 		}
 	}
@@ -400,7 +439,7 @@ func (d *Daemon) selectTaskAccount(provider string, task *Task, customCommand bo
 		if task.RequireSameSession {
 			task.PriorSessionID = ""
 		}
-		return nil
+		return nil, fmt.Errorf("account pool: no usable %s credentials", provider)
 	}
 	chosen := ranked[0]
 	sessionAccount := ""
@@ -421,7 +460,7 @@ func (d *Daemon) selectTaskAccount(provider string, task *Task, customCommand bo
 	if task.RequireSameSession && chosen.spec.ID != sessionAccount {
 		p.mu.Unlock()
 		task.PriorSessionID = ""
-		return nil
+		return nil, nil
 	}
 	p.reserveLocked(provider, chosen.spec.ID)
 	p.mu.Unlock()
@@ -434,7 +473,7 @@ func (d *Daemon) selectTaskAccount(provider string, task *Task, customCommand bo
 	}
 	taskLog.Info("account pool: selected account", "provider", provider, "account", chosen.spec.ID,
 		"used", fmt.Sprintf("%.2f", chosen.ratio), "tier", chosen.tier)
-	return &taskAccount{pool: p, provider: provider, spec: chosen.spec, tried: map[string]bool{chosen.spec.ID: true}}
+	return &taskAccount{pool: p, provider: provider, spec: chosen.spec, tried: map[string]bool{chosen.spec.ID: true}}, nil
 }
 
 // executable returns the launcher for this account, or defaultPath.
@@ -479,12 +518,12 @@ func (t *taskAccount) applyEnv(env map[string]string, codexHome string) error {
 // account's own auth.json, the same sharing execenv sets up for the default
 // login, so token refreshes land in the account's home.
 func linkCodexAuth(codexHome, source string) error {
+	if err := validateCodexAuth(source); err != nil {
+		return fmt.Errorf("account pool: codex auth %s: %w", source, err)
+	}
 	dst := filepath.Join(codexHome, "auth.json")
 	if current, err := os.Readlink(dst); err == nil && current == source {
 		return nil
-	}
-	if _, err := os.Stat(source); err != nil {
-		return fmt.Errorf("account pool: codex auth %s: %w", source, err)
 	}
 	tmp := dst + ".account-pool.tmp"
 	_ = os.Remove(tmp)
