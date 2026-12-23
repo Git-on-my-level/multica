@@ -107,7 +107,7 @@ func TestMuseAppInfrastructureRecoveryPolicies(t *testing.T) {
 					rows, err = testHandler.TaskService.FailTasksForOfflineRuntimes(t.Context(), db.FailTasksForOfflineRuntimesParams{ReconnectGraceSecs: 60, MaxPerTick: 10000})
 				case "timeout":
 					wantReason = "timeout"
-					rows, err = testHandler.TaskService.FailStaleTasks(t.Context(), db.FailStaleTasksParams{DispatchTimeoutSecs: 60, RunningTimeoutSecs: 60, RuntimeStaleSecs: 60, RuntimeReconnectGraceSecs: 60})
+					rows, err = testHandler.TaskService.FailStaleTasks(t.Context(), db.FailStaleTasksParams{DispatchTimeoutSecs: 60, RunningTimeoutSecs: 60, RuntimeReconnectGraceSecs: 60})
 				}
 				if err != nil {
 					t.Fatal(err)

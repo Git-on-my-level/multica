@@ -789,15 +789,16 @@ func saveConditionDiagnostic(ctx context.Context, q *db.Queries, w db.IssueWakeu
 // covers the done and closed status categories; Cancelled is closed without
 // finishing.
 type subIssue struct {
-	ID        pgtype.UUID
-	Stage     pgtype.Int4
-	Closed    bool
-	Cancelled bool
-	Backlog   bool
+	ID          pgtype.UUID
+	Stage       pgtype.Int4
+	Closed      bool
+	Cancelled   bool
+	Parked      bool
+	HasAssignee bool
 }
 
 func loadSubIssues(ctx context.Context, tx pgx.Tx, q *db.Queries, parent, workspace pgtype.UUID) ([]subIssue, error) {
-	rows, err := tx.Query(ctx, "SELECT id,status,stage FROM issue WHERE parent_issue_id=$1 AND workspace_id=$2 ORDER BY id", parent, workspace)
+	rows, err := tx.Query(ctx, "SELECT id,status,stage,assignee_id FROM issue WHERE parent_issue_id=$1 AND workspace_id=$2 ORDER BY id", parent, workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -806,10 +807,12 @@ func loadSubIssues(ctx context.Context, tx pgx.Tx, q *db.Queries, parent, worksp
 	for rows.Next() {
 		var ch subIssue
 		var status string
-		if err = rows.Scan(&ch.ID, &status, &ch.Stage); err != nil {
+		var assigneeID pgtype.UUID
+		if err = rows.Scan(&ch.ID, &status, &ch.Stage, &assigneeID); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		ch.HasAssignee = assigneeID.Valid
 		children = append(children, ch)
 		statuses = append(statuses, status)
 	}
@@ -818,6 +821,7 @@ func loadSubIssues(ctx context.Context, tx pgx.Tx, q *db.Queries, parent, worksp
 		return nil, err
 	}
 	categories := map[string]string{}
+	parkedCache := map[string]bool{}
 	for i, status := range statuses {
 		category, ok := categories[status]
 		if !ok {
@@ -826,7 +830,14 @@ func loadSubIssues(ctx context.Context, tx pgx.Tx, q *db.Queries, parent, worksp
 			}
 			categories[status] = category
 		}
-		children[i].Backlog = statuses[i] == "backlog"
+		parked, pOK := parkedCache[status]
+		if !pOK {
+			if parked, err = issuestatus.IsParkedWithError(ctx, q, workspace, status); err != nil {
+				return nil, err
+			}
+			parkedCache[status] = parked
+		}
+		children[i].Parked = parked
 		children[i].Closed = category == "done" || category == "closed"
 		children[i].Cancelled = category == "closed"
 	}
@@ -938,7 +949,7 @@ func recordConditionMet(ctx context.Context, q *db.Queries, w db.IssueWakeup, ob
 
 func stageNeedsPromotion(children []subIssue, stage int32) bool {
 	for _, ch := range children {
-		if ch.Stage.Valid && ch.Stage.Int32 == stage && ch.Backlog && !ch.Closed {
+		if ch.Stage.Valid && ch.Stage.Int32 == stage && !ch.Closed && (ch.Parked || !ch.HasAssignee) {
 			return true
 		}
 	}

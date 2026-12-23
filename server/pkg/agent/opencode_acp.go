@@ -399,6 +399,7 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 	var output strings.Builder
 	activity := make(chan struct{}, 1)
 	promptDone := make(chan hermesPromptResult, 1)
+	supplements := &opencodeSupplementSession{ctx: runCtx}
 
 	c := &hermesClient{
 		cfg:                        b.cfg,
@@ -412,6 +413,7 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 		// only the turn this run prompts is this run's transcript.
 		acceptNotification: func(string) bool { return streaming.Load() },
 		acceptUpdate: func(updateType string, update json.RawMessage) bool {
+			supplements.observeUpdate(updateType)
 			if updateType == "tool_call" || updateType == "tool_call_update" {
 				return true
 			}
@@ -439,6 +441,7 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 			trySend(msgCh, msg)
 		},
 		onPromptDone: func(result hermesPromptResult) {
+			supplements.ended.Store(true)
 			select {
 			case promptDone <- result:
 			default:
@@ -446,9 +449,11 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 		},
 	}
 
+	supplements.request = c.request
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
+		defer supplements.ended.Store(true)
 		scanner := newAgentStreamScanner(stdout)
 		for scanner.Scan() {
 			if line := strings.TrimSpace(scanner.Text()); line != "" {
@@ -490,7 +495,7 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 				}
 			}
 			procCancel() // group SIGKILL; a no-op for a group that already exited
-			_ = cmd.Wait()
+			_ = waitOwnedProcessLeader(cmd)
 			<-readerDone
 			<-stderrDone
 			releaseProcessGroup(cmd)
@@ -500,6 +505,7 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 
 	go func() {
 		defer close(msgCh)
+		defer supplements.ended.Store(true)
 		defer close(resCh)
 		defer cancel()
 		// Setup paths return early; a cancelled or timed-out setup is torn
@@ -545,7 +551,9 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 			result(status, errText, "", false)
 			return
 		}
-		mcpServers = filterACPMcpServersByCapability(mcpServers, extractACPMcpCapabilities(initResult), "opencode", b.cfg)
+		var mcpDropNotice string
+		mcpServers, mcpDropNotice = filterACPMcpServersForTurn(mcpServers, extractACPMcpCapabilities(initResult), "opencode", b.cfg)
+		supplements.supported = opencodeSteeringSupported(initResult)
 
 		var sessionID string
 		var sessionResult json.RawMessage
@@ -596,6 +604,7 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 			sessionResult = created
 		}
 		c.sessionID = sessionID
+		supplements.sessionID = sessionID
 
 		model, level := opencodeACPSplitModel(opts.Model, opts.ThinkingLevel)
 		options, err := opencodeACPSelectModel(runCtx, c.request, sessionID, model, sessionResult)
@@ -627,13 +636,20 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 		go func() {
 			_, err := c.requestAndNotifySent(context.Background(), "session/prompt", map[string]any{
 				"sessionId": sessionID,
-				"prompt":    []map[string]any{{"type": "text", "text": prompt}},
-			}, func() { promptSent.Store(true) })
+				"prompt":    []map[string]any{{"type": "text", "text": prompt + mcpDropNotice}},
+			}, func() {
+				promptSent.Store(true)
+				supplements.sent.Store(true)
+			})
+			supplements.ended.Store(true)
 			promptCh <- promptOutcome{err: err}
 		}()
 
 		finalStatus := "completed"
 		var finalError string
+		// promptStopReason is the session/prompt stopReason, judged by
+		// failACPRunOnStopReason once every more specific outcome check ran.
+		var promptStopReason string
 		var promptErr error
 		answered := false
 		select {
@@ -678,16 +694,9 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 		case promptErr != nil:
 			finalStatus, finalError = "failed", fmt.Sprintf("opencode session/prompt failed: %v", promptErr)
 		case havePrompt:
-			switch pr.stopReason {
-			case "", "end_turn":
-			case "cancelled":
+			promptStopReason = pr.stopReason
+			if pr.stopReason == "cancelled" {
 				finalStatus, finalError = "aborted", "opencode cancelled the turn"
-			case "max_tokens":
-				finalStatus, finalError = "failed", "opencode stopped: the model hit its output length limit"
-			case "refusal":
-				finalStatus, finalError = "failed", "opencode stopped: the provider refused the request"
-			default:
-				finalStatus, finalError = "failed", "opencode stopped: "+pr.stopReason
 			}
 		}
 		if answered && runCtx.Err() == nil {
@@ -703,6 +712,9 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 		finalOutput := output.String()
 		outputMu.Unlock()
 		finalStatus, finalError = promoteACPResultOnProviderError(finalStatus, finalError, finalOutput, providerErr)
+		// session/prompt also answers successfully for a refused or capped turn;
+		// fail it here unless a more specific check above already explained it.
+		finalStatus, finalError = failACPRunOnStopReason("opencode", finalStatus, finalError, promptStopReason)
 
 		usage, usageErr := opencodeACPTurnUsage(b.cfg, execPath, env, cwd, sessionID, turnStart, usesV2)
 		if usageErr != nil {
@@ -745,7 +757,12 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 		}
 	}()
 
-	return &Session{Messages: msgCh, Result: resCh}, nil
+	session := &Session{Messages: msgCh, Result: resCh}
+	if opts.EnableTaskSupplement && OpenCodeSupportsTaskSupplement(b.cfg, opts) {
+		session.Supplement = supplements.send
+		session.SupplementReady = supplements.ready
+	}
+	return session, nil
 }
 
 // opencodeACPNotify writes a JSON-RPC notification (no id, no response).

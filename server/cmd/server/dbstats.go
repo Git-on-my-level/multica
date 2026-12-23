@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/dbstartup"
+	"github.com/multica-ai/multica/server/internal/querycancel"
 )
 
 const (
@@ -103,7 +104,18 @@ func newSizedDBPool(ctx context.Context, dbURL string, connectTimeout time.Durat
 	if privateRuntimePeers != "" {
 		cfg.ConnConfig.RuntimeParams[privateRuntimePeersSetting] = privateRuntimePeers
 	}
+	// Lets the request logger and HTTP metrics record a request as 499 when
+	// its query failed because the client disconnected.
+	cfg.ConnConfig.Tracer = querycancel.Tracer{}
 	return pgxpool.NewWithConfig(ctx, cfg)
+}
+
+func newDBPool(ctx context.Context, dbURL string, connectTimeout time.Duration) (*pgxpool.Pool, error) {
+	return newSizedDBPool(ctx, dbURL, connectTimeout, dbPoolSizing{}, "")
+}
+
+func newReplicaDBPool(ctx context.Context, dbURL string, connectTimeout time.Duration) (*pgxpool.Pool, error) {
+	return newSizedDBPool(ctx, dbURL, connectTimeout, dbPoolSizing{}, "")
 }
 
 func applyPoolSizing(cfg *pgxpool.Config, dbURL string, sizing dbPoolSizing) {

@@ -3,17 +3,16 @@ import { describe, expect, it } from "vitest";
 import { getProjectProgress } from "./project-issue-metrics";
 
 describe("getProjectProgress", () => {
-  it("surfaces project-level totals from the project record when progress is absent", () => {
-    const progress = getProjectProgress({ issue_count: 9, done_count: 5 });
-
-    expect(progress).toEqual({
+  it("falls back to issue_count / done_count from servers without progress", () => {
+    expect(getProjectProgress({ issue_count: 4, done_count: 1 })).toEqual({
       unit: "issues",
-      scope: 9,
-      completed: 5,
+      scope: 4,
+      completed: 1,
       started: 0,
-      unstarted: 4,
+      unstarted: 3,
       cancelled: 0,
-      percent: 55,
+      percent: 25,
     });
+    expect(getProjectProgress({ issue_count: 0, done_count: 0 }).percent).toBe(0);
   });
 });

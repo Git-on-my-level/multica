@@ -43,14 +43,12 @@ import {
 } from "@multica/core/issues/comment-trigger-outcomes";
 import { useWSEvent, useWSReconnect } from "@multica/core/realtime";
 import { removeCommentSubtree } from "@multica/core/issues/comment-deletion";
-import { MAX_PINNED_COMMENTS } from "@multica/core/issues/pinned-comments";
-import { useCommentDraftStore } from "@multica/core/issues/stores";
+import { useCommentBodyFoldStore, useCommentDraftStore } from "@multica/core/issues/stores";
 import {
   mergeTimelineWithPendingComments,
   selectPendingComments,
   usePendingCommentsStore,
 } from "@multica/core/issues/stores/pending-comments-store";
-import { errorCode } from "@multica/core/api";
 import { toast } from "sonner";
 import { useT } from "../../i18n";
 import { commentWriteErrorMessage } from "../comment-write-error";
@@ -192,7 +190,13 @@ export function useIssueTimeline(issueId: string, userId?: string, focusCommentI
         if (comment.issue_id !== issueId) return;
         // Reconcile any matching optimistic pending bubble before appending so
         // the server entry replaces it in place with zero duplicate flash.
-        usePendingCommentsStore.getState().matchIncomingComment(issueId, comment);
+        const matchedClientId = usePendingCommentsStore.getState().matchIncomingComment(issueId, comment);
+        if (matchedClientId) {
+          const foldStore = useCommentBodyFoldStore.getState();
+          if (foldStore.expandedIds.has(matchedClientId)) {
+            foldStore.expand(comment.id, { instant: true });
+          }
+        }
         appendTimelineEntry(qc, issueId, commentToTimelineEntry(comment));
       },
       [qc, issueId],
@@ -468,6 +472,7 @@ export function useIssueTimeline(issueId: string, userId?: string, focusCommentI
           suppressAgentIds: pending.suppressAgentIds,
           steerTaskIds: pending.steerTaskIds,
           clientId,
+          idempotencyKey: pending.idempotencyKey,
           authorId: userId,
         });
         warnUnhandledTriggers(comment?.trigger_outcomes, comment?.content);
@@ -580,13 +585,11 @@ export function useIssueTimeline(issueId: string, userId?: string, focusCommentI
         await pinCommentAsync({ commentId, pinned });
       } catch (err) {
         toast.error(
-          errorCode(err) === "pinned_comment_limit"
-            ? t(($) => $.comment.pin.limit_reached, { max: MAX_PINNED_COMMENTS })
-            : err instanceof Error && err.message
-              ? err.message
-              : pinned
-                ? t(($) => $.comment.pin.pin_failed)
-                : t(($) => $.comment.pin.unpin_failed),
+          err instanceof Error && err.message
+            ? err.message
+            : pinned
+              ? t(($) => $.comment.pin.pin_failed)
+              : t(($) => $.comment.pin.unpin_failed),
         );
       }
     },

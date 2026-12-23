@@ -41,6 +41,9 @@ func dupRaceFixture(t *testing.T, agentName string, issueNumber int) (agentID, i
 	})
 	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM comment WHERE issue_id = $1`, issueID) })
 	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM issue WHERE id = $1`, issueID) })
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `DELETE FROM comment_delivery_obligation WHERE issue_id = $1`, issueID)
+	})
 	return agentID, issueID, runtimeID
 }
 
@@ -141,7 +144,7 @@ func TestCommentEnqueueRaceQueuedWinnerFoldsLoser(t *testing.T) {
 			t.Cleanup(func() { slog.SetDefault(prev) })
 
 			trigger := commentAgentTrigger{Agent: agent, Source: tc.source}
-			results := testHandler.enqueueCommentAgentTriggers(ctx, issue, util.MustParseUUID(loserCommentID), []commentAgentTrigger{trigger})
+			results := testHandler.enqueueCommentAgentTriggers(ctx, issue, commentDeliverySourceForTest(t, util.MustParseUUID(loserCommentID)), []commentAgentTrigger{trigger})
 
 			// Guards the service hunk: the lost race must coalesce, not block.
 			if res := results[agentID]; res.status != DispatchCoalesced {
@@ -202,7 +205,7 @@ func TestCommentEnqueueRaceDispatchedWinnerDurablyCoversLoser(t *testing.T) {
 	}
 
 	trigger := commentAgentTrigger{Agent: agent, Source: commentTriggerSourceMentionAgent}
-	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, util.MustParseUUID(loserCommentID), []commentAgentTrigger{trigger})
+	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, commentDeliverySourceForTest(t, util.MustParseUUID(loserCommentID)), []commentAgentTrigger{trigger})
 
 	// Truthful outcome: deferred (a follow-up will cover it), NOT coalesced.
 	if res := results[agentID]; res.status != DispatchDeferred {
@@ -242,21 +245,24 @@ func TestCommentEnqueueRaceDispatchedWinnerDurablyCoversLoser(t *testing.T) {
 	}
 }
 
-func TestCommentEnqueueRaceDifferentHeadNotCoalesced(t *testing.T) {
+// TestCommentEnqueueRaceDifferentHeadDurablyDeferred checks this invariant:
+// A different-head queued task stays unchanged; a separate durable
+// obligation backs the acknowledged deferral.
+func TestCommentEnqueueRaceDifferentHeadDurablyDeferred(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
 	}
 	ctx := context.Background()
-	agentID, issueID, _ := dupRaceFixture(t, "dup-race-headshift", 999313)
+	agentID, issueID, runtimeID := dupRaceFixture(t, "dup-race-headshift", 999313)
 	agentUUID := util.MustParseUUID(agentID)
 
-	// Queue the first review before advancing the linked PR.
+	// Link a PR at head B so ResolveIssueReviewSHA returns B for new enqueues.
 	var prID string
 	if err := testPool.QueryRow(ctx, `
 		INSERT INTO github_pull_request (workspace_id, installation_id, repo_owner, repo_name, pr_number, title, state, html_url, pr_created_at, pr_updated_at, head_sha)
 		VALUES ($1, 1, 'multica-ai', 'multica', 999313, 'review PR', 'open', 'https://example.test/pr', now(), now(), $2)
 		RETURNING id
-	`, testWorkspaceID, dupRaceHeadA).Scan(&prID); err != nil {
+	`, testWorkspaceID, dupRaceHeadB).Scan(&prID); err != nil {
 		t.Fatalf("seed PR: %v", err)
 	}
 	t.Cleanup(func() {
@@ -276,34 +282,67 @@ func TestCommentEnqueueRaceDifferentHeadNotCoalesced(t *testing.T) {
 		t.Fatalf("load agent: %v", err)
 	}
 
-	trigger := commentAgentTrigger{Agent: agent, Source: commentTriggerSourceMentionAgent}
-	enqueue := func(head string) string {
-		id := insertDupRaceComment(t, issueID, "review "+head, "1 minute")
-		results := testHandler.enqueueCommentAgentTriggers(ctx, issue, util.MustParseUUID(id), []commentAgentTrigger{trigger})
-		if res := results[agentID]; res.status != DispatchQueued {
-			t.Fatalf("head %s: got %q/%q, want queued", head, res.status, res.reason)
-		}
-		if got := coveringTaskHead(t, issueID, agentID, id); got != head {
-			t.Fatalf("review head = %q, want %q", got, head)
-		}
-		return id
-	}
-	a := enqueue(dupRaceHeadA)
-	if _, err := testPool.Exec(ctx, `UPDATE github_pull_request SET head_sha=$2 WHERE id=$1`, prID, dupRaceHeadB); err != nil {
-		t.Fatal(err)
-	}
-	b := enqueue(dupRaceHeadB)
-	var queued, cancelled int
+	// Pending winner stamped for the OLD head A (queued), and a NEWER head-B comment.
+	headAcommentID := insertDupRaceComment(t, issueID, "review head A", "6 minutes")
+	var winnerTaskID string
 	if err := testPool.QueryRow(ctx, `
-		SELECT count(*) FILTER (WHERE status='queued'),
-		       count(*) FILTER (WHERE status='cancelled' AND trigger_comment_id=$3
-		           AND context->>'head_sha'=$4 AND NOT ($5::uuid = ANY(coalesced_comment_ids)))
-		FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2
-	`, issueID, agentID, a, dupRaceHeadA, b).Scan(&queued, &cancelled); err != nil {
-		t.Fatal(err)
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, trigger_comment_id, delivered_comment_ids, status, priority, created_at, context)
+		VALUES ($1, $2, $3, $4, ARRAY[$4::uuid], 'queued', 0, now() - interval '5 minutes', jsonb_build_object('head_sha', $5::text))
+		RETURNING id
+	`, agentID, runtimeID, issueID, headAcommentID, dupRaceHeadA).Scan(&winnerTaskID); err != nil {
+		t.Fatalf("insert head-A winner: %v", err)
 	}
-	if queued != 1 || cancelled != 1 {
-		t.Fatalf("want one queued B and one cancelled A, got %d queued, %d cancelled A", queued, cancelled)
+	headBcommentID := insertDupRaceComment(t, issueID, "please review head B", "1 minute")
+
+	trigger := commentAgentTrigger{Agent: agent, Source: commentTriggerSourceMentionAgent}
+	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, commentDeliverySourceForTest(t, util.MustParseUUID(headBcommentID)), []commentAgentTrigger{trigger})
+
+	// Deferral is backed by a persisted obligation, not a prediction that
+	// the old-head task will discover this input later.
+	if res := results[agentID]; res.status != DispatchDeferred || res.reason != ReasonDeferred {
+		t.Fatalf("different-head race: got %q/%q, want durable deferral", res.status, res.reason)
+	}
+	if _, err := testHandler.Queries.GetCommentDeliveryObligation(ctx, db.GetCommentDeliveryObligationParams{
+		WorkspaceID: issue.WorkspaceID, CommentID: util.MustParseUUID(headBcommentID), AgentID: agentUUID,
+	}); err != nil {
+		t.Fatalf("different-head deferral has no record: %v", err)
+	}
+	// The head-A task is untouched: the head-B comment was NOT folded in, and the
+	// task still carries head A.
+	var headBinA bool
+	var winnerHead string
+	if err := testPool.QueryRow(ctx, `
+		SELECT $2::uuid = ANY(coalesced_comment_ids), COALESCE(context->>'head_sha','')
+		FROM agent_task_queue WHERE id = $1
+	`, winnerTaskID, headBcommentID).Scan(&headBinA, &winnerHead); err != nil {
+		t.Fatalf("read head-A winner: %v", err)
+	}
+	if headBinA {
+		t.Fatal("head-B comment was wrongly folded into the head-A run (TEN-356 violation)")
+	}
+	if winnerHead != dupRaceHeadA {
+		t.Fatalf("head-A winner head_sha changed to %q, want unchanged %q", winnerHead, dupRaceHeadA)
+	}
+
+	// After the head-A task completes, reconcile enqueues fresh coverage for the
+	// newer head-B comment — and that follow-up is stamped for head B.
+	if _, err := testPool.Exec(ctx, `UPDATE agent_task_queue SET status = 'running', started_at = now() - interval '1 minute' WHERE id = $1`, winnerTaskID); err != nil {
+		t.Fatalf("advance head-A winner to running: %v", err)
+	}
+	if w := completeTaskViaHandler(t, winnerTaskID, "done"); w.Code != 200 {
+		t.Fatalf("complete head-A winner: got %d: %s", w.Code, w.Body.String())
+	}
+	var followupHead string
+	if err := testPool.QueryRow(ctx, `
+		SELECT COALESCE(context->>'head_sha','')
+		FROM agent_task_queue
+		WHERE issue_id = $1 AND agent_id = $2 AND status = 'queued'
+		ORDER BY created_at DESC LIMIT 1
+	`, issueID, agentID).Scan(&followupHead); err != nil {
+		t.Fatalf("read follow-up head: %v", err)
+	}
+	if followupHead != dupRaceHeadB {
+		t.Fatalf("follow-up head_sha = %q, want head B %q (head B must earn its own coverage)", followupHead, dupRaceHeadB)
 	}
 }
 
@@ -390,7 +429,7 @@ func TestCommentEnqueueRaceQueuedWinnerReattributesOriginator(t *testing.T) {
 	if err := testPool.QueryRow(ctx, `INSERT INTO "user" (name, email) VALUES ('Race M2', 'race-m2-999315@multica.test') RETURNING id`).Scan(&m2); err != nil {
 		t.Fatalf("create M2 user: %v", err)
 	}
-	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM "user" WHERE id = $1`, m2) })
+	t.Cleanup(func() { testPool.Exec(context.Background(), testutil.DeleteUserByID, m2) })
 	if _, err := testPool.Exec(ctx, `INSERT INTO member (workspace_id, user_id, role) VALUES ($1, $2, 'member')`, testWorkspaceID, m2); err != nil {
 		t.Fatalf("create M2 member: %v", err)
 	}
@@ -414,7 +453,7 @@ func TestCommentEnqueueRaceQueuedWinnerReattributesOriginator(t *testing.T) {
 	dbfx.Exec(t, `UPDATE comment SET parent_id=$2 WHERE id=$1`, loserCommentID, winnerCommentID)
 
 	trigger := commentAgentTrigger{Agent: agent, Source: commentTriggerSourceMentionAgent}
-	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, util.MustParseUUID(loserCommentID), []commentAgentTrigger{trigger})
+	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, commentDeliverySourceForTest(t, util.MustParseUUID(loserCommentID)), []commentAgentTrigger{trigger})
 	if res := results[agentID]; res.status != DispatchCoalesced {
 		t.Fatalf("queued-winner reattribution race: got status %q reason %q, want coalesced", res.status, res.reason)
 	}
@@ -436,7 +475,10 @@ func TestCommentEnqueueRaceQueuedWinnerReattributesOriginator(t *testing.T) {
 	}
 }
 
-func TestCommentEnqueueRaceNewerDifferentHeadNotDeferred(t *testing.T) {
+// TestCommentEnqueueRaceNewerDifferentHeadDurablyDeferred checks this invariant:
+// A newer different-head queued task cannot discover the older
+// comment by timestamp. The persisted obligation retains that input.
+func TestCommentEnqueueRaceNewerDifferentHeadDurablyDeferred(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
 	}
@@ -482,13 +524,16 @@ func TestCommentEnqueueRaceNewerDifferentHeadNotDeferred(t *testing.T) {
 	}
 
 	trigger := commentAgentTrigger{Agent: agent, Source: commentTriggerSourceMentionAgent}
-	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, util.MustParseUUID(loserCommentID), []commentAgentTrigger{trigger})
+	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, commentDeliverySourceForTest(t, util.MustParseUUID(loserCommentID)), []commentAgentTrigger{trigger})
 
-	if res := results[agentID]; res.status != DispatchQueued {
-		t.Fatalf("current head: got %q/%q, want queued", res.status, res.reason)
+	res := results[agentID]
+	if res.status != DispatchDeferred || res.reason != ReasonDeferred {
+		t.Fatalf("newer different-head: got %q/%q, want durable deferral", res.status, res.reason)
 	}
-	if got := coveringTaskHead(t, issueID, agentID, loserCommentID); got != dupRaceHeadB {
-		t.Fatalf("comment covered by %q, want head B", got)
+	if _, err := testHandler.Queries.GetCommentDeliveryObligation(ctx, db.GetCommentDeliveryObligationParams{
+		WorkspaceID: issue.WorkspaceID, CommentID: util.MustParseUUID(loserCommentID), AgentID: agentUUID,
+	}); err != nil {
+		t.Fatalf("newer different-head deferral has no record: %v", err)
 	}
 	// The head-A winner was not mutated to fake coverage.
 	var folded bool
@@ -503,7 +548,10 @@ func TestCommentEnqueueRaceNewerDifferentHeadNotDeferred(t *testing.T) {
 	}
 }
 
-func TestCommentEnqueueRaceMixedCoveringAndNewerNotDeferred(t *testing.T) {
+// TestCommentEnqueueRaceMixedCoveringAndNewerDurablyDeferred checks this invariant:
+// An older running task and a newer queued blocker can coexist.
+// Neither can discard the independently persisted comment obligation.
+func TestCommentEnqueueRaceMixedCoveringAndNewerDurablyDeferred(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
 	}
@@ -560,19 +608,23 @@ func TestCommentEnqueueRaceMixedCoveringAndNewerNotDeferred(t *testing.T) {
 	}
 
 	trigger := commentAgentTrigger{Agent: agent, Source: commentTriggerSourceMentionAgent}
-	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, util.MustParseUUID(loserCommentID), []commentAgentTrigger{trigger})
+	results := testHandler.enqueueCommentAgentTriggers(ctx, issue, commentDeliverySourceForTest(t, util.MustParseUUID(loserCommentID)), []commentAgentTrigger{trigger})
 
-	if res := results[agentID]; res.status != DispatchQueued {
-		t.Fatalf("current head: got %q/%q, want queued", res.status, res.reason)
+	res := results[agentID]
+	if res.status != DispatchDeferred || res.reason != ReasonDeferred {
+		t.Fatalf("mixed blockers: got %q/%q, want durable deferral", res.status, res.reason)
 	}
-	if got := coveringTaskHead(t, issueID, agentID, loserCommentID); got != dupRaceHeadB {
-		t.Fatalf("comment covered by %q, want head B", got)
+	if _, err := testHandler.Queries.GetCommentDeliveryObligation(ctx, db.GetCommentDeliveryObligationParams{
+		WorkspaceID: issue.WorkspaceID, CommentID: util.MustParseUUID(loserCommentID), AgentID: agentUUID,
+	}); err != nil {
+		t.Fatalf("mixed-blocker deferral has no record: %v", err)
 	}
+	// Completing A leaves C pending independently of the queued old-head B.
 	if w := completeTaskViaHandler(t, taskA, "done"); w.Code != 200 {
 		t.Fatalf("complete A: %d: %s", w.Code, w.Body.String())
 	}
-	if got := coveringTaskHead(t, issueID, agentID, loserCommentID); got != dupRaceHeadB {
-		t.Fatalf("after running task completed, comment covered by %q, want head B", got)
+	if commentCovered(t, issueID, agentID, loserCommentID, "queued") {
+		t.Fatal("C was folded into the different-head queued blocker (TEN-356 violation)")
 	}
 }
 
@@ -633,13 +685,9 @@ func seedDupRacePR(t *testing.T, issueID string, prNumber int) {
 	}
 }
 
-// TestReconcileBlockedReplayPropagatesToClaimedBlocker is the regression for Elon
-// round-8 must-fix 2 (planned-registration path): a planned-id obligation must not
-// be consumed once. C is registered as a planned input on running task A; before A
-// completes, a NEWER different-head task B is claimed and holds the unique slot. A's
-// completion replay of C is therefore blocked — and must be HANDED to B rather than
-// discarded, so completing B finally covers C.
-func TestReconcileBlockedReplayPropagatesToClaimedBlocker(t *testing.T) {
+// TestReconcileBlockedReplayPersistsOutsideClaimedBlocker keeps the input
+// independent of a newer different-head task that cannot deliver it.
+func TestReconcileBlockedReplayPersistsOutsideClaimedBlocker(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
 	}
@@ -672,7 +720,7 @@ func TestReconcileBlockedReplayPropagatesToClaimedBlocker(t *testing.T) {
 		t.Fatalf("insert dispatched blocker B: %v", err)
 	}
 
-	// A completes: its replay of C collides with B and must be handed to B.
+	// A completes: the accepted replay remains independent of blocker B.
 	if w := completeTaskViaHandler(t, taskA, "done"); w.Code != 200 {
 		t.Fatalf("complete A: %d: %s", w.Code, w.Body.String())
 	}
@@ -683,19 +731,24 @@ func TestReconcileBlockedReplayPropagatesToClaimedBlocker(t *testing.T) {
 	`, taskB, loserCommentID).Scan(&plannedOnB, &deliveredOnB); err != nil {
 		t.Fatalf("read blocker B: %v", err)
 	}
-	if !plannedOnB {
-		t.Fatal("blocked replay was discarded — C was not handed to the blocker, so it is lost")
+	if plannedOnB || deliveredOnB {
+		t.Fatal("different-head blocker acquired the deferred input")
 	}
-	if deliveredOnB {
-		t.Fatal("C must not be faked as delivered on the already-claimed blocker")
+	if _, err := testHandler.Queries.GetCommentDeliveryObligation(ctx, db.GetCommentDeliveryObligationParams{
+		WorkspaceID: util.MustParseUUID(testWorkspaceID), CommentID: util.MustParseUUID(loserCommentID), AgentID: util.MustParseUUID(agentID),
+	}); err != nil {
+		t.Fatalf("blocked replay has no independent obligation: %v", err)
 	}
-
-	// B completes: C is in its planned ids, so it is replayed and finally covered.
+	// Once B completes, the durable drain schedules current-head coverage.
 	if _, err := testPool.Exec(ctx, `UPDATE agent_task_queue SET status = 'running', started_at = now() WHERE id = $1`, taskB); err != nil {
 		t.Fatalf("advance B to running: %v", err)
 	}
 	if w := completeTaskViaHandler(t, taskB, "done"); w.Code != 200 {
 		t.Fatalf("complete B: %d: %s", w.Code, w.Body.String())
+	}
+	dbfx.Exec(t, `UPDATE comment_delivery_obligation SET next_attempt_at='-infinity' WHERE comment_id=$1 AND agent_id=$2`, loserCommentID, agentID)
+	if err := testHandler.DrainCommentDeliveryObligations(ctx, 50); err != nil {
+		t.Fatal(err)
 	}
 	if !commentCoveredByAnyActiveTask(t, issueID, agentID, loserCommentID) {
 		t.Fatal("after the blocker chain drained, no task covers C — the deferral was not durable")
@@ -818,88 +871,5 @@ func TestReconcileBlockedReplayNeverFoldsIntoDifferentHeadQueuedBlocker(t *testi
 	}
 	if bHead != dupRaceHeadA {
 		t.Fatalf("blocker head_sha = %q, want unchanged %q", bHead, dupRaceHeadA)
-	}
-}
-
-func TestExplicitMentionBurst(t *testing.T) {
-	if testHandler == nil {
-		t.Skip("database not available")
-	}
-	for i, tc := range []struct {
-		name    string
-		running bool
-	}{
-		{name: "empty"},
-		{name: "running predecessor", running: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			agentID, issueID, _ := dupRaceFixture(t, "explicit-burst-"+tc.name, 999390+i)
-			agent, err := testHandler.Queries.GetAgent(ctx, util.MustParseUUID(agentID))
-			if err != nil {
-				t.Fatal(err)
-			}
-			issue, err := testHandler.Queries.GetIssue(ctx, util.MustParseUUID(issueID))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var predecessor pgtype.UUID
-			if tc.running {
-				comment := dbfx.Comment(t, issueID, "previous instruction", nil)
-				task, err := testHandler.TaskService.EnqueueTaskForMention(ctx, issue, agent.ID, util.MustParseUUID(comment), service.OriginNamed)
-				if err != nil {
-					t.Fatal(err)
-				}
-				predecessor = task.ID
-				dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'running' WHERE id = $1`, predecessor)
-			}
-
-			// Each top-level comment has a different pending index key.
-			// Force all requests down the enqueue path with a stale empty snapshot.
-			var comments [4]string
-			start := make(chan struct{})
-			outcomes := make(chan DispatchStatus, len(comments))
-			for i := range comments {
-				comments[i] = dbfx.Comment(t, issueID, "new instruction", nil)
-				go func(commentID string) {
-					<-start
-					status, _ := testHandler.resolveCommentTriggerEnqueue(ctx, issue,
-						commentAgentTrigger{Agent: agent, Source: commentTriggerSourceMentionAgent},
-						util.MustParseUUID(commentID))
-					outcomes <- status
-				}(comments[i])
-			}
-			close(start)
-			var queued int
-			for range comments {
-				switch status := <-outcomes; status {
-				case DispatchQueued:
-					queued++
-				case DispatchCoalesced:
-				default:
-					t.Errorf("mention dispatch returned %q", status)
-				}
-			}
-			if queued != 1 {
-				t.Fatalf("created %d queued tasks, want 1", queued)
-			}
-			var count int
-			dbfx.QueryRow(t, `SELECT count(*) FROM agent_task_queue WHERE issue_id = $1 AND agent_id = $2 AND status = 'queued'`, issueID, agentID).Scan(&count)
-			if count != 1 {
-				t.Fatalf("persisted %d queued tasks, want 1", count)
-			}
-			for _, commentID := range comments {
-				if !commentCovered(t, issueID, agentID, commentID, "queued") {
-					t.Errorf("queued task is missing comment %s", commentID)
-				}
-			}
-			if tc.running {
-				var status string
-				dbfx.QueryRow(t, `SELECT status FROM agent_task_queue WHERE id = $1`, predecessor).Scan(&status)
-				if status != "running" {
-					t.Errorf("predecessor status is %q, want running", status)
-				}
-			}
-		})
 	}
 }

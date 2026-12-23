@@ -818,5 +818,8 @@ require_env "$(cat "$record")" "backend_commit=$checkout_commit"
 printf '\n# Local change\n' >>"$recipe_dir/Makefile"
 run_recipe selfhost-build '' "BUILD_COMMIT=$checkout_commit" '' >/dev/null
 require_env "$(cat "$record")" 'backend_commit=unknown'
+# The readiness wait's own failure handling (stopped vs. slow-starting backend)
+# lives in its own suite; run it from here so the script-checks job covers it.
+bash scripts/selfhost-wait.test.sh
 
 echo "self-host env derivation ok"

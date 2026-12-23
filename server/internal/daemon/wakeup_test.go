@@ -200,7 +200,7 @@ func TestWSHeartbeatFreshnessSuppressesHTTP(t *testing.T) {
 
 // TestHeartbeatSkipIsSilent verifies that on this fork a fresh WS ack does NOT
 // suppress HTTP heartbeats (a half-open Tailscale TCP path can look freshly
-// acked while the server stops receiving frames), and that the tick completes
+// acked while the server stops receiving frames), and that the round completes
 // without logging the stale-WS disconnect notice when the WS ack is fresh.
 func TestHeartbeatSkipIsSilent(t *testing.T) {
 	var httpCalled atomic.Bool
@@ -216,6 +216,7 @@ func TestHeartbeatSkipIsSilent(t *testing.T) {
 		ServerBaseURL:     srv.URL,
 		HeartbeatInterval: 15 * time.Second,
 	}, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	d.workspaces["ws-1"] = &workspaceState{workspaceID: "ws-1", runtimeIDs: []string{"runtime-1"}}
 
 	d.recordWSReceive()
 	d.recordWSHeartbeatAck("runtime-1")
@@ -223,7 +224,7 @@ func TestHeartbeatSkipIsSilent(t *testing.T) {
 		t.Fatalf("expected just-acked runtime to be fresh")
 	}
 
-	d.runHeartbeatTick(context.Background(), "runtime-1")
+	d.runHeartbeatRound(context.Background(), &heartbeatRoundState{interval: 15 * time.Second})
 
 	if !httpCalled.Load() {
 		t.Fatalf("fork requires HTTP heartbeat even when WS was recently acked")
@@ -415,12 +416,13 @@ func TestRuntimeHeartbeatClosesIdleConnectionsAfterRepeatedTransientFailures(t *
 	}
 	d := New(Config{HeartbeatInterval: 10 * time.Millisecond}, slog.Default())
 	d.client = client
+	d.workspaces["ws-1"] = &workspaceState{workspaceID: "ws-1", runtimeIDs: []string{"runtime-1"}}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		d.runRuntimeHeartbeat(ctx, "runtime-1")
+		d.heartbeatLoop(ctx)
 	}()
 
 	deadline := time.After(time.Second)
@@ -438,7 +440,7 @@ func TestRuntimeHeartbeatClosesIdleConnectionsAfterRepeatedTransientFailures(t *
 	select {
 	case <-done:
 	case <-time.After(time.Second):
-		t.Fatal("runRuntimeHeartbeat did not stop after context cancellation")
+		t.Fatal("heartbeatLoop did not stop after context cancellation")
 	}
 	if got := transport.roundTrips.Load(); got < 2 {
 		t.Fatalf("RoundTrip count = %d, want at least 2", got)

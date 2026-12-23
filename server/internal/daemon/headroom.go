@@ -367,6 +367,7 @@ func (d *Daemon) enrichRegisterRuntimes(ctx context.Context, entries []map[strin
 
 func (d *Daemon) buildHeartbeatPayload(ctx context.Context, runtimeID string) protocol.DaemonHeartbeatRequestPayload {
 	payload := protocol.DaemonHeartbeatRequestPayload{
+		RestartInstance:      d.restartInstance(),
 		RuntimeID:            runtimeID,
 		SupportsBatchImport:  true,
 		SupportsQueuedUpdate: true,

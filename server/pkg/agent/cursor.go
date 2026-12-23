@@ -383,8 +383,7 @@ func (b *cursorBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		}
 
 		background.Close()
-		exitErr := cmd.Wait()
-		releaseProcessGroup(cmd)
+		exitErr := waitOwnedProcessTree(cmd)
 		supplements.close()
 		duration := time.Since(startTime)
 

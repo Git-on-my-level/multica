@@ -4,7 +4,6 @@ package agent
 
 import (
 	"errors"
-	"fmt"
 	"log/slog"
 	"os/exec"
 	"syscall"
@@ -32,44 +31,48 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
-// startOwnedProcessTree starts the runtime in its own process group and
-// registers that launch as the owner of descendant process groups and sessions
-// while their ancestry is still observable. The owner is synchronously drained
-// by releaseProcessGroup on every backend exit path.
+// startOwnedProcessTree is a plain Start on non-Windows platforms:
+// newRuntimeCmd already put the child in its own process group before it
+// existed, so there is nothing left to claim once it is running. It opens the
+// launch's run scope, which waitOwnedProcessTree closes, and tells an observer
+// about the group, because unlike a Windows Job Object a group outlives a
+// daemon that crashes; see ObserveProcessGroups.
+//
+// It is still the only way this package starts a long-lived runtime process,
+// so the two platforms share one call site per backend.
 //
 // An oversized command line (E2BIG) is reported as ErrArgvLimitExceeded.
 func startOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
-	beginRunProcessCleanup(cmd)
-	if err := wrapArgvLimitError(cmd.Start()); err != nil {
-		finishRunProcessCleanup(cmd)
-		return err
+	scope := prepareRunScope(cmd, logger)
+	if err := cmd.Start(); err != nil {
+		return wrapArgvLimitError(err)
 	}
-	if err := registerRunOwnedProcessTree(cmd, logger); err != nil {
-		signalProcessGroup(cmd, syscall.SIGKILL)
-		if cmd.WaitDelay == 0 {
-			cmd.WaitDelay = runProcessStartFailureWaitDelay
-		}
-		_ = cmd.Wait()
-		reportRunProcessCleanupFailure(cmd, err)
-		finishRunProcessCleanup(cmd)
-		return fmt.Errorf("register owned process tree: %w", err)
-	}
+	scope.attach()
+	observeProcessGroupStart(cmd, logger)
 	return nil
 }
 
-// releaseProcessGroup drains detached descendant groups before the caller
-// allows the task to reach a terminal state.
-func releaseProcessGroup(cmd *exec.Cmd) error {
-	defer finishRunProcessCleanup(cmd)
-	return cleanupRunOwnedProcessTree(cmd)
-}
+// releaseProcessGroup only ends the observation on non-Windows platforms: a
+// process group needs no handle and is gone once its members are. Stopping
+// what the run left behind is waitOwnedProcessTree's job, which calls this
+// last.
+func releaseProcessGroup(cmd *exec.Cmd) { releaseRunScope(cmd) }
+
+func codexInitializeRetrySupported() bool { return true }
 
 // signalProcessGroup sends sig to the whole process group led by the command
 // (when it was started with configureProcessGroup), falling back to the single
 // process if the group send fails. Targeting the group (negative pid) reaches
 // the descendants the agent spawned, not just the leader.
+//
+// Once the leader is reaped its PID can be reused, so a launch with a run
+// scope only signals the group while the group can still be its own.
 func signalProcessGroup(cmd *exec.Cmd, sig syscall.Signal) {
 	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if scope := lookupRunScope(cmd); scope != nil {
+		scope.signalLeaderGroup(sig)
 		return
 	}
 	if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {

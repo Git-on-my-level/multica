@@ -9,14 +9,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/multica-ai/multica/server/pkg/taskfailure"
@@ -131,8 +129,9 @@ type Catalog struct {
 	// effort metadata from a static fallback. Fallback remains true for older servers.
 	EffortDiscoveryIncomplete bool
 	// CLIThinkingLevels is the effort vocabulary the installed binary itself
-	// accepts, read from the binary (claude's `--help`) rather than from any
-	// model list. nil means it is unknown; a non-nil empty slice means the
+	// accepts, read from the binary (claude's `--help`, codex's version)
+	// rather than from any model list. nil means it is unknown or left to the
+	// binary to enforce per model; a non-nil empty slice means the
 	// binary has no effort flag at all.
 	//
 	// It is the one capability an unverified catalog still enforces: it
@@ -610,8 +609,21 @@ func cachedDiscoveryWithContext(ctx context.Context, key string, fn func(context
 					}()
 					refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), modelCacheRefreshTimeout)
 					defer cancel()
+					lifecycle, _ := ctx.Value(modelDiscoveryLifecycleKey{}).(context.Context)
+					if lifecycle != nil {
+						stop := context.AfterFunc(lifecycle, cancel)
+						defer stop()
+					}
+					// AfterFunc runs asynchronously. Check the lifecycle itself
+					// before starting discovery and accepting its result.
+					stopped := func() bool {
+						return refreshCtx.Err() != nil || (lifecycle != nil && lifecycle.Err() != nil)
+					}
+					if stopped() {
+						return
+					}
 					catalog, err := fn(refreshCtx)
-					if err != nil || len(catalog.Models) == 0 || catalog.Fallback {
+					if stopped() || err != nil || len(catalog.Models) == 0 || catalog.Fallback {
 						return
 					}
 					storeModelCacheEntry(key, catalog)
@@ -913,24 +925,11 @@ func discoverOpenCodeModelsWithin(ctx context.Context, runtimeCmd Command, attem
 	metadataCtx, cancelMetadata := context.WithTimeout(ctx, attemptTimeout)
 	version, _ := detectCLIVersion(metadataCtx, runtimeCmd)
 	parsed, versionErr := parseSemver(version)
+	usesV2 := versionErr == nil && parsed.Major >= 2
 	var models []Model
-	if versionErr == nil && parsed.Major >= 2 {
-		// Use a private server so profile environment and cwd are inherited and
-		// discovery does not start a resident service. An explicitly selected
-		// server in the runtime prefix must still win.
-		if directory, err := os.Getwd(); err == nil {
-			query := url.Values{"location[directory]": {directory}}
-			args := []string{"api", "GET", "/api/model?" + query.Encode()}
-			server, standalone := opencodeConnectionFromArgs(runtimeCmd.Prefix)
-			if server == "" && !standalone {
-				args = append(args, "--standalone")
-			}
-			cmd := runtimeCmd.exec(metadataCtx, args...)
-			hideAgentWindow(cmd)
-			if out, err := outputOwned(cmd, runtimeCmd.logger); err == nil {
-				models = parseOpenCodeV2Models(out)
-			}
-		}
+	var metadataIncomplete bool
+	if usesV2 {
+		models, metadataIncomplete = discoverOpenCodeV2Models(metadataCtx, runtimeCmd)
 	} else {
 		cmd := runtimeCmd.exec(metadataCtx, "models", "--verbose")
 		hideAgentWindow(cmd)
@@ -941,22 +940,29 @@ func discoverOpenCodeModelsWithin(ctx context.Context, runtimeCmd Command, attem
 	metadataTimedOut := metadataCtx.Err() == context.DeadlineExceeded
 	cancelMetadata()
 	if len(models) > 0 {
-		return Catalog{Models: models}, nil
+		return Catalog{Models: models, Fallback: metadataIncomplete}, nil
 	}
 
 	// A timed-out metadata probe must not expire the plain listing.
 	fallbackCtx, cancelFallback := context.WithTimeout(ctx, attemptTimeout)
 	defer cancelFallback()
-	cmd := runtimeCmd.exec(fallbackCtx, "models")
+	args := []string{"models"}
+	if usesV2 && !parsed.lessThan(openCodeColdCatalogVersion) {
+		server, standalone := opencodeConnectionFromArgs(runtimeCmd.Prefix)
+		if server == "" && !standalone {
+			args = append(args, "--standalone")
+		}
+	}
+	cmd := runtimeCmd.exec(fallbackCtx, args...)
 	hideAgentWindow(cmd)
 	out, _ := outputOwned(cmd, runtimeCmd.logger)
 	models = parseOpenCodeModels(string(out))
 	if len(models) == 0 {
-		return Catalog{Models: []Model{}}, nil
+		return Catalog{Models: []Model{}, Fallback: metadataIncomplete}, nil
 	}
-	// After a timeout, the plain IDs can populate the picker but cannot
-	// validate saved variants or replace an existing complete catalog.
-	return Catalog{Models: models, Fallback: metadataTimedOut}, nil
+	// V2's plain listing contains IDs only. It can't validate saved variants
+	// or replace an existing complete catalog, even if the API failed quickly.
+	return Catalog{Models: models, Fallback: usesV2 || metadataTimedOut}, nil
 }
 
 // OpenCode 2.x GET /api/model returns Location.response(Model.Info[]): an
@@ -972,10 +978,10 @@ func parseOpenCodeV2Models(output []byte) []Model {
 			} `json:"variants"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(output, &response); err != nil {
+	if err := json.Unmarshal(output, &response); err != nil || response.Data == nil {
 		return nil
 	}
-	var models []Model
+	models := make([]Model, 0, len(response.Data))
 	seen := make(map[string]bool)
 	for _, entry := range response.Data {
 		if entry.ID == "" || entry.ProviderID == "" {
@@ -1294,7 +1300,7 @@ func discoverPiModelsRPC(ctx context.Context, runtimeCmd Command, lookedUp strin
 	for _, request := range requests {
 		if err := encoder.Encode(request); err != nil {
 			_ = stdin.Close()
-			_ = cmd.Wait()
+			_ = waitOwnedProcessLeader(cmd)
 			return nil, false
 		}
 	}
@@ -1338,7 +1344,7 @@ func discoverPiModelsRPC(ctx context.Context, runtimeCmd Command, lookedUp strin
 	// older/forked CLI that ignores EOF or never completes both responses.
 	_ = stdin.Close()
 	_, _ = io.Copy(io.Discard, stdout)
-	if err := cmd.Wait(); err != nil && ctx.Err() == nil {
+	if err := waitOwnedProcessLeader(cmd); err != nil && ctx.Err() == nil {
 		return nil, false
 	}
 	if !modelsDone || len(rawModels) == 0 {
@@ -2348,9 +2354,7 @@ func discoverACPModels(ctx context.Context, runtimeCmd Command, p acpDiscoveryPr
 	// accumulates rather than showing up once.
 	defer func() {
 		_ = stdin.Close()
-		signalProcessGroup(cmd, syscall.SIGKILL)
-		_, _ = cmd.Process.Wait()
-		releaseProcessGroup(cmd)
+		killOwnedProcessTree(cmd)
 	}()
 
 	scanner := bufio.NewScanner(stdout)
@@ -2410,13 +2414,7 @@ func discoverACPModels(ctx context.Context, runtimeCmd Command, p acpDiscoveryPr
 					Data    json.RawMessage `json:"data"`
 				}
 				_ = json.Unmarshal(env.Error, &rpcErr)
-				detail := ""
-				if len(rpcErr.Data) > 0 && string(rpcErr.Data) != "null" {
-					if err := json.Unmarshal(rpcErr.Data, &detail); err != nil {
-						detail = strings.TrimSpace(string(rpcErr.Data))
-					}
-				}
-				return nil, &acpRPCError{Method: method, Code: rpcErr.Code, Message: rpcErr.Message, Data: detail}
+				return nil, &acpRPCError{Method: method, Code: rpcErr.Code, Message: rpcErr.Message, Data: acpErrorDataDetail(rpcErr.Data)}
 			}
 			if len(env.Result) == 0 {
 				return nil, fmt.Errorf("response contained neither result nor error")
@@ -2800,6 +2798,9 @@ func discoverAntigravityModels(ctx context.Context, runtimeCmd Command) ([]Model
 	defer cancel()
 	cmd := runtimeCmd.exec(runCtx, "models")
 	hideAgentWindow(cmd)
+	// Discovery runs with the daemon's environment (no agent custom_env here),
+	// so the auto-update guard has to be injected explicitly.
+	cmd.Env = antigravityEnv(cmd.Environ())
 	out, err := outputOwned(cmd, runtimeCmd.logger)
 	if err != nil && len(out) == 0 {
 		return nil, nil

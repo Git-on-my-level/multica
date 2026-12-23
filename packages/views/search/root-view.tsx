@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { Clock, FileText, Layers, Loader2, MessageSquare, Sparkles, SquarePen, UserPlus, Zap, type IconComponent } from "@multica/ui/icons";
+import { Clock, FileText, Layers, Loader2, Lock, MessageSquare, Sparkles, SquarePen, UserPlus, Zap, type IconComponent } from "@multica/ui/icons";
 import { Command as CommandPrimitive } from "cmdk";
 import { useQuery } from "@tanstack/react-query";
 import { useCommandFrecencyStore } from "@multica/core/command-bar";
@@ -24,6 +24,7 @@ import { WorkspaceAvatar } from "../workspace/workspace-avatar";
 import { useT } from "../i18n";
 import { HighlightText } from "./highlight-text";
 import { stripMentionMarkdown } from "../issues/utils/strip-mention-markdown";
+import { settingsHref } from "../settings/components/settings-navigation";
 import { useIssueTargetWriter } from "./issue-target";
 import { usePalette } from "./palette-context";
 import { CommandGroupView, CommandRow, PaletteGroup, ROW_CLASS, ROW_ICON_CLASS, RowHint } from "./rows";
@@ -31,6 +32,7 @@ import { ActorRow, AgentPresenceText, IssueResultRow, ObjectRow, ProjectResultRo
 import type { IssueTarget } from "./types";
 import type { PaletteView } from "./use-object-search";
 import type { BestMatch, HandToAgentSeed, RootModel } from "./use-root-model";
+import { settingRowValue, settingsGroupScore } from "./use-settings-search";
 
 const EMPTY_UNREAD_SUMMARY: InboxWorkspaceUnread[] = [];
 
@@ -43,13 +45,14 @@ const TYPE_ORDER = [
   "agents",
   "squads",
   "members",
-  "projects",
   "docs",
+  "projects",
   "issues",
   "autopilots",
   "chats",
   "skills",
   "workspaces",
+  "settings",
 ] as const;
 
 interface RankedGroup {
@@ -354,23 +357,79 @@ export function RootView({ model, rawQuery }: { model: RootModel; rawQuery: stri
     groups.push({
       key: "docs",
       type: "docs",
-      score: objects.docs[0]!.score,
+      score: objects.docs.slice(0, 3).reduce((max, entry) => Math.max(max, entry.score), 0),
       node: (
         <PaletteGroup key="docs" heading={t(($) => $.groups.docs)}>
-          {objects.docs.map(({ item: { doc, folder, snippet, stale } }) => (
-            <ObjectRow
-              key={doc.id}
-              disabled={stale}
-              value={`doc:${doc.id}`}
-              prefetchDocId={doc.id}
-              icon={<FileText className={ROW_ICON_CLASS} />}
-              title={doc.title || t(($) => $.untitled_doc)}
-              query={query}
-              // A content hit says why it matched; a title hit says where it lives.
-              detail={snippet ? stripMentionMarkdown(snippet) : (folder ?? undefined)}
-              onSelect={() => palette.navigate(p.docDetail(doc.id))}
-            />
-          ))}
+          {objects.docs.map(({ item: { doc, folder, snippet, stale } }) => {
+            const isPrivate = doc.visibility === "private";
+            const textDetail = snippet ? stripMentionMarkdown(snippet) : (folder ?? undefined);
+            return (
+              <ObjectRow
+                key={doc.id}
+                disabled={stale}
+                value={`doc:${doc.id}`}
+                prefetchDocId={doc.id}
+                icon={<FileText className={ROW_ICON_CLASS} />}
+                title={doc.title || t(($) => $.untitled_doc)}
+                query={query}
+                // A content hit says why it matched; a title hit says where it lives.
+                detail={
+                  isPrivate ? (
+                    <span className="inline-flex items-center gap-1">
+                      <Lock className="size-3 shrink-0 text-faint-foreground" />
+                      {textDetail ? <span className="truncate">{textDetail}</span> : null}
+                    </span>
+                  ) : (
+                    textDetail
+                  )
+                }
+                onSelect={() => palette.navigate(p.docDetail(doc.id))}
+              />
+            );
+          })}
+        </PaletteGroup>
+      ),
+    });
+  }
+  if (model.settings.length > 0) {
+    const settingsLabel = t(($) => $.groups.settings);
+    groups.push({
+      key: "settings",
+      type: "settings",
+      score: settingsGroupScore(model.settings[0]!.score),
+      node: (
+        <PaletteGroup key="settings" heading={settingsLabel}>
+          {model.settings.map(({ item: hit }) => {
+            const TabIcon = hit.tab.icon;
+            const value = settingRowValue(hit.entry);
+            const pathLabel =
+              hit.entry.anchor || hit.entry.integration
+                ? `${settingsLabel} › ${hit.tab.label}`
+                : `${settingsLabel} › ${hit.tab.scopeNavLabel}`;
+            return (
+              <ObjectRow
+                key={value}
+                value={value}
+                icon={<TabIcon className={ROW_ICON_CLASS} />}
+                title={hit.entry.title}
+                query={query}
+                detail={
+                  hit.snippet ? (
+                    <HighlightText text={hit.snippet} query={query} />
+                  ) : undefined
+                }
+                typeLabel={pathLabel}
+                onSelect={() =>
+                  palette.navigate(
+                    settingsHref(p.settings(), new URLSearchParams(), hit.entry.tab, {
+                      section: hit.entry.anchor,
+                      integration: hit.entry.integration,
+                    }),
+                  )
+                }
+              />
+            );
+          })}
         </PaletteGroup>
       ),
     });
@@ -523,7 +582,7 @@ function HandToAgentRow({ seed, disabled }: { seed: HandToAgentSeed; disabled: b
   const { t } = useT("search");
   const palette = usePalette();
   return (
-    <div className="px-2 py-1">
+    <div className="px-1.5 py-1">
       <CommandPrimitive.Item
         data-mc="palette-item"
         data-type="command"
@@ -534,11 +593,11 @@ function HandToAgentRow({ seed, disabled }: { seed: HandToAgentSeed; disabled: b
         disabled={disabled}
         onSelect={() => {
           palette.close();
-          useModalStore.getState().open("quick-create-issue", { ...seed });
+          useModalStore.getState().open("create-issue", { ...seed, isolated_draft: true });
         }}
         className={ROW_CLASS}
       >
-        <Sparkles className={cn(ROW_ICON_CLASS, "text-brand")} />
+        <Sparkles className={cn(ROW_ICON_CLASS, "text-brand group-data-selected/row:text-brand")} />
         <span className="min-w-0 flex-1 truncate">{t(($) => $.delegate.row, { prompt: seed.prompt })}</span>
         <RowHint>{t(($) => $.delegate.hint)}</RowHint>
       </CommandPrimitive.Item>
@@ -549,7 +608,7 @@ function HandToAgentRow({ seed, disabled }: { seed: HandToAgentSeed; disabled: b
 function LoadingRow() {
   return (
     <div className="flex items-center justify-center py-10">
-      <Loader2 className="size-5 animate-spin text-muted-foreground" />
+      <Loader2 className="size-5 animate-spin motion-reduce:animate-none text-muted-foreground" />
     </div>
   );
 }

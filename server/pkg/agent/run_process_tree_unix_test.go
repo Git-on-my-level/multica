@@ -163,9 +163,7 @@ func TestRunOwnedProcessTreeReapsDetachedGroupsAtTerminalState(t *testing.T) {
 			}
 
 			started := time.Now()
-			if err := releaseProcessGroup(cmd); err != nil {
-				t.Fatalf("release process ownership: %v", err)
-			}
+			releaseProcessGroup(cmd)
 			if elapsed := time.Since(started); elapsed > runProcessTreeTERMGrace+runProcessTreeKillGrace+time.Second {
 				t.Fatalf("cleanup exceeded its bounded interval: %s", elapsed)
 			}
@@ -216,9 +214,7 @@ func TestRunOwnedProcessTreePreservesActiveTaskAndUnrelatedProcess(t *testing.T)
 	if err := cmd.Wait(); err == nil {
 		t.Fatal("killed active wrapper exited successfully")
 	}
-	if err := releaseProcessGroup(cmd); err != nil {
-		t.Fatalf("terminal cleanup: %v", err)
-	}
+	releaseProcessGroup(cmd)
 	for pid, start := range starts {
 		waitRunOwnedIdentityGone(t, pid, start)
 	}
@@ -236,7 +232,7 @@ func TestRunOwnedProcessTreeRegistersFastExit(t *testing.T) {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		}
-		_ = releaseProcessGroup(cmd)
+		releaseProcessGroup(cmd)
 	})
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -256,9 +252,7 @@ func TestRunOwnedProcessTreeRegistersFastExit(t *testing.T) {
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("wait for fast-exit command: %v", err)
 	}
-	if err := releaseProcessGroup(cmd); err != nil {
-		t.Fatalf("release fast-exit command: %v", err)
-	}
+	releaseProcessGroup(cmd)
 }
 
 func TestRunOwnedProcessTreeReapsOriginalGroupAfterRootExitsBeforeRegistration(t *testing.T) {
@@ -284,7 +278,7 @@ func TestRunOwnedProcessTreeReapsOriginalGroupAfterRootExitsBeforeRegistration(t
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		}
-		_ = releaseProcessGroup(cmd)
+		releaseProcessGroup(cmd)
 	})
 
 	pid, err := waitRunTreeFixturePID(filepath.Join(dir, "detached-ready"))
@@ -317,9 +311,7 @@ func TestRunOwnedProcessTreeReapsOriginalGroupAfterRootExitsBeforeRegistration(t
 		t.Fatalf("wait for exited wrapper: %v", err)
 	}
 	assertRunOwnedIdentityAlive(t, detachedPID, detachedStart)
-	if err := releaseProcessGroup(cmd); err != nil {
-		t.Fatalf("release fenced original process group: %v", err)
-	}
+	releaseProcessGroup(cmd)
 	waitRunOwnedIdentityGone(t, detachedPID, detachedStart)
 }
 
@@ -343,7 +335,7 @@ func startRunOwnedFixture(t *testing.T, mode string) (*exec.Cmd, runTreeFixtureP
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		}
-		_ = releaseProcessGroup(cmd)
+		releaseProcessGroup(cmd)
 	})
 	rootSID, err := unix.Getsid(cmd.Process.Pid)
 	if err != nil {

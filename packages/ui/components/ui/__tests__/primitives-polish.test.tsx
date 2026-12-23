@@ -31,6 +31,7 @@ import {
 } from "../dropdown-menu";
 import { HoverCard, HoverCardContent } from "../hover-card";
 import { Input } from "../input";
+import { Kbd } from "../kbd";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../select";
 import { Sheet, SheetContent, SheetTitle } from "../sheet";
 import { Textarea } from "../textarea";
@@ -170,19 +171,38 @@ describe("UI primitive token consistency and scrim hierarchy", () => {
     const command = slotClasses("command");
     expect(command).toContain("rounded-dialog");
     expect(command).toContain("bg-surface-raised");
+    expect(command).toContain("in-data-[slot=dialog-content]:bg-transparent");
+    expect(command).toContain("in-data-[slot=popover-content]:rounded-[inherit]");
+    expect(command).not.toContain("p-1");
     expect(command).not.toContain("rounded-xl!");
     expect(command).not.toContain("bg-popover");
 
+    const commandInputWrapper = slotClasses("command-input-wrapper");
+    expect(commandInputWrapper).toContain("border-b");
+    expect(commandInputWrapper).toContain("px-4");
+    expect(commandInputWrapper).not.toContain("p-1");
+    expect(document.querySelector("[data-slot='command-input-wrapper'] [data-slot='input-group']")).toBeNull();
+
+    const searchIcon = document.querySelector("[data-slot='command-input-wrapper'] svg");
+    const searchIconClasses = (searchIcon?.getAttribute("class") ?? "").split(/\s+/);
+    expect(searchIconClasses).toContain("text-faint-foreground");
+    expect(searchIconClasses).not.toContain("opacity-50");
+
+    const commandList = slotClasses("command-list");
+    expect(commandList).toContain("p-1.5");
+
     const commandItem = slotClasses("command-item");
     expect(commandItem).toContain("rounded-menu-item");
+    expect(commandItem).toContain("min-h-9");
     expect(commandItem).toContain("data-selected:bg-menu-item-hover");
+    expect(commandItem).toContain("data-selected:[&_svg_.icon-body]:fill-current");
     expect(commandItem).not.toContain("data-selected:bg-muted");
     expect(commandItem).not.toContain("in-data-[slot=dialog-content]:rounded-lg!");
 
     const hoverCard = slotClasses("hover-card-content");
     expect(hoverCard).toContain("rounded-popover");
     expect(hoverCard).toContain("bg-surface-raised");
-    expect(hoverCard).toContain("shadow-[var(--menu-shadow)]");
+    expect(hoverCard).toContain("shadow-menu");
     expect(hoverCard).toContain("ring-floating-border");
     expect(hoverCard).not.toContain("shadow-md");
     expect(hoverCard).not.toContain("bg-popover");
@@ -223,5 +243,15 @@ describe("UI primitive token consistency and scrim hierarchy", () => {
       expect(cls).toContain("rounded-b-dialog");
       expect(cls).not.toContain("rounded-b-xl");
     }
+  });
+
+  it("keeps Kbd tooltip and default-button overrides layered without !important so themes can style keycaps", () => {
+    render(<Kbd>K</Kbd>);
+    const cls = slotClasses("kbd");
+    expect(cls.some((token) => token.endsWith("!"))).toBe(false);
+    expect(cls).toContain("in-data-[slot=tooltip-content]:bg-white/10");
+    expect(cls).toContain("dark:in-data-[slot=tooltip-content]:shadow-none");
+    expect(cls).toContain("in-[[data-slot=button][data-variant=default]]:text-current");
+    expect(cls).toContain("dark:in-[[data-slot=button][data-variant=default]]:shadow-none");
   });
 });

@@ -71,7 +71,7 @@ func TestDocDeletionPermissions(t *testing.T) {
 				}
 				switch tc.creator {
 				case "missing-agent":
-					dbfx.Exec(t, "DELETE FROM agent WHERE id=$1", agent)
+					dbfx.Exec(t, testutil.DeleteAgentByID, agent)
 				case "former-agent":
 					dbfx.Exec(t, "UPDATE agent SET owner_id=$1 WHERE id=$2", other, agent)
 				}
@@ -147,7 +147,7 @@ func TestDocDeletionRefusesPersonalAccessTokens(t *testing.T) {
 					token = pat
 				}
 				req.Header.Set("Authorization", "Bearer "+token)
-				serve := middleware.Auth(testHandler.Queries, nil,nil)(middleware.RequireWorkspaceMember(testHandler.Queries)(http.HandlerFunc(del)))
+				serve := middleware.Auth(testHandler.Queries, nil, nil)(middleware.RequireWorkspaceMember(testHandler.Queries)(http.HandlerFunc(del)))
 				want := http.StatusForbidden
 				if tc.allowed {
 					want = http.StatusNoContent

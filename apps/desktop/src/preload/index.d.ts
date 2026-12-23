@@ -5,20 +5,28 @@ import type { ContextMenuCommand, ContextMenuRequest } from "../shared/context-m
 import type { RendererRouteContextInput } from "../shared/renderer-route-context";
 import type { DiagnosticsControl } from "../shared/diagnostics-control";
 import type { FreezeBreadcrumb } from "../shared/freeze-breadcrumb";
+import type { AppConnectDeepLink } from "../shared/app-connect-deep-link";
 import type { DesktopAuthCallbackRejection } from "../shared/auth-session";
 import type {
   DesktopWindowContext,
+  EntityWindowRequest,
   IssueWindowRequest,
-} from "../shared/issue-window";
+} from "../shared/entity-window";
 import type {
   ManualUpdateCheckResult,
+  UpdatePromptState,
   UpdaterDownloadState,
   UpdaterPreferences,
 } from "../shared/updater-types";
 import type {
+  CodexHookSetting,
   DaemonStatus,
   DaemonPrefs,
   LocalRuntimeProbe,
+  StorageCleanRequest,
+  StorageCleanResult,
+  StorageFetchResult,
+  StorageRevealResult,
 } from "../shared/daemon-types";
 import type { TabSelectionShortcutKey } from "../shared/main-renderer-messages";
 import type {
@@ -26,6 +34,10 @@ import type {
   ThemeFolderSnapshot,
   ThemeFolderWriteResult,
 } from "../shared/theme-folder";
+import type {
+  GithubStarActionResult,
+  GithubStarCheckResult,
+} from "../shared/github-star";
 import type {
   WorkspacePathOptions,
   WorkspacePathRequest,
@@ -80,6 +92,10 @@ interface DesktopAPI {
   onInviteOpen: (callback: (invitationId: string) => void) => () => void;
   /** Listen for issue links from the web once authentication is ready. */
   onIssueOpen: (callback: (url: string) => void) => () => void;
+  /** Listen for Connect App OAuth callbacks delivered via deep link. */
+  onAppConnectCallback?: (
+    callback: (payload: AppConnectDeepLink) => void,
+  ) => () => void;
   /** Open a URL in the default browser. */
   openExternal: (url: string) => Promise<void>;
   /** Initiate browser-based Desktop sign-in with a main-owned one-time nonce. */
@@ -158,6 +174,10 @@ interface DesktopAPI {
      *  Drives the worktree execution-mode option in the resource UI. */
     is_git_repo?: boolean;
   }>;
+  /** Check whether the local gh CLI has already starred Multica. */
+  checkGithubStar: () => Promise<GithubStarCheckResult>;
+  /** Star Multica directly through the user's local gh CLI. */
+  starGithubRepo: () => Promise<GithubStarActionResult>;
   /** Read every theme in the themes folder in user data, and start watching it. */
   readThemeFolder: () => Promise<ThemeFolderSnapshot>;
   /** Called once a change in the themes folder settles. Returns an unsubscribe function. */
@@ -208,10 +228,22 @@ interface DesktopAPI {
   ) => () => void;
   /** Ask the main process to close the window. */
   closeWindow: () => void;
+  /** Open an issue or doc route in a dedicated native window. */
+  openEntityWindow?: (
+    request: EntityWindowRequest,
+  ) => Promise<{ ok: true } | { ok: false; reason: "invalid_request" }>;
   /** Open an issue-detail tab in a dedicated native window. */
   openIssueWindow: (
     request: IssueWindowRequest,
   ) => Promise<{ ok: true } | { ok: false; reason: "invalid_request" }>;
+  /** Open an in-app workspace path in the tabbed main window for that workspace. */
+  openInMainWindow?: (
+    path: string,
+  ) => Promise<{ ok: true } | { ok: false; reason: "invalid_request" }>;
+  /** Report the current route of a dedicated entity window to main. */
+  reportEntityWindowPath?: (path: string) => void;
+  /** Listen for route updates when an existing dedicated entity window is refocused. */
+  onEntityWindowNavigate?: (callback: (path: string) => void) => () => void;
   /** Tell main which workspace this main window shows (null while none). */
   reportWindowWorkspace: (workspaceSlug: string | null) => void;
   /** Workspaces shown by the other main windows (synchronous). */
@@ -254,6 +286,7 @@ interface DaemonAPI {
   start: () => Promise<{ success: boolean; error?: string }>;
   stop: () => Promise<{ success: boolean; error?: string }>;
   restart: () => Promise<{ success: boolean; error?: string }>;
+  codexHooks: (profile: string, enabled?: boolean) => Promise<CodexHookSetting>;
   getStatus: () => Promise<DaemonStatus>;
   probeRuntimes: () => Promise<LocalRuntimeProbe>;
   getHostName: () => Promise<string>;
@@ -276,10 +309,17 @@ interface DaemonAPI {
   stopLogStream: () => void;
   onLogLine: (callback: (line: string) => void) => () => void;
   openLogFile: () => Promise<{ success: boolean; error?: string }>;
+  getStorage: (opts?: { includeGit?: boolean; refresh?: boolean }) => Promise<StorageFetchResult>;
+  cleanStorage: (req: StorageCleanRequest) => Promise<StorageCleanResult>;
+  revealStoragePath: (targetPath: string) => Promise<StorageRevealResult>;
 }
 
 interface UpdaterAPI {
   getDownloadState: () => Promise<UpdaterDownloadState>;
+  getPromptState: () => Promise<UpdatePromptState>;
+  onPromptState: (callback: (state: UpdatePromptState) => void) => () => void;
+  markPromptShown: (version: string) => Promise<void>;
+  dismissPrompt: (version: string) => Promise<void>;
   onDownloadState: (callback: (state: UpdaterDownloadState) => void) => () => void;
   onUpdateAvailable: (callback: (info: { version: string; releaseNotes?: string }) => void) => () => void;
   onDownloadProgress: (callback: (progress: { percent: number }) => void) => () => void;

@@ -73,10 +73,10 @@ func autopilotScheduleRevision(
 		Rule, Project, Assignee, Agent, Runtime, Trigger, TriggerOwner, AgentOwner       pgtype.UUID
 		AssigneeType, Title, Status, ExecutionMode, RuntimeMode, AgentName, Instructions string
 		Prompt, Cron, Timezone, Model, ThinkingLevel, ServiceTier, SystemKey             pgtype.Text
-		RuntimeConfig, DisabledRuntimeSkills []byte
-		SecretColumnsFingerprint             [32]byte
-		ComposioToolkitAllowlist             []string
-		WorkspaceMCPBindings                 []db.ListEnabledAgentMcpServersRow
+		RuntimeConfig, DisabledRuntimeSkills                                             []byte
+		SecretColumnsFingerprint                                                         [32]byte
+		ComposioToolkitAllowlist                                                         []string
+		WorkspaceMCPBindings                                                             []db.ListEnabledAgentMcpServersRow
 	}{
 		Rule: heads[0].ID, Project: ap.ProjectID, Assignee: ap.AssigneeID,
 		Agent: agent.ID, Runtime: agent.RuntimeID, Trigger: trigger.ID, TriggerOwner: trigger.CreatedByID,

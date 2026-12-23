@@ -102,7 +102,7 @@ func TestAutopilotScheduleRecovery(t *testing.T) {
 
 			newManager := func() *scheduler.Manager {
 				t.Helper()
-				job := scheduler.AutopilotScheduleDispatchJob(testPool, q, svc)
+				job := scheduler.AutopilotScheduleDispatchJob(testPool, q, svc, 0)
 				job.AfterPlans = svc.RecoverAutopilotSchedules
 				mgr := scheduler.NewManager(testPool, scheduler.Options{})
 				if err := mgr.Register(job); err != nil {
