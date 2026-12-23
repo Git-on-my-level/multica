@@ -3,10 +3,12 @@ package daemon
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,6 +18,7 @@ func stubTaskCLI(t *testing.T, path string) {
 	original := resolveSelfExecutable
 	t.Cleanup(func() { resolveSelfExecutable = original })
 	resolveSelfExecutable = func() (string, error) { return path, nil }
+	t.Setenv(taskCLIPathEnv, "")
 }
 
 func TestConfigureTaskCLIEnvironment(t *testing.T) {
@@ -52,12 +55,74 @@ func TestConfigureTaskCLIEnvironmentResolutionFailure(t *testing.T) {
 	t.Cleanup(func() { resolveSelfExecutable = original })
 	wantErr := errors.New("executable unavailable")
 	resolveSelfExecutable = func() (string, error) { return "", wantErr }
+	t.Setenv(taskCLIPathEnv, "")
 	env := map[string]string{}
 	if err := configureTaskCLIEnvironment(env); !errors.Is(err, wantErr) {
 		t.Fatalf("error = %v, want executable resolution failure", err)
 	}
 	if len(env) != 0 {
 		t.Fatalf("failed resolution changed the environment: %v", env)
+	}
+}
+
+func TestConfigureTaskCLIEnvironmentOverride(t *testing.T) {
+	daemonPath := filepath.Join(t.TempDir(), "multica")
+	stubTaskCLI(t, daemonPath)
+	wrapper := filepath.Join(t.TempDir(), "multica.exe")
+	writeTestExecutable(t, wrapper, []byte("#!/bin/sh\n"))
+	inheritedPath := filepath.Join(t.TempDir(), "old-cli")
+	t.Setenv("PATH", inheritedPath)
+	t.Setenv(taskCLIPathEnv, wrapper)
+
+	env := map[string]string{}
+	if err := configureTaskCLIEnvironment(env); err != nil {
+		t.Fatal(err)
+	}
+	layerCustomEnvAndHermesHome(env, map[string]string{
+		"MULTICA_CLI_PATH":      "other-cli",
+		"MULTICA_TASK_CLI_PATH": "other-cli",
+		"multica_task_cli_path": "other-cli",
+	}, "", nil)
+	want := map[string]string{
+		"MULTICA_CLI_PATH": wrapper,
+		"PATH":             filepath.Dir(wrapper) + string(os.PathListSeparator) + inheritedPath,
+	}
+	if !maps.Equal(env, want) {
+		t.Fatalf("task environment = %v, want %v", env, want)
+	}
+	if self, err := resolveSelfExecutable(); err != nil || self != daemonPath {
+		t.Fatalf("daemon executable = %q, %v; want %q unchanged", self, err, daemonPath)
+	}
+}
+
+func TestTaskCLIOverrideRejectsUnusablePath(t *testing.T) {
+	stubTaskCLI(t, filepath.Join(t.TempDir(), "multica"))
+	dir := t.TempDir()
+	notExecutable := filepath.Join(dir, "not-executable")
+	if err := os.WriteFile(notExecutable, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{
+		"missing":        filepath.Join(dir, "missing"),
+		"not executable": notExecutable,
+		"directory":      dir,
+		"relative":       "multica",
+		"blank":          " ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(taskCLIPathEnv, path)
+			env := map[string]string{}
+			err := configureTaskCLIEnvironment(env)
+			if err == nil || !strings.Contains(err.Error(), taskCLIPathEnv) {
+				t.Fatalf("error = %v, want one naming %s", err, taskCLIPathEnv)
+			}
+			if len(env) != 0 {
+				t.Fatalf("rejected override changed the environment: %v", env)
+			}
+			if _, err := LoadConfig(Overrides{}); err == nil || !strings.Contains(err.Error(), taskCLIPathEnv) {
+				t.Fatalf("LoadConfig error = %v, want one naming %s", err, taskCLIPathEnv)
+			}
+		})
 	}
 }
 

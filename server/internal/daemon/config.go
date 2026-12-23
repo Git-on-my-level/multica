@@ -214,6 +214,13 @@ type Overrides struct {
 // LoadConfig builds the daemon configuration from environment variables
 // and optional CLI flag overrides.
 func LoadConfig(overrides Overrides) (Config, error) {
+	// Refuse to start rather than claim tasks that would all fail to launch.
+	if os.Getenv(taskCLIPathEnv) != "" {
+		if _, err := resolveTaskCLI(); err != nil {
+			return Config{}, err
+		}
+	}
+
 	// Server URL: override > env > default
 	rawServerURL := envOrDefault("MULTICA_SERVER_URL", DefaultServerURL)
 	if overrides.ServerURL != "" {
