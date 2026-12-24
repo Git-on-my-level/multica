@@ -39,7 +39,8 @@ import (
 //   - marker below  records that legacy shared SQLite state was detached
 //
 // The state.db SQLite family is classified dynamically by
-// isHermesOverlayOwnedEntry so every journal sidecar stays task-local too.
+// isHermesOverlayOwnedEntry so every journal sidecar and startup lock stays
+// task-local too.
 // Everything else in the shared home is mirrored generically.
 //
 // active_profile and profiles are also overlay-owned (never mirrored): Hermes
@@ -89,7 +90,7 @@ func isHermesOverlayOwnedEntry(name string) bool {
 }
 
 func isHermesTaskLocalStateEntry(name string) bool {
-	return name == "state.db" || strings.HasPrefix(name, "state.db-")
+	return name == "state.db" || strings.HasPrefix(name, "state.db-") || strings.HasPrefix(name, "state.db.")
 }
 
 // platformDefaultHermesHome returns Hermes' platform-native default home:

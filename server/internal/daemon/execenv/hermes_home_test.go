@@ -273,7 +273,7 @@ func TestHermesOverlayKeepsSessionDatabaseTaskLocal(t *testing.T) {
 	t.Parallel()
 	sharedHome := t.TempDir()
 	mustWrite(t, filepath.Join(sharedHome, "config.yaml"), "model: hermes-4\n")
-	stateFiles := []string{"state.db", "state.db-wal", "state.db-shm", "state.db-journal"}
+	stateFiles := []string{"state.db", "state.db-wal", "state.db-shm", "state.db-journal", "state.db.quarantine.lock", "state.db.fts_rebuild.lock"}
 	for _, name := range stateFiles {
 		mustWrite(t, filepath.Join(sharedHome, name), "HOST "+name)
 	}
@@ -312,7 +312,7 @@ func TestHermesOverlayMigratesLegacySessionDatabase(t *testing.T) {
 	t.Parallel()
 	sharedHome := t.TempDir()
 	mustWrite(t, filepath.Join(sharedHome, "config.yaml"), "model: hermes-4\n")
-	stateFiles := []string{"state.db", "state.db-wal", "state.db-shm", "state.db-journal"}
+	stateFiles := []string{"state.db", "state.db-wal", "state.db-shm", "state.db-journal", "state.db.quarantine.lock", "state.db.fts_rebuild.lock"}
 	for _, name := range stateFiles {
 		mustWrite(t, filepath.Join(sharedHome, name), "HOST "+name)
 	}
