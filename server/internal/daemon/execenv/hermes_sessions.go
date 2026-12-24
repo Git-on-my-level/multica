@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,12 @@ const hermesSessionStoreRoot = "hermes-sessions"
 // hermesSessionDBEntry is the database file name inside both the store and the
 // overlay home — Hermes resolves it relative to HERMES_HOME.
 const hermesSessionDBEntry = "state.db"
+
+// isHermesSessionDBFamilyEntry limits transcript migration to SQLite data and
+// journals. Hermes' state.db.* startup locks stay in their original task home.
+func isHermesSessionDBFamilyEntry(name string) bool {
+	return name == hermesSessionDBEntry || strings.HasPrefix(name, hermesSessionDBEntry+"-")
+}
 
 // HermesSessionStorePath returns the persistent session store for
 // (daemonProfile, agentID, sourceHome, conversation), or "" when the session
@@ -169,7 +176,7 @@ func migrateHermesTaskSessionDB(hermesHome, storeDir string, logger *slog.Logger
 	}
 	family := make([]string, 0, 3)
 	for _, entry := range entries {
-		if isHermesTaskLocalStateEntry(entry.Name()) && entry.Type().IsRegular() {
+		if isHermesSessionDBFamilyEntry(entry.Name()) && entry.Type().IsRegular() {
 			family = append(family, entry.Name())
 		}
 	}
@@ -280,7 +287,7 @@ func removeHermesSessionDBFamily(dir string) error {
 		return fmt.Errorf("read %s: %w", dir, err)
 	}
 	for _, entry := range entries {
-		if !isHermesTaskLocalStateEntry(entry.Name()) {
+		if !isHermesSessionDBFamilyEntry(entry.Name()) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())

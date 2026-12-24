@@ -39,7 +39,8 @@ import (
 //   - marker below  records that legacy shared SQLite state was detached
 //
 // The state.db SQLite family is classified dynamically by
-// isHermesOverlayOwnedEntry so every journal sidecar stays task-local too.
+// isHermesOverlayOwnedEntry so every journal sidecar and startup lock stays
+// task-local too.
 // Everything else in the shared home is mirrored generically.
 //
 // active_profile and profiles are also overlay-owned (never mirrored): Hermes
@@ -89,7 +90,7 @@ func isHermesOverlayOwnedEntry(name string) bool {
 }
 
 func isHermesTaskLocalStateEntry(name string) bool {
-	return name == "state.db" || strings.HasPrefix(name, "state.db-")
+	return isHermesSessionDBFamilyEntry(name) || strings.HasPrefix(name, "state.db.")
 }
 
 // platformDefaultHermesHome returns Hermes' platform-native default home:
@@ -585,6 +586,21 @@ func prepareHermesTaskLocalState(hermesHome string) error {
 	if fi, err := os.Lstat(marker); err == nil {
 		if !fi.Mode().IsRegular() {
 			return fmt.Errorf("state marker is not a regular file: %s", marker)
+		}
+		// Older overlays mirrored Hermes' state.db.* startup locks through
+		// symlinks. Unlink those paths without following them, while preserving
+		// the ordinary lock files a current task creates for itself.
+		entries, readErr := os.ReadDir(hermesHome)
+		if readErr != nil {
+			return fmt.Errorf("read legacy startup locks: %w", readErr)
+		}
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), "state.db.") || entry.Type()&os.ModeSymlink == 0 {
+				continue
+			}
+			if removeErr := os.Remove(filepath.Join(hermesHome, entry.Name())); removeErr != nil {
+				return fmt.Errorf("remove legacy startup lock %s: %w", entry.Name(), removeErr)
+			}
 		}
 		return nil
 	} else if !os.IsNotExist(err) {

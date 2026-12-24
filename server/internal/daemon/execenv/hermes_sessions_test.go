@@ -180,6 +180,10 @@ func TestPrepareHermesHomeMigratesTaskLocalSessionDB(t *testing.T) {
 	}
 	mustWrite(t, filepath.Join(hermesHome, "state.db"), "transcript")
 	mustWrite(t, filepath.Join(hermesHome, "state.db-wal"), "uncheckpointed tail")
+	startupLocks := []string{"state.db.quarantine.lock", "state.db.fts_rebuild.lock"}
+	for _, name := range startupLocks {
+		mustWrite(t, filepath.Join(hermesHome, name), "task startup lock")
+	}
 
 	if _, err := prepareHermesHome(hermesHome, sharedHome, false, skills, nil, "", store, testLogger()); err != nil {
 		t.Fatalf("prepare with store: %v", err)
@@ -197,6 +201,11 @@ func TestPrepareHermesHomeMigratesTaskLocalSessionDB(t *testing.T) {
 	}
 	if string(wal) != "uncheckpointed tail" {
 		t.Fatalf("migrated wal = %q, want %q", wal, "uncheckpointed tail")
+	}
+	for _, name := range startupLocks {
+		if _, err := os.Lstat(filepath.Join(store, name)); !os.IsNotExist(err) {
+			t.Errorf("startup lock %s leaked into the conversation store: %v", name, err)
+		}
 	}
 }
 
