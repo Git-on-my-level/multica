@@ -358,6 +358,52 @@ func TestHermesOverlayMigratesLegacySessionDatabase(t *testing.T) {
 	}
 }
 
+// TestHermesOverlayDetachesLegacyStartupLockLinks covers marker-present
+// overlays built before state.db.* startup locks became task-local. Unlinking
+// those paths must preserve the host targets and any ordinary locks created by
+// the current task, without disturbing its database.
+func TestHermesOverlayDetachesLegacyStartupLockLinks(t *testing.T) {
+	requireSymlinks(t)
+	t.Parallel()
+	sharedHome := t.TempDir()
+	mustWrite(t, filepath.Join(sharedHome, "config.yaml"), "model: hermes-4\n")
+	hermesHome := filepath.Join(t.TempDir(), "hermes-home")
+	mustWrite(t, filepath.Join(hermesHome, hermesTaskLocalStateMarker), "task-local Hermes state\n")
+	mustWrite(t, filepath.Join(hermesHome, "state.db"), "TASK DB")
+	startupLocks := []string{"state.db.quarantine.lock", "state.db.fts_rebuild.lock"}
+	for _, name := range startupLocks {
+		mustWrite(t, filepath.Join(sharedHome, name), "HOST "+name)
+		if err := os.Symlink(filepath.Join(sharedHome, name), filepath.Join(hermesHome, name)); err != nil {
+			t.Fatalf("plant legacy %s link: %v", name, err)
+		}
+	}
+
+	skills := []SkillContextForEnv{{Name: "Review Helper", Content: "x"}}
+	if _, err := prepareHermesHome(hermesHome, sharedHome, false, skills, nil, "", "", testLogger()); err != nil {
+		t.Fatalf("prepareHermesHome failed: %v", err)
+	}
+	for _, name := range startupLocks {
+		if _, err := os.Lstat(filepath.Join(hermesHome, name)); !os.IsNotExist(err) {
+			t.Errorf("legacy startup lock %s remains: %v", name, err)
+		}
+		if data, err := os.ReadFile(filepath.Join(sharedHome, name)); err != nil || string(data) != "HOST "+name {
+			t.Errorf("host startup lock %s changed: %q, %v", name, data, err)
+		}
+		mustWrite(t, filepath.Join(hermesHome, name), "TASK "+name)
+	}
+	if _, err := prepareHermesHome(hermesHome, sharedHome, false, skills, nil, "", "", testLogger()); err != nil {
+		t.Fatalf("prepareHermesHome (reuse) failed: %v", err)
+	}
+	for _, name := range startupLocks {
+		if data, err := os.ReadFile(filepath.Join(hermesHome, name)); err != nil || string(data) != "TASK "+name {
+			t.Errorf("reused task startup lock %s = %q, %v", name, data, err)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(hermesHome, "state.db")); err != nil || string(data) != "TASK DB" {
+		t.Errorf("task database changed: %q, %v", data, err)
+	}
+}
+
 // TestHermesOverlayPermissions asserts the task home is 0700 and the derived
 // config (which can hold inline api_key secrets) is 0600.
 func TestHermesOverlayPermissions(t *testing.T) {
