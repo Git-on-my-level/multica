@@ -5113,7 +5113,7 @@ WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
       -- Hermes accepts session/resume before refusing every later model change
       -- or prompt while a previous turn's execution outcome is unknown. Keep
       -- that durable refusal out of subsequent resume lookups too.
-      AND NOT (COALESCE(error, '') ILIKE '%unknown_execution%')
+      AND strpos(lower(COALESCE(error, '')), 'unknown_execution') = 0
       AND NOT (COALESCE(error, '') ~* 'must not be empty|must be non-?empty|must have non-?empty|non-?empty content|cannot be empty|should not be empty'
                AND COALESCE(error, '') ~* 'role[^a-z0-9]{0,2}assistant|assistant message|message at position|messages\.[0-9]|messages\[[0-9]')
       -- MUL-8188: a runtime that names its own transcript invalid (Kiro panics
