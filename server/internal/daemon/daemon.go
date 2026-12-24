@@ -10759,6 +10759,15 @@ func shouldRetryWithFreshSession(result agent.Result, priorSessionID string, too
 	if taskfailure.AuthMethodUnresolved(result.Error) {
 		return true
 	}
+	// Hermes resumes the recording of a session whose previous turn was lost,
+	// then refuses every model change or prompt with unknown_execution. The
+	// current trigger has not been submitted and no tool ran (the gates above),
+	// so retry it once against a fresh session instead of pinning the issue to
+	// the blocked conversation forever. This is Hermes-specific: other runtimes
+	// may use similar wording without the same durable-session contract.
+	if provider == "hermes" && taskfailure.HermesUnknownExecution(result.Error) {
+		return true
+	}
 	// Everything below is a bounded compatibility path for the backends that
 	// cannot answer question 1 at all. For every other backend a false
 	// ResumeRejected is a real answer — it checked and this was not a

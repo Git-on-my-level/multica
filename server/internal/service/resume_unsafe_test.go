@@ -116,3 +116,11 @@ func TestResumeUnsafeFailureEmptyHistoryMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestResumeUnsafeFailureHermesUnknownExecution(t *testing.T) {
+	t.Parallel()
+	const errText = `hermes could not switch to model "glm-5.4": session/set_model: Internal error (code=-32603, data={"details":"unknown_execution"})`
+	if !ResumeUnsafeFailure("agent_error.provider_server_error", errText) {
+		t.Fatal("manual retry would resume the session Hermes keeps refusing")
+	}
+}

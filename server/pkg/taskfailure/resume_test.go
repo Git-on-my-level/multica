@@ -252,3 +252,25 @@ func TestAuthMethodUnresolvedMatchesResumeQueryGuard(t *testing.T) {
 		t.Fatalf("predicate does not match the SQL guard phrase %q — pkg/db/queries and pkg/taskfailure have drifted", sqlGuardPhrase)
 	}
 }
+
+func TestHermesUnknownExecutionMatchesResumeQueryGuard(t *testing.T) {
+	t.Parallel()
+
+	const sqlGuardPhrase = "unknown_execution"
+	for _, errMsg := range []string{
+		`hermes could not switch to model "glm-5.4": session/set_model: Internal error (code=-32603, data={"details":"unknown_execution"})`,
+		`hermes prompt failed: session/prompt: Internal error (code=-32603, data={"details":"unknown_execution"})`,
+	} {
+		if !HermesUnknownExecution(errMsg) {
+			t.Errorf("HermesUnknownExecution(%q) = false, want true", errMsg)
+		}
+	}
+	if !HermesUnknownExecution("prefix " + sqlGuardPhrase + " suffix") {
+		t.Fatalf("predicate does not match the SQL guard phrase %q", sqlGuardPhrase)
+	}
+	for _, errMsg := range []string{"", "unknown execution", `session/prompt: Internal error (data={"details":"dispatch failure"})`} {
+		if HermesUnknownExecution(errMsg) {
+			t.Errorf("HermesUnknownExecution(%q) = true, want false", errMsg)
+		}
+	}
+}

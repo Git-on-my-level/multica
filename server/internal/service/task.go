@@ -6621,7 +6621,7 @@ func ResumeUnsafeFailure(failureReason, errorText string) bool {
 	if resumeUnsafeFailureReason(failureReason) {
 		return true
 	}
-	return taskfailure.AuthMethodUnresolved(errorText)
+	return taskfailure.AuthMethodUnresolved(errorText) || taskfailure.HermesUnknownExecution(errorText)
 }
 
 const daemonShutdownDuringTurn = "daemon shut down while task was in flight"
