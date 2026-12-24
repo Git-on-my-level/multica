@@ -94,7 +94,7 @@ func testSelectedCapacityResumeBoundary(t *testing.T) {
 	fx := dbfx.New(pool, workspaceID, userID)
 	var runtimeID string
 	fx.QueryRow(t, `SELECT runtime_id::text FROM agent WHERE id=$1`, agentID).Scan(&runtimeID)
-	fx.Exec(t, `UPDATE agent_runtime SET metadata=$2 WHERE id=$1`, runtimeID,
+	fx.Exec(t, `UPDATE agent_runtime SET provider='codex', metadata=$2 WHERE id=$1`, runtimeID,
 		`{"capabilities":["`+protocol.DaemonCapabilitySameSessionRetryV1+`"]}`)
 	q := db.New(pool)
 	svc := &TaskService{Queries: q, TxStarter: pool, Bus: events.New()}

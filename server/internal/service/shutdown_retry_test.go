@@ -94,11 +94,15 @@ const sameSessionRetryCapabilities = `{"capabilities":["` + protocol.DaemonCapab
 func TestRetryEligibleDaemonShutdownTransitions(t *testing.T) {
 	for _, callback := range []bool{true, false} {
 		for _, tc := range []struct {
-			name, metadata, session string
-			chat, wantRetry         bool
+			name, metadata, session, provider string
+			chat, custom, wantRetry           bool
 		}{
 			{name: "issue", metadata: sameSessionRetryCapabilities, session: "existing-session", wantRetry: true},
 			{name: "chat", metadata: sameSessionRetryCapabilities, session: "existing-session", chat: true, wantRetry: true},
+			{name: "Claude has no verified same-session transport", provider: "claude", metadata: sameSessionRetryCapabilities, session: "existing-session"},
+			{name: "unknown provider has no verified same-session transport", provider: "unknown", metadata: sameSessionRetryCapabilities, session: "existing-session"},
+			{name: "custom Codex has no verified same-session transport", provider: "codex", custom: true, metadata: sameSessionRetryCapabilities, session: "existing-session"},
+			{name: "custom OpenCode retains verified same-session recovery", provider: "opencode", custom: true, metadata: sameSessionRetryCapabilities, session: "existing-session", wantRetry: true},
 			{name: "legacy daemon", metadata: `{"capabilities":["` + protocol.DaemonCapabilityCursorRecoveryV1 + `"]}`, session: "existing-session"},
 			{name: "no capability registration", metadata: `{}`, session: "existing-session"},
 			{name: "invalid capability registration", metadata: `{"capabilities":"` + protocol.DaemonCapabilitySameSessionRetryV1 + `"}`, session: "existing-session"},
@@ -117,7 +121,19 @@ func TestRetryEligibleDaemonShutdownTransitions(t *testing.T) {
 				workspace := bootstrap.Workspace(t, "shutdown recovery", fmt.Sprintf("shutdown-%d", suffix))
 				fx := testutil.New(pool, workspace, user)
 				fx.Member(t, workspace, user, "owner")
-				runtime := fx.Runtime(t, "shutdown runtime", testutil.Cols{"metadata": tc.metadata})
+				provider := tc.provider
+				if provider == "" {
+					provider = "codex"
+				}
+				runtime := fx.Runtime(t, "shutdown runtime", testutil.Cols{"metadata": tc.metadata, "provider": provider})
+				if tc.custom {
+					profile := fx.Insert(t, "runtime_profile", testutil.Cols{
+						"workspace_id": workspace, "display_name": "custom recovery", "protocol_family": provider,
+						"command_name": provider + "-custom", "created_by": user,
+					})
+					fx.Exec(t, `UPDATE agent_runtime SET profile_id = $1 WHERE id = $2`, profile, runtime)
+					fx.Cleanup(t, `DELETE FROM runtime_profile WHERE id = $1`, profile)
+				}
 				agent := fx.Agent(t, "shutdown agent", runtime)
 				cols := testutil.Cols{"runtime_id": runtime, "status": "running", "attempt": 1, "max_attempts": 2}
 				if tc.chat {
@@ -286,7 +302,7 @@ func TestSameSessionRecoveryDiscoveryRequeuePreservesAttempt(t *testing.T) {
 	workspace := bootstrap.Workspace(t, "recovery discovery", fmt.Sprintf("recovery-discovery-%d", suffix))
 	fx := testutil.New(pool, workspace, user)
 	fx.Member(t, workspace, user, "owner")
-	runtime := fx.Runtime(t, "recovery runtime", testutil.Cols{"metadata": sameSessionRetryCapabilities})
+	runtime := fx.Runtime(t, "recovery runtime", testutil.Cols{"metadata": sameSessionRetryCapabilities, "provider": "codex"})
 	agent := fx.Agent(t, "recovery agent", runtime)
 	issue := fx.Issue(t, "interrupted recovery")
 	parent := fx.Task(t, agent, testutil.Cols{
@@ -361,7 +377,7 @@ func TestRetryEligibleDaemonShutdownChatOrdering(t *testing.T) {
 			workspace := bootstrap.Workspace(t, "chat recovery", fmt.Sprintf("chat-recovery-%d", suffix))
 			fx := testutil.New(pool, workspace, user)
 			fx.Member(t, workspace, user, "owner")
-			runtime := fx.Runtime(t, "chat runtime", testutil.Cols{"status": "online", "last_seen_at": time.Now(), "metadata": sameSessionRetryCapabilities})
+			runtime := fx.Runtime(t, "chat runtime", testutil.Cols{"status": "online", "last_seen_at": time.Now(), "metadata": sameSessionRetryCapabilities, "provider": "codex"})
 			agent := fx.Agent(t, "chat recovery", runtime)
 			chat := fx.ChatSession(t, agent)
 			parent := fx.Task(t, agent, testutil.Cols{"runtime_id": runtime, "chat_session_id": chat, "status": "running", "attempt": 1, "max_attempts": 2})
