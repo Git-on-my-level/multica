@@ -94,11 +94,13 @@ const sameSessionRetryCapabilities = `{"capabilities":["` + protocol.DaemonCapab
 func TestRetryEligibleDaemonShutdownTransitions(t *testing.T) {
 	for _, callback := range []bool{true, false} {
 		for _, tc := range []struct {
-			name, metadata, session string
-			chat, wantRetry         bool
+			name, metadata, session, provider string
+			chat, wantRetry                   bool
 		}{
 			{name: "issue", metadata: sameSessionRetryCapabilities, session: "existing-session", wantRetry: true},
 			{name: "chat", metadata: sameSessionRetryCapabilities, session: "existing-session", chat: true, wantRetry: true},
+			{name: "Claude has no verified same-session transport", provider: "claude", metadata: sameSessionRetryCapabilities, session: "existing-session"},
+			{name: "unknown provider has no verified same-session transport", provider: "unknown", metadata: sameSessionRetryCapabilities, session: "existing-session"},
 			{name: "legacy daemon", metadata: `{"capabilities":["` + protocol.DaemonCapabilityCursorRecoveryV1 + `"]}`, session: "existing-session"},
 			{name: "no capability registration", metadata: `{}`, session: "existing-session"},
 			{name: "invalid capability registration", metadata: `{"capabilities":"` + protocol.DaemonCapabilitySameSessionRetryV1 + `"}`, session: "existing-session"},
@@ -117,7 +119,11 @@ func TestRetryEligibleDaemonShutdownTransitions(t *testing.T) {
 				workspace := bootstrap.Workspace(t, "shutdown recovery", fmt.Sprintf("shutdown-%d", suffix))
 				fx := testutil.New(pool, workspace, user)
 				fx.Member(t, workspace, user, "owner")
-				runtime := fx.Runtime(t, "shutdown runtime", testutil.Cols{"metadata": tc.metadata})
+				provider := tc.provider
+				if provider == "" {
+					provider = "codex"
+				}
+				runtime := fx.Runtime(t, "shutdown runtime", testutil.Cols{"metadata": tc.metadata, "provider": provider})
 				agent := fx.Agent(t, "shutdown agent", runtime)
 				cols := testutil.Cols{"runtime_id": runtime, "status": "running", "attempt": 1, "max_attempts": 2}
 				if tc.chat {
@@ -286,7 +292,7 @@ func TestSameSessionRecoveryDiscoveryRequeuePreservesAttempt(t *testing.T) {
 	workspace := bootstrap.Workspace(t, "recovery discovery", fmt.Sprintf("recovery-discovery-%d", suffix))
 	fx := testutil.New(pool, workspace, user)
 	fx.Member(t, workspace, user, "owner")
-	runtime := fx.Runtime(t, "recovery runtime", testutil.Cols{"metadata": sameSessionRetryCapabilities})
+	runtime := fx.Runtime(t, "recovery runtime", testutil.Cols{"metadata": sameSessionRetryCapabilities, "provider": "codex"})
 	agent := fx.Agent(t, "recovery agent", runtime)
 	issue := fx.Issue(t, "interrupted recovery")
 	parent := fx.Task(t, agent, testutil.Cols{
@@ -361,7 +367,7 @@ func TestRetryEligibleDaemonShutdownChatOrdering(t *testing.T) {
 			workspace := bootstrap.Workspace(t, "chat recovery", fmt.Sprintf("chat-recovery-%d", suffix))
 			fx := testutil.New(pool, workspace, user)
 			fx.Member(t, workspace, user, "owner")
-			runtime := fx.Runtime(t, "chat runtime", testutil.Cols{"status": "online", "last_seen_at": time.Now(), "metadata": sameSessionRetryCapabilities})
+			runtime := fx.Runtime(t, "chat runtime", testutil.Cols{"status": "online", "last_seen_at": time.Now(), "metadata": sameSessionRetryCapabilities, "provider": "codex"})
 			agent := fx.Agent(t, "chat recovery", runtime)
 			chat := fx.ChatSession(t, agent)
 			parent := fx.Task(t, agent, testutil.Cols{"runtime_id": runtime, "chat_session_id": chat, "status": "running", "attempt": 1, "max_attempts": 2})
