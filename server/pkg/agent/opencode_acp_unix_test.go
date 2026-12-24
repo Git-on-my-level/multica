@@ -65,7 +65,9 @@ while IFS= read -r line; do
       fi
       case "$line" in
         *'"method":"session/load"'*)
-          if [ "$FAKE_RESUME_ID" = "missing" ]; then
+          if [ "$FAKE_RESUME_ID" = "notfound" ]; then
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Invalid params: session not found: ses_fake","data":{"sessionId":"ses_fake"}}}\n' "$id"
+          elif [ "$FAKE_RESUME_ID" = "omit" ]; then
             printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id"
           else
             printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":[]}}\n' "$id" "${FAKE_RESUME_ID:-ses_fake}"
@@ -124,8 +126,9 @@ func TestOpenCodeCustomPinnedRetryVerifiesSessionBeforePrompt(t *testing.T) {
 		wantRejected   bool
 	}{
 		{name: "confirmed original session", resumeResponse: "ses_fake", wantStatus: "completed", wantPrompts: 1},
-		{name: "missing session confirmation", resumeResponse: "missing", wantStatus: "failed"},
+		{name: "OpenCode 2.x omits the loaded session ID", resumeResponse: "omit", wantStatus: "completed", wantPrompts: 1},
 		{name: "different session", resumeResponse: "ses_other", wantStatus: "failed", wantRejected: true},
+		{name: "unknown session", resumeResponse: "notfound", wantStatus: "failed", wantRejected: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
