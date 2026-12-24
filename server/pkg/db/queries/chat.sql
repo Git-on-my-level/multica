@@ -1318,6 +1318,9 @@ WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
       -- daemon's in-turn fresh-session retry reads (GH #6777). This guard stays
       -- because it is the only protection for rows an older daemon wrote.
       AND NOT (COALESCE(error, '') ILIKE '%could not resolve authentication method%')
+      -- Mirror GetLastTaskSession: Hermes' durable unknown-execution refusal
+      -- makes every later mutation of this session fail after a successful resume.
+      AND strpos(lower(COALESCE(error, '')), 'unknown_execution') = 0
       AND NOT (COALESCE(error, '') ~* 'must not be empty|must be non-?empty|must have non-?empty|non-?empty content|cannot be empty|should not be empty'
                AND COALESCE(error, '') ~* 'role[^a-z0-9]{0,2}assistant|assistant message|message at position|messages\.[0-9]|messages\[[0-9]')
       -- MUL-8188: a runtime that names its own transcript invalid (Kiro panics

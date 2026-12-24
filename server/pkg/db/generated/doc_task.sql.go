@@ -434,6 +434,7 @@ WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
           END
       AND NOT (error ILIKE '%image dimensions exceed max allowed size%' AND error ILIKE '%image.source.base64.data%')
       AND NOT (error ILIKE '%could not resolve authentication method%')
+      AND strpos(lower(error), 'unknown_execution') = 0
       AND NOT (error ~* 'must not be empty|must be non-?empty|must have non-?empty|non-?empty content|cannot be empty|should not be empty'
                AND error ~* 'role[^a-z0-9]{0,2}assistant|assistant message|message at position|messages\.[0-9]|messages\[[0-9]')
       AND NOT (error ILIKE '%invalid conversation history%')

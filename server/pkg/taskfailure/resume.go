@@ -119,6 +119,18 @@ func AuthMethodUnresolved(errText string) bool {
 // with %v rather than replacing it.
 const authMethodUnresolvedPhrase = "could not resolve authentication method"
 
+// HermesUnknownExecution reports Hermes' durable refusal to mutate or prompt a
+// session whose previous accepted turn has an unknown outcome after a gateway
+// restart. session/resume still succeeds, so the refusal first surfaces at
+// session/set_model or session/prompt and every later trigger repeats it until
+// somebody acknowledges the lost turn. An unattended client must not acknowledge
+// and possibly replay that work itself; starting a fresh session is the bounded
+// recovery instead. The persisted session error is retained for continuity,
+// but is no longer offered as the next resume pointer.
+func HermesUnknownExecution(errText string) bool {
+	return strings.Contains(strings.ToLower(errText), "unknown_execution")
+}
+
 // emptyContentRe matches the provider's complaint that a content field is
 // empty, in the wordings observed across providers.
 var emptyContentRe = regexp.MustCompile(`(?i)must not be empty|must be non-?empty|must have non-?empty|non-?empty content|cannot be empty|should not be empty`)
