@@ -95,12 +95,14 @@ func TestRetryEligibleDaemonShutdownTransitions(t *testing.T) {
 	for _, callback := range []bool{true, false} {
 		for _, tc := range []struct {
 			name, metadata, session, provider string
-			chat, wantRetry                   bool
+			chat, custom, wantRetry           bool
 		}{
 			{name: "issue", metadata: sameSessionRetryCapabilities, session: "existing-session", wantRetry: true},
 			{name: "chat", metadata: sameSessionRetryCapabilities, session: "existing-session", chat: true, wantRetry: true},
 			{name: "Claude has no verified same-session transport", provider: "claude", metadata: sameSessionRetryCapabilities, session: "existing-session"},
 			{name: "unknown provider has no verified same-session transport", provider: "unknown", metadata: sameSessionRetryCapabilities, session: "existing-session"},
+			{name: "custom Codex has no verified same-session transport", provider: "codex", custom: true, metadata: sameSessionRetryCapabilities, session: "existing-session"},
+			{name: "custom OpenCode retains verified same-session recovery", provider: "opencode", custom: true, metadata: sameSessionRetryCapabilities, session: "existing-session", wantRetry: true},
 			{name: "legacy daemon", metadata: `{"capabilities":["` + protocol.DaemonCapabilityCursorRecoveryV1 + `"]}`, session: "existing-session"},
 			{name: "no capability registration", metadata: `{}`, session: "existing-session"},
 			{name: "invalid capability registration", metadata: `{"capabilities":"` + protocol.DaemonCapabilitySameSessionRetryV1 + `"}`, session: "existing-session"},
@@ -124,6 +126,14 @@ func TestRetryEligibleDaemonShutdownTransitions(t *testing.T) {
 					provider = "codex"
 				}
 				runtime := fx.Runtime(t, "shutdown runtime", testutil.Cols{"metadata": tc.metadata, "provider": provider})
+				if tc.custom {
+					profile := fx.Insert(t, "runtime_profile", testutil.Cols{
+						"workspace_id": workspace, "display_name": "custom recovery", "protocol_family": provider,
+						"command_name": provider + "-custom", "created_by": user,
+					})
+					fx.Exec(t, `UPDATE agent_runtime SET profile_id = $1 WHERE id = $2`, profile, runtime)
+					fx.Cleanup(t, `DELETE FROM runtime_profile WHERE id = $1`, profile)
+				}
 				agent := fx.Agent(t, "shutdown agent", runtime)
 				cols := testutil.Cols{"runtime_id": runtime, "status": "running", "attempt": 1, "max_attempts": 2}
 				if tc.chat {

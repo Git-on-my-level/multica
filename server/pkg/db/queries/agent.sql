@@ -706,6 +706,7 @@ WHERE p.id = $1
             -- Keep in sync with runTask's verified same-session transports.
             -- A daemon-wide capability cannot make an unsupported provider safe.
             AND r.provider IN ('codex', 'hermes', 'opencode', 'cursor')
+            AND (r.profile_id IS NULL OR r.provider = 'opencode')
             AND r.metadata @> '{"capabilities":["same-session-retry-v1"]}'::jsonb
       )
       AND sqlc.narg(target_agent_id)::uuid IS NULL
