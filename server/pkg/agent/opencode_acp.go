@@ -560,14 +560,9 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 				result(status, errText, "", rejected)
 				return
 			}
-			if opts.RequireSameSession && extractACPSessionID(loaded) == "" {
-				errText := "OpenCode session/load did not confirm the original session"
-				if !b.cfg.BuiltinRuntime {
-					errText = customRuntimeSameSessionError
-				}
-				result("failed", errText, "", false)
-				return
-			}
+			// OpenCode 2.x can answer a successful load with configOptions and no
+			// sessionId. The request already selected the original session; an
+			// explicit different ID below is still a rejection, never a fallback.
 			var changed bool
 			sessionID, changed = resolveResumedSessionID(opts.ResumeSessionID, loaded)
 			if changed {

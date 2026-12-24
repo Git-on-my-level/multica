@@ -25,7 +25,7 @@ func TestRunTaskCustomOpenCodeRecovery(t *testing.T) {
 		wantPrompt bool
 	}{
 		{name: "confirmed original session reaches owner prompt", responseID: "ses-original", wantStatus: "completed", wantPrompt: true},
-		{name: "unverifiable session refuses before owner prompt", wantStatus: "blocked"},
+		{name: "OpenCode 2.x load without an echoed ID reaches owner prompt", wantStatus: "completed", wantPrompt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			redirectTestHome(t, t.TempDir())
