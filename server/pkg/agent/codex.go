@@ -59,11 +59,10 @@ const (
 	// while keeping the fast-fail value (MUL-5542).
 	defaultCodexFirstTurnNoProgressTimeout = 60 * time.Second
 	// A fresh CODEX_HOME runs SQLite migrations before app-server accepts its
-	// stdio transport. Under host I/O pressure that cold startup can cross 30s;
-	// reused homes answer initialize in milliseconds. Give initialize the same
-	// bounded 60s budget as the heavier thread setup RPCs instead of killing a
-	// healthy migration halfway through.
-	defaultCodexHandshakeTimeout = 60 * time.Second
+	// stdio transport. Under host I/O pressure that cold startup can cross 60s;
+	// reused homes answer initialize quickly and are unaffected by this ceiling.
+	// Keep the two-minute bound independent from the heavier thread setup RPCs.
+	defaultCodexHandshakeTimeout = 2 * time.Minute
 	// defaultCodexTurnInterruptTimeout gives app-server a short, bounded window to
 	// finish an interrupted turn and report its final token usage before the
 	// process is torn down. This mirrors the native Codex stop flow without

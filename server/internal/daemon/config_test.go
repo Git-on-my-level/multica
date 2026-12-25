@@ -655,8 +655,8 @@ func TestLoadConfig_CodexHandshakeTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig with default: %v", err)
 	}
-	if cfg.CodexHandshakeTimeout != 60*time.Second {
-		t.Fatalf("CodexHandshakeTimeout = %s, want cold-start default 60s", cfg.CodexHandshakeTimeout)
+	if cfg.CodexHandshakeTimeout != 2*time.Minute {
+		t.Fatalf("CodexHandshakeTimeout = %s, want cold-start default 2m", cfg.CodexHandshakeTimeout)
 	}
 	if cfg.CodexThreadHandshakeTimeout != 60*time.Second {
 		t.Fatalf("CodexThreadHandshakeTimeout = %s, want default 60s", cfg.CodexThreadHandshakeTimeout)

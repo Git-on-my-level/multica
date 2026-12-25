@@ -3291,8 +3291,8 @@ func TestResolveCodexHandshakeTimeouts(t *testing.T) {
 		wantThread time.Duration
 	}{
 		{
-			name:       "cold initialize and thread setup both get 60 seconds",
-			wantBase:   60 * time.Second,
+			name:       "cold initialize gets two minutes while thread setup stays bounded",
+			wantBase:   2 * time.Minute,
 			wantThread: 60 * time.Second,
 		},
 		{
