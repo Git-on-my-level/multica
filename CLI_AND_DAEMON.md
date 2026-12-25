@@ -1543,6 +1543,8 @@ multica issue list --output json
 multica daemon status --output json
 ```
 
+`--json` is shorthand for `--output json`. An unsupported `--output` value is a usage error.
+
 ## Error Messages
 
 The CLI funnels command errors returned to the top-level handler through a
@@ -1586,7 +1588,7 @@ The process exit code is tiered so scripts can branch on the failure class:
 | --- | --- |
 | `0` | success |
 | `1` | generic / unclassified error |
-| `2` | network error (timeout, DNS, connection refused, TLS, offline) |
+| `2` | network error (timeout, DNS, connection refused, TLS, offline), or a usage error (unknown subcommand, invalid `--output`) |
 | `3` | authentication / authorization (HTTP 401, 403) |
 | `4` | not found (HTTP 404) |
 | `5` | validation (HTTP 400, 422) |
