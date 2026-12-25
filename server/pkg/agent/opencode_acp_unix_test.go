@@ -47,6 +47,7 @@ if [ "$1" = "export" ] || [ "$1" = "session" ]; then
   printf '%s' '{"info":{"id":"ses_fake"},"messages":[{"info":{"role":"assistant","time":{"created":1},"tokens":{"input":999,"output":999,"cache":{"read":0,"write":0}}}},{"info":{"role":"assistant","time":{"created":9999999999999},"tokens":{"input":40,"output":7,"cache":{"read":3,"write":0}}}}]}'
   exit 0
 fi
+printf '%s\n' "${OPENCODE_DB:-<unset>}" > "$FAKE_LOG.database"
 prompt_id=""
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$FAKE_LOG"
@@ -115,6 +116,75 @@ func newFakeOpencodeACP(t *testing.T, version, mode string) (Backend, string) {
 		t.Fatalf("new opencode backend: %v", err)
 	}
 	return backend, logPath
+}
+
+func TestOpenCodeACPDatabaseIsolation(t *testing.T) {
+	privateName := filepath.Join(".multica", "opencode.db")
+	for _, tc := range []struct {
+		name       string
+		resumeID   string
+		privateDB  bool
+		explicitDB string
+		wantDB     string
+	}{
+		{name: "fresh session gets a private database", wantDB: privateName},
+		{name: "legacy resume keeps the shared database", resumeID: "ses_fake", wantDB: "<unset>"},
+		{name: "private resume keeps its database", resumeID: "ses_fake", privateDB: true, wantDB: privateName},
+		{name: "explicit database wins", explicitDB: "/explicit/opencode.db", wantDB: "/explicit/opencode.db"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			workdir := filepath.Join(dir, "work")
+			if err := os.Mkdir(workdir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			bin := filepath.Join(dir, "opencode")
+			writeTestExecutable(t, bin, []byte(fakeOpencodeACPScript()))
+			logPath := filepath.Join(dir, "requests.log")
+			env := map[string]string{"FAKE_LOG": logPath}
+			if tc.explicitDB != "" {
+				env["OPENCODE_DB"] = tc.explicitDB
+			}
+			if tc.privateDB {
+				path := filepath.Join(workdir, privateName)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			backend, err := New("opencode", Config{
+				ExecutablePath: bin, CLIVersion: "opencode v2.2.0", BuiltinRuntime: true,
+				Logger: slog.Default(), Env: env,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := backend.Execute(t.Context(), "test database selection", ExecOptions{
+				Cwd: workdir, ResumeSessionID: tc.resumeID, Timeout: 10 * time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range session.Messages {
+			}
+			if result := <-session.Result; result.Status != "completed" {
+				t.Fatalf("result = %+v", result)
+			}
+			raw, err := os.ReadFile(logPath + ".database")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := tc.wantDB
+			if want == privateName {
+				want = filepath.Join(workdir, privateName)
+			}
+			if got := strings.TrimSpace(string(raw)); got != want {
+				t.Fatalf("OPENCODE_DB = %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 func TestOpenCodeCustomPinnedRetryVerifiesSessionBeforePrompt(t *testing.T) {
