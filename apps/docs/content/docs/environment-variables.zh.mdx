@@ -443,7 +443,7 @@ multica config show
 | `agent_idle_watchdog` | `2h` | 没有工具执行时的静默上限；`0s` 关闭守护进程的整套 watchdog，`agent_tool_watchdog` 也随之失效 |
 | `agent_tool_watchdog` | 同 `agent_idle_watchdog` | 工具执行期间的静默上限；`0s` 表示守护进程的 watchdog 不会因工具静默而停止执行，此时执行只受 `agent_timeout` 限制，而它默认不限制 |
 | `codex_semantic_inactivity_timeout` | 派生 | Codex 语义静默阈值。未设置时取 idle 与 tool watchdog 预算中较大的那个；tool 预算为 `0` 时回落到 idle 预算；只有整套 watchdog 关闭时才保留 Codex 自己的 `10m` |
-| `codex_handshake_timeout` | `60s` | Codex app-server 启动握手上限；显式设置后会统一覆盖两类预算 |
+| `codex_handshake_timeout` | `2m` | Codex app-server 启动握手上限；显式设置后会统一覆盖两类预算 |
 | `disable_auto_update` | 跟随环境 | `true` 关闭自动更新；`false` 清除本地覆盖，回到环境变量或默认 |
 | `auto_update_check_interval` | `6h` | 检查更新的间隔 |
 | `disable_auto_reload` | 跟随环境 | `true` 让守护进程不再跟随磁盘上被替换的二进制；`false` 清除本地覆盖。与 `disable_auto_update` 分开解析 |

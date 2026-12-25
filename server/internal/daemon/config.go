@@ -33,11 +33,12 @@ const (
 	// (DefaultAgentIdleWatchdog), so a session that keeps emitting events is
 	// never killed merely for running long (MUL-3064). Operators who want a
 	// hard ceiling for cost/resource control can set MULTICA_AGENT_TIMEOUT.
-	DefaultAgentTimeout                   = 0
-	DefaultCodexSemanticInactivityTimeout = 10 * time.Minute
-	DefaultCodexHandshakeTimeout          = 2 * time.Minute
-	DefaultCodexTurnInterruptTimeout      = 2 * time.Second
-	DefaultCodexThreadHandshakeTimeout    = 60 * time.Second
+	DefaultAgentTimeout                    = 0
+	DefaultCodexSemanticInactivityTimeout  = 10 * time.Minute
+	DefaultCodexHandshakeTimeout           = 60 * time.Second
+	DefaultCodexInitializeHandshakeTimeout = 2 * time.Minute
+	DefaultCodexTurnInterruptTimeout       = 2 * time.Second
+	DefaultCodexThreadHandshakeTimeout     = 60 * time.Second
 	// DefaultOpenCodeIdleWatchdog shortens the no-message budget for OpenCode
 	// runs while they are not executing a tool. OpenCode streams text and tool
 	// events incrementally, so a completely silent interval here covers both a
@@ -145,6 +146,7 @@ type Config struct {
 	// for app-servers that are legitimately slow to their first event (GH #3262).
 	CodexFirstTurnNoProgressTimeout time.Duration
 	CodexHandshakeTimeout           time.Duration
+	CodexInitializeHandshakeTimeout time.Duration
 	// CodexTurnInterruptTimeout is the bounded grace period after cancellation
 	// for app-server to acknowledge turn/interrupt and emit turn/completed.
 	// Operators can tune it with MULTICA_CODEX_TURN_INTERRUPT_TIMEOUT using the
@@ -489,17 +491,20 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	if overrides.CodexHandshakeTimeout > 0 {
 		codexHandshakeTimeout = overrides.CodexHandshakeTimeout
 	}
-	// Preserve the legacy global override semantics while giving the heavy
-	// thread RPCs a wider built-in default. The CLI resolves flag, env and
-	// persisted config values into Overrides, while embedded callers may reach
-	// LoadConfig with the environment directly.
+	// Preserve the legacy global override semantics while giving initialize and
+	// the heavy thread RPCs independent built-in defaults. The CLI resolves
+	// flag, env and persisted config values into Overrides, while embedded
+	// callers may reach LoadConfig with the environment directly.
+	codexInitializeHandshakeTimeout := DefaultCodexInitializeHandshakeTimeout
 	codexThreadHandshakeTimeout := DefaultCodexThreadHandshakeTimeout
 	if raw, ok := os.LookupEnv("MULTICA_CODEX_HANDSHAKE_TIMEOUT"); ok && strings.TrimSpace(raw) != "" {
 		if parsed, parseErr := parseFlexDuration(strings.TrimSpace(raw)); parseErr == nil && parsed > 0 {
+			codexInitializeHandshakeTimeout = codexHandshakeTimeout
 			codexThreadHandshakeTimeout = codexHandshakeTimeout
 		}
 	}
 	if overrides.CodexHandshakeTimeout > 0 {
+		codexInitializeHandshakeTimeout = overrides.CodexHandshakeTimeout
 		codexThreadHandshakeTimeout = overrides.CodexHandshakeTimeout
 	}
 	codexTurnInterruptTimeout, err := durationFromEnv("MULTICA_CODEX_TURN_INTERRUPT_TIMEOUT", DefaultCodexTurnInterruptTimeout)
@@ -713,6 +718,7 @@ func LoadConfig(overrides Overrides) (Config, error) {
 		CodexSemanticInactivityTimeout:  codexSemanticInactivityTimeout,
 		CodexFirstTurnNoProgressTimeout: codexFirstTurnNoProgressTimeout,
 		CodexHandshakeTimeout:           codexHandshakeTimeout,
+		CodexInitializeHandshakeTimeout: codexInitializeHandshakeTimeout,
 		CodexTurnInterruptTimeout:       codexTurnInterruptTimeout,
 		CodexThreadHandshakeTimeout:     codexThreadHandshakeTimeout,
 		OpenCodeIdleWatchdog:            openCodeIdleWatchdog,
