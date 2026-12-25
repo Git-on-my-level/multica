@@ -334,7 +334,7 @@ func classifyAgentErrorText(lower string) Reason {
 	//     in provider_network: retryable, and resume-safe. Checked after the
 	//     auth / quota / capacity rules so real provider evidence still wins,
 	//     and only before rule 6 because of that wrapper.
-	case isKiroDispatchFailure(lower):
+	case isKiroDispatchFailure(lower), isOpenCodeSessionTransientFailure(lower):
 		return ReasonAgentProviderNetwork
 
 	// 6. Provider 5xx / server error. The 5xx regex is checked here
@@ -747,6 +747,30 @@ func isPiProviderNetworkError(lower string) bool {
 	return false
 }
 
+// OpenCode reports a temporary provider outage and a transient session-store
+// statement failure through the same generic ACP internal-error wrapper used
+// for deterministic request failures. Match the complete wire shapes so named
+// transient failures can resume without retrying every internal error.
+func isOpenCodeSessionTransientFailure(lower string) bool {
+	if !strings.HasPrefix(lower, "opencode session/prompt failed: session/prompt: internal error:") ||
+		!strings.Contains(lower, `"service":"session"`) {
+		return false
+	}
+	return strings.Contains(lower, "service temporarily unavailable") &&
+		strings.Contains(lower, `"errorname":"provider.internal"`) ||
+		strings.Contains(lower, "failed to execute statement") &&
+			strings.Contains(lower, `"errorname":"unknown"`)
+}
+
+// legacyOpencodeSessionTransientReasons are the catchall and provider-server
+// buckets an older daemon assigns before the OpenCode wire shapes above reach
+// rule 7. Classify must agree, so more specific provider evidence still wins.
+var legacyOpencodeSessionTransientReasons = map[string]bool{
+	string(ReasonAgentProviderServerError): true,
+	string(ReasonAgentUnknown):             true,
+	"agent_error":                          true,
+}
+
 // opencodeStreamEndedPrefix opens every failure the OpenCode terminal-signal
 // guard raises (pkg/agent/opencode.go). Exactly one code path emits it, and it
 // is a PREFIX of the whole error rather than a phrase somewhere inside it, so
@@ -922,6 +946,10 @@ func NormalizeDaemonReason(reason, rawError string) Reason {
 		strings.Contains(lowerError, kiroThrottledWitness) &&
 		Classify(rawError) == ReasonAgentProviderCapacityOrRateLimit {
 		return ReasonAgentProviderCapacityOrRateLimit
+	}
+	if legacyOpencodeSessionTransientReasons[reason] && isOpenCodeSessionTransientFailure(lowerError) &&
+		Classify(rawError) == ReasonAgentProviderNetwork {
+		return ReasonAgentProviderNetwork
 	}
 	if legacyOpencodeStreamEndedReasons[reason] &&
 		(strings.HasPrefix(lowerError, opencodeStreamEndedPrefix) ||
