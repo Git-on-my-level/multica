@@ -58,12 +58,12 @@ const (
 	// healthy turns the watchdog killed. 60s clears that evidence with margin
 	// while keeping the fast-fail value (MUL-5542).
 	defaultCodexFirstTurnNoProgressTimeout = 60 * time.Second
+	defaultCodexHandshakeTimeout           = 60 * time.Second
 	// A fresh CODEX_HOME runs SQLite migrations before app-server accepts its
-	// stdio transport. Under host I/O pressure that cold startup can cross 30s;
-	// reused homes answer initialize in milliseconds. Give initialize the same
-	// bounded 60s budget as the heavier thread setup RPCs instead of killing a
-	// healthy migration halfway through.
-	defaultCodexHandshakeTimeout = 60 * time.Second
+	// stdio transport. Under host I/O pressure that cold startup can cross 60s;
+	// reused homes answer initialize quickly and are unaffected by this ceiling.
+	// Keep the two-minute bound independent from turn and thread setup RPCs.
+	defaultCodexInitializeHandshakeTimeout = 2 * time.Minute
 	// defaultCodexTurnInterruptTimeout gives app-server a short, bounded window to
 	// finish an interrupted turn and report its final token usage before the
 	// process is torn down. This mirrors the native Codex stop flow without
@@ -1084,6 +1084,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		semanticInactivityTimeout = defaultCodexSemanticInactivityTimeout
 	}
 	handshakeTimeout, threadHandshakeTimeout := resolveCodexHandshakeTimeouts(opts)
+	initializeHandshakeTimeout := resolveCodexInitializeHandshakeTimeout(opts, handshakeTimeout)
 	runCtx, cancel := runContext(ctx, timeout)
 
 	// Materialise the agent's MCP config into the per-task
@@ -1175,6 +1176,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		activeLaunches = proc.client.activeLaunches
 	}
 	c := proc.client
+	c.initializeHandshakeTimeout = initializeHandshakeTimeout
 
 	codexVersion := strings.TrimSpace(b.cfg.CodexVersion)
 	if codexVersion == "" {
@@ -1834,6 +1836,18 @@ func resolveCodexHandshakeTimeouts(opts ExecOptions) (time.Duration, time.Durati
 	return handshakeTimeout, threadHandshakeTimeout
 }
 
+func resolveCodexInitializeHandshakeTimeout(opts ExecOptions, handshakeTimeout time.Duration) time.Duration {
+	if opts.InitializeHandshakeTimeout > 0 {
+		return opts.InitializeHandshakeTimeout
+	}
+	if opts.HandshakeTimeout > 0 {
+		// Backward compatibility: an explicit legacy override historically
+		// bounded initialize too, even when it names the same 60s default.
+		return handshakeTimeout
+	}
+	return defaultCodexInitializeHandshakeTimeout
+}
+
 // The continuity notice this backend prepends is supplied by the caller via
 // ExecOptions.ResumeContinuityNotice rather than written here. It used to be a
 // constant in this file that mirrored the daemon's, which meant two hand-kept
@@ -2363,24 +2377,25 @@ type codexClient struct {
 	mu    sync.Mutex
 	// hookMu serializes turn-state attachment/detachment on pooled warm clients
 	// against the persistent stdout reader goroutine's notification dispatch.
-	hookMu                 sync.Mutex
-	nextID                 int
-	pending                map[int]*pendingRPC
-	processDone            chan struct{}
-	processErr             error
-	handshakeTimeout       time.Duration
-	threadHandshakeTimeout time.Duration
-	pid                    int
-	attempt                int
-	activeLaunches         int64
-	threadSetupMethod      string
-	threadSetupStarted     time.Time
-	threadIDMu             sync.RWMutex
-	threadID               string
-	turnIDMu               sync.RWMutex
-	lastTurnID             string
-	turnID                 string
-	onMessage              func(Message)
+	hookMu                     sync.Mutex
+	nextID                     int
+	pending                    map[int]*pendingRPC
+	processDone                chan struct{}
+	processErr                 error
+	handshakeTimeout           time.Duration
+	initializeHandshakeTimeout time.Duration
+	threadHandshakeTimeout     time.Duration
+	pid                        int
+	attempt                    int
+	activeLaunches             int64
+	threadSetupMethod          string
+	threadSetupStarted         time.Time
+	threadIDMu                 sync.RWMutex
+	threadID                   string
+	turnIDMu                   sync.RWMutex
+	lastTurnID                 string
+	turnID                     string
+	onMessage                  func(Message)
 	// onAgentMessageChunk reports whether a text chunk was handed to the
 	// daemon-facing message channel. Raw delta reconciliation advances only on
 	// true, so channel pressure cannot turn observed provider bytes into a false
@@ -2624,6 +2639,11 @@ func isCodexThreadSetupRPC(method string) bool {
 
 func (c *codexClient) handshakeTimeoutFor(method string) time.Duration {
 	switch method {
+	case "initialize":
+		if c.initializeHandshakeTimeout > 0 {
+			return c.initializeHandshakeTimeout
+		}
+		return c.handshakeTimeout
 	case "thread/start", "thread/resume":
 		if c.threadHandshakeTimeout > 0 {
 			return c.threadHandshakeTimeout
