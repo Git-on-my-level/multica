@@ -27,27 +27,27 @@ func TestOpenCodeSessionTransientFailureRetries(t *testing.T) {
 
 func TestOpenCodeSessionTransientFailureStaysSpecific(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		raw    string
-		want   Reason
-		legacy Reason
+		name       string
+		raw        string
+		want       Reason
+		normalized Reason
 	}{
 		{"quoted tool output is not a prompt failure", "tool output: " + openCodeStatementFailure, ReasonAgentProviderServerError},
 		{"other providers stay server errors", strings.Replace(openCodeProviderOutage, "opencode", "kiro", 1), ReasonAgentProviderServerError},
 		{"other internal errors stay server errors", strings.Replace(openCodeProviderOutage, "Service temporarily unavailable", "Invalid request", 1), ReasonAgentProviderServerError},
-		{"authentication still wins", openCodeProviderOutage + "; invalid API key", ReasonAgentProviderAuthOrAccess, ReasonAgentProviderAuthOrAccess},
-		{"capacity still wins", openCodeProviderOutage + "; HTTP 429", ReasonAgentProviderCapacityOrRateLimit, ReasonAgentProviderCapacityOrRateLimit},
+		{"authentication still wins", openCodeProviderOutage + "; invalid API key", ReasonAgentProviderAuthOrAccess, ReasonAgentProviderServerError},
+		{"capacity still wins", openCodeProviderOutage + "; HTTP 429", ReasonAgentProviderCapacityOrRateLimit, ReasonAgentProviderServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := Classify(tc.raw); got != tc.want {
 				t.Fatalf("Classify = %q, want %q", got, tc.want)
 			}
-			legacy := tc.legacy
-			if legacy == "" {
-				legacy = ReasonAgentProviderServerError
+			normalized := tc.normalized
+			if normalized == "" {
+				normalized = tc.want
 			}
-			if got := NormalizeDaemonReason(legacy.String(), tc.raw); got != tc.want {
-				t.Fatalf("NormalizeDaemonReason(%q) = %q, want %q", legacy, got, tc.want)
+			if got := NormalizeDaemonReason(ReasonAgentProviderServerError.String(), tc.raw); got != normalized {
+				t.Fatalf("NormalizeDaemonReason = %q, want %q", got, normalized)
 			}
 		})
 	}
