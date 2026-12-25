@@ -151,7 +151,7 @@ LEARN MORE
 var subHelpTemplate = `{{if .Long}}{{.Long}}{{else}}{{.Short}}{{end}}
 
 USAGE
-{{- if .Runnable}}
+{{- if and .Runnable (not .DisableFlagsInUseLine)}}
   {{.UseLine}}
 {{- end}}
   {{.CommandPath}} <command> [flags]

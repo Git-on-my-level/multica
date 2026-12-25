@@ -71,6 +71,7 @@ const (
 const (
 	ExitGeneric    = 1 // anything not covered below
 	ExitNetwork    = 2 // any KindNetwork*
+	ExitUsage      = 2 // unknown subcommand / invalid --output; shares the conventional usage code with ExitNetwork
 	ExitAuth       = 3 // 401 / 403
 	ExitNotFound   = 4 // 404
 	ExitValidation = 5 // 400 / 422

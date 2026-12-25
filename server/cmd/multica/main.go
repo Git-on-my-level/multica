@@ -115,6 +115,7 @@ func init() {
 	rootCmd.AddCommand(versionCmd)
 
 	initHelp(rootCmd)
+	initUsageChecks(rootCmd)
 }
 
 func main() {
