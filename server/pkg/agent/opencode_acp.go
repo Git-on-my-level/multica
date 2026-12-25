@@ -343,31 +343,6 @@ func (b *opencodeBackend) executeACP(ctx context.Context, execPath, prompt strin
 	if err != nil {
 		return nil, err
 	}
-	if usesV2 {
-		if _, configured := lastAgentEnvValue(env, "OPENCODE_DB"); !configured {
-			// ACP has no --session flag for a launcher to recognize, so select the
-			// database here where resume intent is known. A private database keeps
-			// the ambient service from adopting this session; legacy resumes stay
-			// on the shared database until their next fresh task.
-			database := filepath.Join(cwd, ".multica", "opencode.db")
-			private := opts.ResumeSessionID == ""
-			if !private {
-				_, statErr := os.Stat(database)
-				switch {
-				case statErr == nil:
-					private = true
-				case !errors.Is(statErr, os.ErrNotExist):
-					return nil, fmt.Errorf("opencode private database: %w", statErr)
-				}
-			}
-			if private {
-				if err := os.MkdirAll(filepath.Dir(database), 0o700); err != nil {
-					return nil, fmt.Errorf("opencode private database directory: %w", err)
-				}
-				env = append(env, "OPENCODE_DB="+database)
-			}
-		}
-	}
 	if opts.MaxTurns > 0 {
 		b.cfg.Logger.Warn("opencode does not support --max-turns; ignoring", "maxTurns", opts.MaxTurns)
 	}
