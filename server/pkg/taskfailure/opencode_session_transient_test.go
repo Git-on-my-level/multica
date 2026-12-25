@@ -32,9 +32,9 @@ func TestOpenCodeSessionTransientFailureStaysSpecific(t *testing.T) {
 		want       Reason
 		normalized Reason
 	}{
-		{"quoted tool output is not a prompt failure", "tool output: " + openCodeStatementFailure, ReasonAgentProviderServerError},
-		{"other providers stay server errors", strings.Replace(openCodeProviderOutage, "opencode", "kiro", 1), ReasonAgentProviderServerError},
-		{"other internal errors stay server errors", strings.Replace(openCodeProviderOutage, "Service temporarily unavailable", "Invalid request", 1), ReasonAgentProviderServerError},
+		{"quoted tool output is not a prompt failure", "tool output: " + openCodeStatementFailure, ReasonAgentProviderServerError, ReasonAgentProviderServerError},
+		{"other providers stay server errors", strings.Replace(openCodeProviderOutage, "opencode", "kiro", 1), ReasonAgentProviderServerError, ReasonAgentProviderServerError},
+		{"other internal errors stay server errors", strings.Replace(openCodeProviderOutage, "Service temporarily unavailable", "Invalid request", 1), ReasonAgentProviderServerError, ReasonAgentProviderServerError},
 		{"authentication still wins", openCodeProviderOutage + "; invalid API key", ReasonAgentProviderAuthOrAccess, ReasonAgentProviderServerError},
 		{"capacity still wins", openCodeProviderOutage + "; HTTP 429", ReasonAgentProviderCapacityOrRateLimit, ReasonAgentProviderServerError},
 	} {
