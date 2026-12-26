@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -142,5 +143,11 @@ func TestNormalizeAccountPoolsCapsAccounts(t *testing.T) {
 	}
 	if _, err := NormalizeAccountPools(&AccountPoolsConfig{Accounts: map[string][]AccountSpec{"codex": specs}}); err == nil || !strings.Contains(err.Error(), "at most") {
 		t.Fatalf("over-cap pool must be rejected, got %v", err)
+	}
+}
+
+func TestNormalizeAccountPoolsRejectsNaNSwitchThreshold(t *testing.T) {
+	if _, err := NormalizeAccountPools(&AccountPoolsConfig{SwitchThreshold: math.NaN()}); err == nil {
+		t.Fatal("NaN switch_threshold must be rejected")
 	}
 }

@@ -211,3 +211,15 @@ func TestDevEnvDaemonProfileLeavesOtherCommandsRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestReadDevEnvManifestFailsClosedOnScannerError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "manifest.env")
+	oversized := "NAME=wt-3\nBACKEND_PORT=18083\nOVERSIZED=" + strings.Repeat("x", 70*1024) + "\n"
+	if err := os.WriteFile(path, []byte(oversized), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := readDevEnvManifest(path)
+	if len(got) != 0 {
+		t.Fatalf("readDevEnvManifest returned %v on oversized line, want empty map (fail closed)", got)
+	}
+}

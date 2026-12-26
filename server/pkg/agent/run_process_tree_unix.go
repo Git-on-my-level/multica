@@ -66,6 +66,30 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 		return fmt.Errorf("runtime process %d did not enter its registered process group", cmd.Process.Pid)
 	}
 	var sid int
+	var identity piProcessIdentity
+	if !root.zombie {
+		sid, err = unix.Getsid(root.pid)
+		if err != nil {
+			// A short-lived child can exit and turn zombie between the initial
+			// readUnixProcessInfo and Getsid; on Darwin Getsid returns ESRCH on
+			// a zombie. Re-check before failing closed.
+			if latest, rerr := readUnixProcessInfo(cmd.Process.Pid); rerr == nil && latest.pid == root.pid && latest.start == root.start && latest.zombie {
+				root = latest
+			} else {
+				return fmt.Errorf("read runtime session identity: %w", err)
+			}
+		}
+	}
+	if !root.zombie {
+		identity, err = capturePiProcessIdentity(root)
+		if err != nil {
+			if latest, rerr := readUnixProcessInfo(cmd.Process.Pid); rerr == nil && latest.pid == root.pid && latest.start == root.start && latest.zombie {
+				root = latest
+			} else {
+				return fmt.Errorf("retain runtime process identity: %w", err)
+			}
+		}
+	}
 	if root.zombie {
 		var hasOriginalGroupMember bool
 		sid, hasOriginalGroupMember, err = inspectExitedRunProcess(root)
@@ -74,18 +98,6 @@ func registerRunOwnedProcessTree(cmd *exec.Cmd, logger *slog.Logger) error {
 		}
 		if !hasOriginalGroupMember {
 			return nil
-		}
-	} else {
-		sid, err = unix.Getsid(root.pid)
-		if err != nil {
-			return fmt.Errorf("read runtime session identity: %w", err)
-		}
-	}
-	var identity piProcessIdentity
-	if !root.zombie {
-		identity, err = capturePiProcessIdentity(root)
-		if err != nil {
-			return fmt.Errorf("retain runtime process identity: %w", err)
 		}
 	}
 	tree := &runOwnedProcessTree{

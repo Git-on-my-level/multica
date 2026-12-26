@@ -2242,6 +2242,7 @@ func (d *Daemon) run(ctx context.Context, healthLn net.Listener) error {
 	var err error
 	// Wrap context so handleUpdate can cancel the daemon for restart.
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	d.cancelFunc = cancel
 	d.setLifecycleCtx(ctx)
 	d.rootCtx = ctx

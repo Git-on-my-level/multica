@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/multica-ai/multica/server/internal/events"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 func TestSubscriberAPI(t *testing.T) {
@@ -328,6 +331,152 @@ func TestSubscriberAPI(t *testing.T) {
 		json.NewDecoder(w.Body).Decode(&subscribers)
 		if len(subscribers) != 0 {
 			t.Fatalf("ListIssueSubscribers: expected 0 subscribers after unsubscribe, got %d", len(subscribers))
+		}
+	})
+
+	t.Run("MalformedBodyReturnsBadRequestWithoutMutating", func(t *testing.T) {
+		issueID := createIssue(t)
+		defer deleteIssue(t, issueID)
+
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/issues/"+issueID+"/subscribe", strings.NewReader("{invalid"))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-User-ID", testUserID)
+		req.Header.Set("X-Workspace-ID", testWorkspaceID)
+		req = withURLParam(req, "id", issueID)
+		testHandler.SubscribeToIssue(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("SubscribeToIssue malformed JSON: expected 400, got %d: %s", w.Code, w.Body.String())
+		}
+		subscribed, err := testHandler.Queries.IsIssueSubscriber(ctx, db.IsIssueSubscriberParams{
+			IssueID:  parseUUID(issueID),
+			UserType: "member",
+			UserID:   parseUUID(testUserID),
+		})
+		if err != nil {
+			t.Fatalf("IsIssueSubscriber: %v", err)
+		}
+		if subscribed {
+			t.Fatal("malformed subscribe body must not subscribe caller")
+		}
+
+		// Subscribe legitimately, then verify malformed unsubscribe body does not remove it.
+		w = httptest.NewRecorder()
+		req = newRequest("POST", "/api/issues/"+issueID+"/subscribe", nil)
+		req = withURLParam(req, "id", issueID)
+		testHandler.SubscribeToIssue(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("SubscribeToIssue: expected 200, got %d", w.Code)
+		}
+
+		w = httptest.NewRecorder()
+		req = httptest.NewRequest("POST", "/api/issues/"+issueID+"/unsubscribe", strings.NewReader("{invalid"))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-User-ID", testUserID)
+		req.Header.Set("X-Workspace-ID", testWorkspaceID)
+		req = withURLParam(req, "id", issueID)
+		testHandler.UnsubscribeFromIssue(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("UnsubscribeFromIssue malformed JSON: expected 400, got %d: %s", w.Code, w.Body.String())
+		}
+		subscribed, err = testHandler.Queries.IsIssueSubscriber(ctx, db.IsIssueSubscriberParams{
+			IssueID:  parseUUID(issueID),
+			UserType: "member",
+			UserID:   parseUUID(testUserID),
+		})
+		if err != nil {
+			t.Fatalf("IsIssueSubscriber: %v", err)
+		}
+		if !subscribed {
+			t.Fatal("malformed unsubscribe body must not remove caller subscription")
+		}
+	})
+
+	t.Run("IdentifierRouteBroadcastsCanonicalIssueAndUserUUIDs", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		req := newRequest("POST", "/api/issues?workspace_id="+testWorkspaceID, map[string]any{
+			"title": "Identifier broadcast test",
+		})
+		testHandler.CreateIssue(w, req)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("CreateIssue: expected 201, got %d: %s", w.Code, w.Body.String())
+		}
+		var created IssueResponse
+		if err := json.NewDecoder(w.Body).Decode(&created); err != nil {
+			t.Fatalf("decode issue: %v", err)
+		}
+		defer deleteIssue(t, created.ID)
+
+		h := *testHandler
+		h.Bus = events.New()
+		var addedEvents, removedEvents []map[string]any
+		h.Bus.Subscribe(protocol.EventSubscriberAdded, func(e events.Event) {
+			if m, ok := e.Payload.(map[string]any); ok {
+				addedEvents = append(addedEvents, m)
+			}
+		})
+		h.Bus.Subscribe(protocol.EventSubscriberRemoved, func(e events.Event) {
+			if m, ok := e.Payload.(map[string]any); ok {
+				removedEvents = append(removedEvents, m)
+			}
+		})
+
+		// Subscribe by identifier with uppercase user_id.
+		w = httptest.NewRecorder()
+		req = newRequest("POST", "/api/issues/"+created.Identifier+"/subscribe", map[string]any{
+			"user_id":   strings.ToUpper(testUserID),
+			"user_type": "member",
+		})
+		req = withURLParam(req, "id", created.Identifier)
+		h.SubscribeToIssue(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("SubscribeToIssue by identifier: expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+		if len(addedEvents) != 1 {
+			t.Fatalf("expected 1 subscriber:added event, got %d", len(addedEvents))
+		}
+		lastAdded := addedEvents[0]
+		if lastAdded["issue_id"] != created.ID {
+			t.Fatalf("subscriber:added issue_id = %q, want canonical UUID %q", lastAdded["issue_id"], created.ID)
+		}
+		if lastAdded["user_id"] != testUserID {
+			t.Fatalf("subscriber:added user_id = %q, want canonical UUID %q", lastAdded["user_id"], testUserID)
+		}
+
+		// Ensure created_at < unsubscribed_at so UndoIssueUnsubscribe treats the
+		// row as retired rather than a same-microsecond synthetic tombstone.
+		if _, err := testPool.Exec(ctx, `UPDATE issue_subscriber SET created_at = now() - interval '1 minute' WHERE issue_id = $1 AND user_id = $2`, created.ID, testUserID); err != nil {
+			t.Fatalf("backdate created_at: %v", err)
+		}
+
+		// Unsubscribe by identifier.
+		w = httptest.NewRecorder()
+		req = newRequest("POST", "/api/issues/"+created.Identifier+"/unsubscribe", nil)
+		req = withURLParam(req, "id", created.Identifier)
+		h.UnsubscribeFromIssue(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("UnsubscribeFromIssue by identifier: expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+		if len(removedEvents) != 1 {
+			t.Fatalf("expected 1 subscriber:removed event, got %d", len(removedEvents))
+		}
+		if got := removedEvents[0]["issue_id"]; got != created.ID {
+			t.Fatalf("subscriber:removed issue_id = %q, want canonical UUID %q", got, created.ID)
+		}
+
+		// Undo unsubscribe by identifier.
+		w = httptest.NewRecorder()
+		req = newRequest("POST", "/api/issues/"+created.Identifier+"/unsubscribe/undo", nil)
+		req = withURLParam(req, "id", created.Identifier)
+		h.UndoUnsubscribeFromIssue(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("UndoUnsubscribeFromIssue by identifier: expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+		if len(addedEvents) != 2 {
+			t.Fatalf("expected 2 subscriber:added events after undo, got %d", len(addedEvents))
+		}
+		if got := addedEvents[1]["issue_id"]; got != created.ID {
+			t.Fatalf("undo subscriber:added issue_id = %q, want canonical UUID %q", got, created.ID)
 		}
 	})
 }

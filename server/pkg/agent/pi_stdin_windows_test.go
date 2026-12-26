@@ -72,6 +72,10 @@ func runPiRPCHelper() {
 			fmt.Println(`{"id":"multica-models","type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"reasoning-model","provider":"provider","reasoning":true,"thinkingLevelMap":{"xhigh":"xhigh","max":"max"}}]}}`)
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "helper: scan stdin: %v\n", err)
+		os.Exit(1)
+	}
 }
 
 // TestPiExecutePromptSurvivesPowerShellShim exercises the complete Windows

@@ -51,14 +51,3 @@ func (c *NoopConnector) Run(ctx context.Context, inst Installation, _ EventEmitt
 	)
 	return nil
 }
-
-// NoopConnectorFactory returns a ConnectorFactory that hands every
-// installation a NoopConnector sharing the supplied logger. Used by
-// the router during the bootstrap stage; replaced by the real
-// connector factory once the wire-protocol implementation lands.
-func NoopConnectorFactory(logger *slog.Logger) ConnectorFactory {
-	c := NewNoopConnector(logger)
-	return func(_ Installation) (EventConnector, error) {
-		return c, nil
-	}
-}

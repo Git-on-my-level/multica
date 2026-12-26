@@ -165,6 +165,9 @@ func TestAutopilotRotateURLCLI(t *testing.T) {
 						prompt <- struct{}{}
 					}
 				}
+				if err := scanner.Err(); err != nil {
+					fmt.Fprintf(&diagnostic, "stderr scan error: %v\n", err)
+				}
 			}()
 			if !tc.yes {
 				select {

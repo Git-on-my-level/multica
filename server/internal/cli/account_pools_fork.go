@@ -137,7 +137,7 @@ func NormalizeAccountPools(cfg *AccountPoolsConfig) (*AccountPoolsConfig, error)
 	if cfg == nil {
 		return nil, nil
 	}
-	if cfg.SwitchThreshold < 0 || cfg.SwitchThreshold > 1 {
+	if !(cfg.SwitchThreshold >= 0 && cfg.SwitchThreshold <= 1) {
 		return nil, fmt.Errorf("switch_threshold must be between 0 and 1, got %v", cfg.SwitchThreshold)
 	}
 	out := *cfg

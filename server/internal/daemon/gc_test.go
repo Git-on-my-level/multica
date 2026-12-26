@@ -2751,3 +2751,36 @@ func TestShouldCleanTaskDir_LocalDirectoryFalsePreservesNormalClean(t *testing.T
 		t.Fatalf("expected gcActionClean for normal task, got %d", got)
 	}
 }
+
+func TestIsRepoMaintenanceArtifactWithinRepo(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	barePath := filepath.Join(root, "repo.git")
+	outside := t.TempDir()
+
+	cases := []struct {
+		name    string
+		path    string
+		wantOK  bool
+		wantRel string
+	}{
+		{name: "nested lock", path: filepath.Join(barePath, "objects", "pack", "tmp_pack_1"), wantOK: true, wantRel: filepath.Join("objects", "pack", "tmp_pack_1")},
+		{name: "root pid file", path: filepath.Join(barePath, "gc.pid"), wantOK: true, wantRel: "gc.pid"},
+		{name: "repo itself", path: barePath, wantOK: false},
+		{name: "exact parent dir", path: root, wantOK: false},
+		{name: "sibling escape", path: filepath.Join(root, "other.lock"), wantOK: false},
+		{name: "outside temp dir", path: filepath.Join(outside, "gc.pid"), wantOK: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rel, ok := isRepoMaintenanceArtifactWithinRepo(barePath, tc.path)
+			if ok != tc.wantOK {
+				t.Fatalf("isRepoMaintenanceArtifactWithinRepo(%q, %q) ok = %v, want %v (rel=%q)", barePath, tc.path, ok, tc.wantOK, rel)
+			}
+			if tc.wantOK && rel != tc.wantRel {
+				t.Fatalf("rel = %q, want %q", rel, tc.wantRel)
+			}
+		})
+	}
+}

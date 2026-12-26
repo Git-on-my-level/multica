@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -152,8 +153,11 @@ func runRuntimeAccountsAdd(cmd *cobra.Command, args []string) error {
 	if !replaced {
 		pools.Accounts[provider] = append(pools.Accounts[provider], spec)
 	}
+	if err := saveAccountPools(cfg, profile, pools); err != nil {
+		return err
+	}
 	fmt.Printf("Added %s account %s.\n", provider, spec.ID)
-	return saveAccountPools(cfg, profile, pools)
+	return nil
 }
 
 func runRuntimeAccountsRemove(cmd *cobra.Command, args []string) error {
@@ -178,16 +182,19 @@ func runRuntimeAccountsRemove(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("%s has no account %q", provider, id)
 	}
 	pools.Accounts[provider] = kept
+	if err := saveAccountPools(cfg, profile, pools); err != nil {
+		return err
+	}
 	fmt.Printf("Removed %s account %s.\n", provider, id)
-	return saveAccountPools(cfg, profile, pools)
+	return nil
 }
 
 func runRuntimeAccountsThreshold(cmd *cobra.Command, args []string) error {
 	if err := requireHumanLocalCommand("runtime accounts threshold"); err != nil {
 		return err
 	}
-	var v float64
-	if _, err := fmt.Sscanf(args[0], "%g", &v); err != nil || v <= 0 || v > 1 {
+	v, err := strconv.ParseFloat(strings.TrimSpace(args[0]), 64)
+	if err != nil || !(v > 0 && v <= 1) {
 		return fmt.Errorf("threshold must be a number in (0, 1], got %q", args[0])
 	}
 	cfg, profile, pools, err := loadAccountPools(cmd)
@@ -195,8 +202,11 @@ func runRuntimeAccountsThreshold(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	pools.SwitchThreshold = v
+	if err := saveAccountPools(cfg, profile, pools); err != nil {
+		return err
+	}
 	fmt.Printf("Switch threshold set to %g.\n", v)
-	return saveAccountPools(cfg, profile, pools)
+	return nil
 }
 
 func runRuntimeAccountsList(cmd *cobra.Command, _ []string) error {

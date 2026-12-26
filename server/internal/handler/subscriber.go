@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 
@@ -166,6 +167,32 @@ func (h *Handler) ListSubscribedIssueIDs(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string][]string{"issue_ids": issueIDs})
 }
 
+type subscriberTargetRequest struct {
+	UserID   *string `json:"user_id"`
+	UserType *string `json:"user_type"`
+}
+
+func decodeOptionalSubscriberTarget(w http.ResponseWriter, r *http.Request) (subscriberTargetRequest, bool) {
+	var req subscriberTargetRequest
+	if r.Body == nil {
+		return req, true
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err := dec.Decode(&req); err != nil {
+		if errors.Is(err, io.EOF) {
+			return req, true
+		}
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return req, false
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return req, false
+	}
+	return req, true
+}
+
 // SubscribeToIssue subscribes a user to an issue with reason "manual".
 // If request body contains user_id, subscribes that user; otherwise subscribes the caller.
 func (h *Handler) SubscribeToIssue(w http.ResponseWriter, r *http.Request) {
@@ -175,18 +202,16 @@ func (h *Handler) SubscribeToIssue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	canonicalIssueID := uuidToString(issue.ID)
 	workspaceID := uuidToString(issue.WorkspaceID)
 	// Default target: the caller, derived via resolveActor so an agent caller
 	// (X-Agent-ID set) subscribes itself rather than the underlying member.
 	callerActorType, callerActorID := h.resolveActor(r, requestUserID(r), workspaceID)
 	targetUserType := callerActorType
 	targetUserID := callerActorID
-	var req struct {
-		UserID   *string `json:"user_id"`
-		UserType *string `json:"user_type"`
-	}
-	if r.Body != nil {
-		json.NewDecoder(r.Body).Decode(&req)
+	req, ok := decodeOptionalSubscriberTarget(w, r)
+	if !ok {
+		return
 	}
 	if req.UserID != nil && *req.UserID != "" {
 		targetUserID = *req.UserID
@@ -199,6 +224,7 @@ func (h *Handler) SubscribeToIssue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "target user is not a member of this workspace")
 		return
 	}
+	targetUserID = uuidToString(parseUUID(targetUserID))
 	if h.refuseGuestForOthers(w, r, workspaceID, callerActorType, callerActorID, targetUserType, targetUserID) {
 		return
 	}
@@ -218,7 +244,7 @@ func (h *Handler) SubscribeToIssue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.publish(protocol.EventSubscriberAdded, workspaceID, callerActorType, callerActorID, map[string]any{
-		"issue_id":  issueID,
+		"issue_id":  canonicalIssueID,
 		"user_type": targetUserType,
 		"user_id":   targetUserID,
 		"reason":    "manual",
@@ -272,18 +298,16 @@ func (h *Handler) unsubscribeFromIssue(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 
+	canonicalIssueID := uuidToString(issue.ID)
 	workspaceID := uuidToString(issue.WorkspaceID)
 	// Default target: the caller, derived via resolveActor so an agent caller
 	// (X-Agent-ID set) unsubscribes itself rather than the underlying member.
 	callerActorType, callerActorID := h.resolveActor(r, requestUserID(r), workspaceID)
 	targetUserType := callerActorType
 	targetUserID := callerActorID
-	var req struct {
-		UserID   *string `json:"user_id"`
-		UserType *string `json:"user_type"`
-	}
-	if r.Body != nil {
-		json.NewDecoder(r.Body).Decode(&req)
+	req, ok := decodeOptionalSubscriberTarget(w, r)
+	if !ok {
+		return
 	}
 	if req.UserID != nil && *req.UserID != "" {
 		targetUserID = *req.UserID
@@ -312,7 +336,7 @@ func (h *Handler) unsubscribeFromIssue(w http.ResponseWriter, r *http.Request, s
 	// set so each one gets its own broadcast: a client with a CHILD issue open
 	// never sees the root's event, and would otherwise keep showing a
 	// subscription the server has already retired.
-	removed := []string{issueID}
+	removed := []string{canonicalIssueID}
 	if subtree {
 		// A subtree opt-out is only meaningful if it also covers children the
 		// agent files a moment later, so it must not interleave with the
@@ -401,7 +425,7 @@ func (h *Handler) UndoUnsubscribeFromIssue(w http.ResponseWriter, r *http.Reques
 
 	if reason != "" {
 		h.publish(protocol.EventSubscriberAdded, workspaceID, actorType, actorID, map[string]any{
-			"issue_id":  issueID,
+			"issue_id":  uuidToString(issue.ID),
 			"user_type": actorType,
 			"user_id":   actorID,
 			"reason":    reason,
