@@ -177,7 +177,16 @@ func decodeOptionalSubscriberTarget(w http.ResponseWriter, r *http.Request) (sub
 	if r.Body == nil {
 		return req, true
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err := dec.Decode(&req); err != nil {
+		if errors.Is(err, io.EOF) {
+			return req, true
+		}
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return req, false
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return req, false
 	}

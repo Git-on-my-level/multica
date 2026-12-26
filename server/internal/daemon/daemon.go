@@ -7727,9 +7727,6 @@ func piSessionRecordedCwd(path string) (string, bool) {
 			return entry.Cwd, true
 		}
 	}
-	if scanner.Err() != nil {
-		return "", false
-	}
 	return "", false
 }
 

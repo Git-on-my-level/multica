@@ -26,6 +26,8 @@ const (
 type acpTerminal struct {
 	cmd          *exec.Cmd
 	mu           sync.Mutex
+	releaseMu    sync.Mutex
+	released     bool
 	output       []byte
 	limit        int
 	truncated    bool
@@ -248,6 +250,11 @@ func (c *hermesClient) acpTerminalRelease(id string) error {
 	if !ok {
 		return nil
 	}
+	t.releaseMu.Lock()
+	defer t.releaseMu.Unlock()
+	if t.released {
+		return nil
+	}
 	t.mu.Lock()
 	stopWatch := t.stopCtxWatch
 	t.stopCtxWatch = nil
@@ -261,6 +268,7 @@ func (c *hermesClient) acpTerminalRelease(id string) error {
 	if err := releaseProcessGroup(t.cmd); err != nil {
 		return fmt.Errorf("release terminal %q: %w", id, err)
 	}
+	t.released = true
 
 	// Delete only after cleanup is confirmed so a failed release can be retried.
 	c.terminalMu.Lock()
