@@ -1463,13 +1463,6 @@ func resolveCustomEnv(cmd *cobra.Command) (map[string]string, bool, error) {
 	return ce, true, nil
 }
 
-// parseMcpConfig validates the --mcp-config value and returns the raw JSON to
-// send. It accepts a JSON object (the MCP config, e.g. {"mcpServers": {…}}) or
-// the literal `null` to clear the agent's config.
-func parseMcpConfig(raw string) (json.RawMessage, error) {
-	return parseMcpJSONObject("--mcp-config", raw, true)
-}
-
 // parseMcpJSONObject validates a JSON-object payload supplied through one of
 // the secret-safe flag channels. A top-level array or primitive is rejected
 // because it can never be a valid MCP payload — this mirrors the agent-settings

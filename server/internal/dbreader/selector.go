@@ -348,10 +348,6 @@ func fallbackFor(ctx context.Context, err error) fallbackDecision {
 	}
 }
 
-func shouldFallback(ctx context.Context, err error) bool {
-	return fallbackFor(ctx, err).retry
-}
-
 func (s *Selector) replicaSucceeded(selected selection) {
 	if s.circuit.succeed(selected.generation, selected.halfOpen) {
 		s.logger.Info("database replica circuit closed after successful read")

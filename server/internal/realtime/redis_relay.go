@@ -28,7 +28,6 @@ func HeartbeatKey(nodeID string) string {
 const (
 	heartbeatTTL          = 90 * time.Second
 	heartbeatPeriod       = 30 * time.Second
-	consumerIdleGrace     = 10 * time.Minute
 	legacyStreamScanCount = 128
 )
 

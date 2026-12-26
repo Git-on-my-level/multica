@@ -160,10 +160,6 @@ func (s *acpUsageSnapshot) normalizeInput() {
 	s.TokenUsage, s.inputNormalized = normalizeACPTokenUsage(s.TokenUsage, s.totalTokens)
 }
 
-func parseACPTokenUsage(data json.RawMessage) TokenUsage {
-	return parseACPTokenUsageSnapshot(data).TokenUsage
-}
-
 func parseACPTokenUsageSnapshot(data json.RawMessage) acpUsageSnapshot {
 	if len(data) == 0 || string(data) == "null" {
 		return acpUsageSnapshot{}

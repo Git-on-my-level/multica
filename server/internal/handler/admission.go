@@ -74,27 +74,6 @@ const (
 	ReasonInternalError         = dispatch.ReasonInternalError
 )
 
-// DispatchTarget is the caller-visible reference to an execution target. Name
-// is populated ONLY when the caller is allowed to see the target; a blocked
-// private-agent invoke returns Type/ID (already known to the caller from their
-// own request) but never a Name they were not otherwise entitled to.
-type DispatchTarget struct {
-	Type string `json:"type"` // "agent" | "squad"
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
-}
-
-// DispatchOutcome is the unified per-target result returned by every sync
-// enqueue entry point. It is additive on the wire: old clients that ignore it
-// keep working. TaskID / RunID are set when a run/task was produced.
-type DispatchOutcome struct {
-	Status     DispatchStatus     `json:"status"`
-	ReasonCode DispatchReasonCode `json:"reason_code"`
-	Target     *DispatchTarget    `json:"target,omitempty"`
-	TaskID     *string            `json:"task_id,omitempty"`
-	RunID      *string            `json:"run_id,omitempty"`
-}
-
 // dispatchBlockedResponse is the structured body of a blocked synchronous
 // enqueue (403/409). `error` is a generic, non-enumerating English fallback for
 // old clients that only read the legacy field; `reason_code` is the stable

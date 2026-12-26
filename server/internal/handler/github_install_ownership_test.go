@@ -38,7 +38,7 @@ func TestGitHubSetupRejectsUnverifiedInstallation(t *testing.T) {
 	t.Cleanup(func() {
 		testPool.Exec(context.Background(), `DELETE FROM github_installation WHERE installation_id = $1`, installationID)
 	})
-	state, err := signState(testWorkspaceID)
+	state, err := signGitHubState(testWorkspaceID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestGitHubSetupOwnershipFailuresNeverBind(t *testing.T) {
 			if mode == "missing_credentials" {
 				t.Setenv("GITHUB_APP_CLIENT_SECRET", "")
 			}
-			state, err := signState(testWorkspaceID)
+			state, err := signGitHubState(testWorkspaceID, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -182,7 +182,7 @@ func TestGitHubSetupExistingBindingNeedsNoCode(t *testing.T) {
 		"workspace_id": testWorkspaceID, "installation_id": installationID,
 		"account_login": "existing-org", "account_type": "Organization", "connected_by_id": testUserID,
 	})
-	state, err := signState(testWorkspaceID)
+	state, err := signGitHubState(testWorkspaceID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestGitHubSetupRejectsReadOnlyCollaborator(t *testing.T) {
 	t.Cleanup(func() {
 		testPool.Exec(context.Background(), `DELETE FROM github_installation WHERE installation_id = $1`, installationID)
 	})
-	state, err := signState(testWorkspaceID)
+	state, err := signGitHubState(testWorkspaceID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,7 +364,7 @@ func TestGitHubSetupRequiresAdministrationOfAllInstallationRepositories(t *testi
 			t.Cleanup(func() {
 				testPool.Exec(context.Background(), `DELETE FROM github_installation WHERE installation_id = $1`, installationID)
 			})
-			state, err := signState(testWorkspaceID)
+			state, err := signGitHubState(testWorkspaceID, false)
 			if err != nil {
 				t.Fatal(err)
 			}

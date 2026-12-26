@@ -325,8 +325,7 @@ func TestSweepStaleTasksBroadcastsWithWorkspaceID(t *testing.T) {
 		t.Fatalf("expected task %s to be in failed tasks list", taskID)
 	}
 
-	// Call broadcastFailedTasks — this is what we're testing
-	broadcastFailedTasks(context.Background(), queries, nil, bus, failedTasks)
+	service.NewTaskService(queries, nil, nil, bus).HandleFailedTasks(context.Background(), failedTasks)
 
 	// Verify the event was published with WorkspaceID (the core of the bug fix)
 	mu.Lock()
@@ -407,7 +406,7 @@ func TestSweepStaleTasksReconcileAgentStatus(t *testing.T) {
 		t.Fatal("expected at least 1 stale task")
 	}
 
-	broadcastFailedTasks(context.Background(), queries, nil, bus, failedTasks)
+	service.NewTaskService(queries, nil, nil, bus).HandleFailedTasks(context.Background(), failedTasks)
 
 	// Verify agent status is now "idle" in DB
 	var agentStatus string
@@ -472,7 +471,7 @@ func TestSweepDispatchedStaleTask(t *testing.T) {
 		t.Fatal("expected at least 1 stale dispatched task")
 	}
 
-	broadcastFailedTasks(context.Background(), queries, nil, bus, failedTasks)
+	service.NewTaskService(queries, nil, nil, bus).HandleFailedTasks(context.Background(), failedTasks)
 
 	// Verify DB: a task that never reached StartTask must retain a causal
 	// preparation failure, not an execution-timeout record.
@@ -1252,7 +1251,7 @@ func TestSweepResetsInProgressIssueToTodo(t *testing.T) {
 	}
 
 	// This is what we're testing: issue must be reset from in_progress → todo.
-	broadcastFailedTasks(ctx, queries, nil, bus, failedTasks)
+	service.NewTaskService(queries, nil, nil, bus).HandleFailedTasks(ctx, failedTasks)
 
 	var issueStatus string
 	err = testPool.QueryRow(ctx, `SELECT status FROM issue WHERE id = $1`, issueID).Scan(&issueStatus)
@@ -1328,7 +1327,7 @@ func TestSweepDoesNotResetIssueAlreadyInReview(t *testing.T) {
 		t.Fatalf("FailStaleTasks failed: %v", err)
 	}
 
-	broadcastFailedTasks(ctx, queries, nil, bus, failedTasks)
+	service.NewTaskService(queries, nil, nil, bus).HandleFailedTasks(ctx, failedTasks)
 
 	// Issue should remain in_review — the sweeper must not clobber agent progress.
 	var issueStatus string

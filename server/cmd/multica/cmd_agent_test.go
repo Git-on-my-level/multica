@@ -1212,7 +1212,7 @@ func TestParseMcpConfig(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseMcpConfig(tc.raw)
+			got, err := parseMcpJSONObject("--mcp-config", tc.raw, true)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("parseMcpConfig(%q): expected error, got nil (result=%s)", tc.raw, got)
@@ -1237,7 +1237,7 @@ func TestParseMcpConfig(t *testing.T) {
 // json.Unmarshal failure must never echo fragments of the input.
 func TestParseMcpConfigErrorSanitization(t *testing.T) {
 	secretish := `{"mcpServers":{"x":{"env":{"TOKEN":verySensitiveValue}}}}` // invalid JSON, unquoted value
-	_, err := parseMcpConfig(secretish)
+	_, err := parseMcpJSONObject("--mcp-config", secretish, true)
 	if err == nil {
 		t.Fatal("expected parse error for invalid JSON")
 	}

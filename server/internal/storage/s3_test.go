@@ -324,7 +324,7 @@ func TestS3StoragePresignGet(t *testing.T) {
 		bucket: "test-bucket",
 	}
 
-	got, err := store.PresignGet(context.Background(), "uploads/abc/file.txt", 5*time.Minute)
+	got, err := store.PresignGetWithContentDisposition(context.Background(), "uploads/abc/file.txt", 5*time.Minute, "")
 	if err != nil {
 		t.Fatalf("PresignGet: %v", err)
 	}
@@ -798,7 +798,7 @@ func TestS3StorageGCSPresign(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	store := newS3SigningTestStore(t, server, "https://storage.googleapis.com")
-	signedURL, err := store.PresignGet(context.Background(), "file", 5*time.Minute)
+	signedURL, err := store.PresignGetWithContentDisposition(context.Background(), "file", 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
