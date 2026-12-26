@@ -191,7 +191,13 @@ func (r *identityResolver) ResolveSender(ctx context.Context, inst engine.Resolv
 // NewDeduper builds the claim store the Router and the adapter share. Both must
 // go through it: they claim the same (installation, message) key on the same
 // table, which is what keeps one message from being answered in both places.
-func NewDeduper(store *Store) engine.Deduper { return engine.NewDBDeduper(store.Queries) }
+func NewDeduper(store *Store) engine.Deduper {
+	var q *db.Queries
+	if store != nil {
+		q = store.Queries
+	}
+	return engine.NewDBDeduper(q)
+}
 
 // ---- session binding ----
 
