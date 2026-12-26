@@ -1213,8 +1213,14 @@ func runDaemonForeground(cmd *cobra.Command) error {
 
 	// Write PID file so "daemon stop" can find us.
 	if dir := daemonDirForProfile(profile); dir != "" {
-		os.MkdirAll(dir, 0o755)
-		os.WriteFile(daemonPIDPathForProfile(profile), []byte(strconv.Itoa(os.Getpid())), 0o644)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			logger.Warn("failed to create daemon directory for PID file", "dir", dir, "error", err)
+		} else {
+			pidPath := daemonPIDPathForProfile(profile)
+			if err := os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+				logger.Warn("failed to write daemon PID file", "path", pidPath, "error", err)
+			}
+		}
 	}
 	defer os.Remove(daemonPIDPathForProfile(profile))
 
@@ -1305,7 +1311,9 @@ func runDaemonForeground(cmd *cobra.Command) error {
 
 		// Write new PID file.
 		pidPath := daemonPIDPathForProfile(profile)
-		os.WriteFile(pidPath, []byte(strconv.Itoa(child.Process.Pid)), 0o644)
+		if err := os.WriteFile(pidPath, []byte(strconv.Itoa(child.Process.Pid)), 0o644); err != nil {
+			logger.Warn("failed to write successor daemon PID file", "path", pidPath, "pid", child.Process.Pid, "error", err)
+		}
 
 		logger.Info("new daemon started", "pid", child.Process.Pid)
 	}
