@@ -3,7 +3,6 @@ import {
   parseCommentTriggerOutcomes,
   unhandledCommentTriggerOutcomes,
   mentionLabelsByTarget,
-  blockedTriggerLabel,
 } from "./comment-trigger-outcomes";
 
 // MUL-4525 §2: the create/edit comment response's trigger_outcomes drive the
@@ -60,16 +59,6 @@ describe("mentionLabelsByTarget", () => {
     const labels = mentionLabelsByTarget(content);
     expect(labels.get("agent:deadbeef-0001")).toBe("Go");
     expect(labels.get("squad:cafef00d-0002")).toBe("Design Squad");
-  });
-
-  it("correlates a blocked outcome to its label, undefined when absent", () => {
-    const labels = mentionLabelsByTarget("[@Go](mention://agent/deadbeef-0001)");
-    expect(
-      blockedTriggerLabel({ target_type: "agent", target_id: "deadbeef-0001" }, labels),
-    ).toBe("Go");
-    expect(
-      blockedTriggerLabel({ target_type: "agent", target_id: "beefdead-9999" }, labels),
-    ).toBeUndefined();
   });
 
   it("returns an empty map for content with no mentions", () => {

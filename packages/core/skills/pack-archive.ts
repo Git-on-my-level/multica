@@ -39,11 +39,6 @@ export type PreparedSkillArchive =
     }
   | { ok: false; error: PreparedSkillArchiveError };
 
-export function isSkillArchiveFilename(name: string): boolean {
-  const lower = name.toLowerCase();
-  return lower.endsWith(".skill") || lower.endsWith(".zip");
-}
-
 export function wrapExistingSkillArchive(file: File): PreparedSkillArchive {
   if (file.size > MAX_SKILL_ARCHIVE_BYTES) {
     return { ok: false, error: "too_large" };

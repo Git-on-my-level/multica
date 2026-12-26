@@ -42,16 +42,6 @@ export function mentionLabelsByTarget(content: string): Map<string, string> {
   return labels;
 }
 
-// The label a user typed for one blocked outcome, or undefined when it cannot be
-// correlated (e.g. the mention was edited away). Callers fall back to a
-// name-free reason so the warning is still shown.
-export function blockedTriggerLabel(
-  outcome: { target_type: string; target_id: string },
-  labels: Map<string, string>,
-): string | undefined {
-  return labels.get(`${outcome.target_type}:${outcome.target_id}`);
-}
-
 // Validates the `trigger_outcomes` off a create/edit comment response
 // (MUL-4525 §2). The create/edit responses are not fully schema-parsed, so the
 // one field the UI branches on is validated here: a non-array yields [], and a

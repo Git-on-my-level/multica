@@ -12,7 +12,7 @@ import {
   githubReleasesUrl,
   githubWebUrl,
 } from "../constants/github";
-import { configStore, useConfigStore } from "../config";
+import { useConfigStore } from "../config";
 
 export interface GithubConfig {
   repo: string;
@@ -61,17 +61,6 @@ export function resolveGithubConfig(overrides?: {
       (isUpstream ? DEFAULT_CHANGELOG_URL : releasesUrl),
     isUpstream,
   };
-}
-
-export function githubConfigFromStore(): GithubConfig {
-  const { githubRepo, githubBranch, docsBaseUrl, changelogUrl } =
-    configStore.getState();
-  return resolveGithubConfig({
-    repo: githubRepo || undefined,
-    branch: githubBranch || undefined,
-    docsBaseUrl: docsBaseUrl || undefined,
-    changelogUrl: changelogUrl || undefined,
-  });
 }
 
 export function useGithubConfig(): GithubConfig {

@@ -688,9 +688,3 @@ export interface CreatePersonalAccessTokenRequest {
 export interface CreatePersonalAccessTokenResponse extends PersonalAccessToken {
   token: string;
 }
-
-// Pagination
-export interface PaginationParams {
-  limit?: number;
-  offset?: number;
-}
