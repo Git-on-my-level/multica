@@ -651,7 +651,7 @@ func gitConfigGet(t *testing.T, repoPath, key string) string {
 // there under the modern refspec.
 func cachedRepoHasFile(t *testing.T, barePath, filename string) bool {
 	t.Helper()
-	ref := getRemoteDefaultBranch(barePath)
+	ref := getRemoteDefaultBranchContext(context.Background(), barePath)
 	if ref == "" {
 		return false
 	}
@@ -684,7 +684,7 @@ func TestSyncFetchesExisting(t *testing.T) {
 	// repo's own refs/heads/*, so reading the bare HEAD would return the
 	// fossil snapshot from initial clone.
 	barePath := cache.Lookup("ws-1", sourceRepo)
-	oldHead := gitRefCommit(t, barePath, getRemoteDefaultBranch(barePath))
+	oldHead := gitRefCommit(t, barePath, getRemoteDefaultBranchContext(context.Background(), barePath))
 
 	// Add a commit to source.
 	addEmptyCommit(t, sourceRepo, "second")
@@ -699,7 +699,7 @@ func TestSyncFetchesExisting(t *testing.T) {
 	}
 
 	// Verify the cache remote-tracking ref was updated.
-	newHead := gitRefCommit(t, barePath, getRemoteDefaultBranch(barePath))
+	newHead := gitRefCommit(t, barePath, getRemoteDefaultBranchContext(context.Background(), barePath))
 	if newHead == oldHead {
 		t.Fatal("expected cache remote-tracking head to be updated after fetch")
 	}
@@ -827,7 +827,7 @@ func TestCreateWorktreeReportsFailedFetch(t *testing.T) {
 			if result.FetchError != "" {
 				t.Fatalf("FetchError = %q after a successful fetch, want empty", result.FetchError)
 			}
-			if got := isIsolatedCheckout(result.Path); got != tc.isolated {
+			if got := isIsolatedCheckoutContext(context.Background(), result.Path); got != tc.isolated {
 				t.Fatalf("isolated checkout = %v, want %v", got, tc.isolated)
 			}
 
@@ -870,7 +870,7 @@ func TestCreateWorktreeWithIsolatedGitMetadata(t *testing.T) {
 	}
 
 	barePath := cache.Lookup("ws-1", sourceRepo)
-	baseRef := getRemoteDefaultBranch(barePath)
+	baseRef := getRemoteDefaultBranchContext(context.Background(), barePath)
 	baseCommit := gitRefCommit(t, barePath, baseRef)
 	workDir := t.TempDir()
 	result, err := cache.CreateWorktree(WorktreeParams{
@@ -889,7 +889,7 @@ func TestCreateWorktreeWithIsolatedGitMetadata(t *testing.T) {
 	if err != nil || !gitInfo.IsDir() {
 		t.Fatalf("isolated checkout .git must be a directory, info=%v err=%v", gitInfo, err)
 	}
-	if !isIsolatedCheckout(result.Path) {
+	if !isIsolatedCheckoutContext(context.Background(), result.Path) {
 		t.Fatal("isolated checkout marker missing")
 	}
 	if _, err := os.Stat(filepath.Join(result.Path, ".git", "objects", "info", "alternates")); !os.IsNotExist(err) {
@@ -906,10 +906,10 @@ func TestCreateWorktreeWithIsolatedGitMetadata(t *testing.T) {
 	if got := gitHead(t, result.Path); got != baseCommit {
 		t.Fatalf("checkout HEAD = %s, want %s", got, baseCommit)
 	}
-	if err := runGit("-C", result.Path, "rev-parse", "--verify", baseRef); err != nil {
+	if err := runGitContext(context.Background(), "-C", result.Path, "rev-parse", "--verify", baseRef); err != nil {
 		t.Fatalf("isolated checkout missing cache ref %s: %v", baseRef, err)
 	}
-	if err := runGit("-C", barePath, "show-ref", "--verify", "refs/heads/"+result.BranchName); err == nil {
+	if err := runGitContext(context.Background(), "-C", barePath, "show-ref", "--verify", "refs/heads/"+result.BranchName); err == nil {
 		t.Fatalf("isolated branch %s leaked into shared bare cache", result.BranchName)
 	}
 
@@ -934,7 +934,7 @@ func TestCreateIsolatedCheckoutImportsFetchedTipFromShallowCache(t *testing.T) {
 	cachePath := filepath.Join(root, "cache.git")
 	checkoutPath := filepath.Join(root, "checkout")
 
-	if err := runGit("init", "--bare", originPath); err != nil {
+	if err := runGitContext(context.Background(), "init", "--bare", originPath); err != nil {
 		t.Fatalf("init bare origin: %v", err)
 	}
 	if err := os.Mkdir(workPath, 0o755); err != nil {
@@ -944,7 +944,7 @@ func TestCreateIsolatedCheckoutImportsFetchedTipFromShallowCache(t *testing.T) {
 	branch := currentBranchName(t, workPath)
 	runGitAuthored(t, workPath, "remote", "add", "origin", originPath)
 	runGitAuthored(t, workPath, "push", "-u", "origin", branch)
-	if err := runGit("-C", originPath, "symbolic-ref", "HEAD", "refs/heads/"+branch); err != nil {
+	if err := runGitContext(context.Background(), "-C", originPath, "symbolic-ref", "HEAD", "refs/heads/"+branch); err != nil {
 		t.Fatalf("set origin HEAD: %v", err)
 	}
 
@@ -959,14 +959,14 @@ func TestCreateIsolatedCheckoutImportsFetchedTipFromShallowCache(t *testing.T) {
 	}
 
 	oldTip := gitHead(t, workPath)
-	if err := runGit("-C", cachePath, "config", "remote.origin.fetch", modernFetchRefspec); err != nil {
+	if err := runGitContext(context.Background(), "-C", cachePath, "config", "remote.origin.fetch", modernFetchRefspec); err != nil {
 		t.Fatalf("set cache fetch refspec: %v", err)
 	}
 
 	addEmptyCommit(t, workPath, "advance origin")
 	newTip := gitHead(t, workPath)
 	runGitAuthored(t, workPath, "push", "origin", branch)
-	if err := runGitFetch(cachePath); err != nil {
+	if err := runGitFetchContext(context.Background(), cachePath); err != nil {
 		t.Fatalf("fetch updated origin into shallow cache: %v", err)
 	}
 
@@ -977,12 +977,12 @@ func TestCreateIsolatedCheckoutImportsFetchedTipFromShallowCache(t *testing.T) {
 	if got := gitRefCommit(t, cachePath, baseRef); got != newTip {
 		t.Fatalf("cache remote-tracking head = %s, want fetched tip %s", got, newTip)
 	}
-	if err := runGit("-C", cachePath, "cat-file", "-e", newTip+"^{commit}"); err != nil {
+	if err := runGitContext(context.Background(), "-C", cachePath, "cat-file", "-e", newTip+"^{commit}"); err != nil {
 		t.Fatalf("fetched tip is missing from shallow cache: %v", err)
 	}
 
 	const taskBranch = "agent/test/shallow-cache"
-	actualBranch, err := createIsolatedCheckout(
+	actualBranch, err := createIsolatedCheckoutContext(context.Background(),
 		cachePath,
 		originURL,
 		checkoutPath,
@@ -1129,7 +1129,7 @@ func TestCreateWorktreeMigratesLinkedWorktreeToIsolatedMetadata(t *testing.T) {
 	if isolated.Path != linked.Path {
 		t.Fatalf("migrated checkout path = %q, want %q", isolated.Path, linked.Path)
 	}
-	if !isIsolatedCheckout(isolated.Path) {
+	if !isIsolatedCheckoutContext(context.Background(), isolated.Path) {
 		t.Fatal("linked worktree was not migrated to isolated metadata")
 	}
 	// The linked branch held nothing unpushed, so nothing is carried over.
@@ -1196,7 +1196,7 @@ func TestIsolatedCheckoutCloneWithoutHardlinksIsIndependent(t *testing.T) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
-	baseCommit := gitRefCommit(t, barePath, getRemoteDefaultBranch(barePath))
+	baseCommit := gitRefCommit(t, barePath, getRemoteDefaultBranchContext(context.Background(), barePath))
 	checkoutPath := filepath.Join(t.TempDir(), "repo")
 
 	if out, err := runGitCombinedOutput(localCloneArgs("windows", barePath, checkoutPath)...); err != nil {
@@ -1719,7 +1719,7 @@ func TestEnsureRemoteTrackingLayoutMigratesLegacyCache(t *testing.T) {
 
 	// Reset to the legacy mirror refspec to simulate a cache created by an
 	// older version of the daemon.
-	if err := setFetchRefspec(barePath, "+refs/heads/*:refs/heads/*"); err != nil {
+	if err := setFetchRefspecContext(context.Background(), barePath, "+refs/heads/*:refs/heads/*"); err != nil {
 		t.Fatalf("set legacy refspec: %v", err)
 	}
 	// Wipe any refs/remotes/origin/* that may have been populated by the initial clone.
@@ -1729,17 +1729,17 @@ func TestEnsureRemoteTrackingLayoutMigratesLegacyCache(t *testing.T) {
 	}
 
 	// Sanity check: we've successfully forced the cache into legacy state.
-	if cur, _ := readFetchRefspec(barePath); cur != "+refs/heads/*:refs/heads/*" {
+	if cur, _ := readFetchRefspecContext(context.Background(), barePath); cur != "+refs/heads/*:refs/heads/*" {
 		t.Fatalf("precondition failed: refspec is %q, want legacy mirror", cur)
 	}
 
 	// ensureRemoteTrackingLayout should migrate: rewrite refspec, backfill
 	// refs/remotes/origin/*, and set origin HEAD.
-	if err := ensureRemoteTrackingLayout(barePath); err != nil {
+	if err := ensureRemoteTrackingLayoutContext(context.Background(), barePath); err != nil {
 		t.Fatalf("ensureRemoteTrackingLayout failed: %v", err)
 	}
 
-	cur, err := readFetchRefspec(barePath)
+	cur, err := readFetchRefspecContext(context.Background(), barePath)
 	if err != nil {
 		t.Fatalf("read refspec after migration: %v", err)
 	}
@@ -1748,7 +1748,7 @@ func TestEnsureRemoteTrackingLayoutMigratesLegacyCache(t *testing.T) {
 	}
 
 	// getRemoteDefaultBranch should now return a refs/remotes/origin/<branch>.
-	ref := getRemoteDefaultBranch(barePath)
+	ref := getRemoteDefaultBranchContext(context.Background(), barePath)
 	if !strings.HasPrefix(ref, "refs/remotes/origin/") {
 		t.Errorf("getRemoteDefaultBranch = %q, want refs/remotes/origin/*", ref)
 	}
@@ -1974,7 +1974,7 @@ func TestGetRemoteDefaultBranchScansForCustomDefault(t *testing.T) {
 	// Resolve the existing default branch's commit so we can repoint a
 	// custom-named ref at it, then wipe the standard refs to force the
 	// fallback path.
-	existing := getRemoteDefaultBranch(barePath)
+	existing := getRemoteDefaultBranchContext(context.Background(), barePath)
 	if existing == "" {
 		t.Fatalf("precondition: cache should have a default branch right after sync")
 	}
@@ -1989,7 +1989,7 @@ func TestGetRemoteDefaultBranchScansForCustomDefault(t *testing.T) {
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/main").Run()
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/master").Run()
 
-	got := getRemoteDefaultBranch(barePath)
+	got := getRemoteDefaultBranchContext(context.Background(), barePath)
 	if got != "refs/remotes/origin/develop" {
 		t.Fatalf("getRemoteDefaultBranch = %q, want refs/remotes/origin/develop", got)
 	}
@@ -2026,7 +2026,7 @@ func TestGetRemoteDefaultBranchFallsBackToBareHead(t *testing.T) {
 		t.Fatalf("precondition failed: refs/remotes/origin/* should be empty, got %s", out)
 	}
 
-	got := getRemoteDefaultBranch(barePath)
+	got := getRemoteDefaultBranchContext(context.Background(), barePath)
 	if !strings.HasPrefix(got, "refs/heads/") {
 		t.Fatalf("getRemoteDefaultBranch = %q, want refs/heads/* fallback", got)
 	}
@@ -2059,7 +2059,7 @@ func TestGitFetchRefreshesOriginHeadAfterDefaultChange(t *testing.T) {
 
 	// Precondition: cache is already modern and origin/HEAD points at the
 	// source's initial default branch.
-	if got := getRemoteDefaultBranch(barePath); got != "refs/remotes/origin/"+initialBranch {
+	if got := getRemoteDefaultBranchContext(context.Background(), barePath); got != "refs/remotes/origin/"+initialBranch {
 		t.Fatalf("precondition: getRemoteDefaultBranch = %q, want refs/remotes/origin/%s", got, initialBranch)
 	}
 
@@ -2088,7 +2088,7 @@ func TestGitFetchRefreshesOriginHeadAfterDefaultChange(t *testing.T) {
 	// And getRemoteDefaultBranch must resolve through step 1 (verified
 	// origin/HEAD) to the new default — not through step 2 where origin/main
 	// or origin/master could accidentally match the old branch.
-	if got := getRemoteDefaultBranch(barePath); got != "refs/remotes/origin/new-default" {
+	if got := getRemoteDefaultBranchContext(context.Background(), barePath); got != "refs/remotes/origin/new-default" {
 		t.Fatalf("getRemoteDefaultBranch after fetch = %q, want refs/remotes/origin/new-default", got)
 	}
 }
@@ -2109,7 +2109,7 @@ func TestGetRemoteDefaultBranchUsesBareHeadHintForCustomDefault(t *testing.T) {
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
 
-	existing := getRemoteDefaultBranch(barePath)
+	existing := getRemoteDefaultBranchContext(context.Background(), barePath)
 	if existing == "" {
 		t.Fatalf("precondition: cache should have a default branch right after sync")
 	}
@@ -2134,7 +2134,7 @@ func TestGetRemoteDefaultBranchUsesBareHeadHintForCustomDefault(t *testing.T) {
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/main").Run()
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/master").Run()
 
-	got := getRemoteDefaultBranch(barePath)
+	got := getRemoteDefaultBranchContext(context.Background(), barePath)
 	if got != "refs/remotes/origin/trunk" {
 		t.Fatalf("getRemoteDefaultBranch = %q, want refs/remotes/origin/trunk (via bare-HEAD hint)", got)
 	}
@@ -2451,7 +2451,7 @@ func TestGetRemoteDefaultBranchAmbiguousOriginReturnsEmpty(t *testing.T) {
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
 
-	existing := getRemoteDefaultBranch(barePath)
+	existing := getRemoteDefaultBranchContext(context.Background(), barePath)
 	if existing == "" {
 		t.Fatalf("precondition: cache should have a default branch right after sync")
 	}
@@ -2469,12 +2469,12 @@ func TestGetRemoteDefaultBranchAmbiguousOriginReturnsEmpty(t *testing.T) {
 	_ = exec.Command("git", "-C", barePath, "symbolic-ref", "-d", "refs/remotes/origin/HEAD").Run()
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/main").Run()
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/master").Run()
-	if bareRef := bareHeadBranch(barePath); bareRef != "" {
+	if bareRef := bareHeadBranchContext(context.Background(), barePath); bareRef != "" {
 		sameName := strings.TrimPrefix(bareRef, "refs/heads/")
 		_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/"+sameName).Run()
 	}
 
-	got := getRemoteDefaultBranch(barePath)
+	got := getRemoteDefaultBranchContext(context.Background(), barePath)
 	if got != "" {
 		t.Fatalf("getRemoteDefaultBranch = %q, want \"\" (ambiguous origin/* must not guess)", got)
 	}
@@ -3051,5 +3051,24 @@ func TestReconcileCoAuthoredByHookInCheckoutIgnoresLinkedWorktree(t *testing.T) 
 	// untouched by the per-checkout path.
 	if _, err := os.Stat(filepath.Join(cache.Lookup("ws-1", sourceRepo), "hooks", "prepare-commit-msg")); err != nil {
 		t.Errorf("per-checkout reconcile disturbed the bare cache's hook: %v", err)
+	}
+}
+
+func TestRepoNameFromURL(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		input, want string
+	}{
+		{"https://github.com/org/my-repo.git", "my-repo"},
+		{"https://github.com/org/my-repo", "my-repo"},
+		{"git@github.com:org/my-repo.git", "my-repo"},
+		{"https://github.com/org/repo/", "repo"},
+		{"my-repo", "my-repo"},
+		{"", "repo"},
+	}
+	for _, tt := range tests {
+		if got := repoNameFromURL(tt.input); got != tt.want {
+			t.Errorf("repoNameFromURL(%q) = %q, want %q", tt.input, got, tt.want)
+		}
 	}
 }

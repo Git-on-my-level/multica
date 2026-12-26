@@ -152,7 +152,7 @@ func normalizeUserCodexSkillContent(content, slug string) (string, error) {
 		fmStart, _ := frontmatterBodyStart(content)
 		eol := strings.TrimPrefix(content[:fmStart], "---")
 		candidate := content[:fmStart] + "description: " + yamlEscapeInline(description) + eol + content[fmStart:]
-		if verifyUserSkillRepair(candidate, before, description) {
+		if verifyUserSkillRepair(candidate, before) {
 			return candidate, nil
 		}
 		// Flow mappings, indented mappings, root tags etc. cannot take a
@@ -162,7 +162,7 @@ func normalizeUserCodexSkillContent(content, slug string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !verifyUserSkillRepair(candidate, before, description) {
+	if !verifyUserSkillRepair(candidate, before) {
 		return "", fmt.Errorf("skill frontmatter could not be repaired safely")
 	}
 	return candidate, nil
@@ -171,7 +171,7 @@ func normalizeUserCodexSkillContent(content, slug string) (string, error) {
 // verifyUserSkillRepair reports whether repaired parses, carries the filled
 // description, and leaves every other field equal to the original — the
 // guarantee that a repair neither breaks nor changes the author's metadata.
-func verifyUserSkillRepair(repaired string, before map[string]any, description string) bool {
+func verifyUserSkillRepair(repaired string, before map[string]any) bool {
 	fm, _, ok := frontmatterParts(repaired)
 	if !ok {
 		return false

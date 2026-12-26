@@ -26,7 +26,6 @@ export {
 } from "./keys";
 export {
   FeatureFlagsProvider,
-  useFeatureFlagService,
   useFlag,
   useVariant,
 } from "./context";

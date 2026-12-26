@@ -365,13 +365,32 @@ func (s *environmentService) saveReported() {
 		taskIDs = append(taskIDs, id)
 	}
 	sort.Strings(taskIDs)
-	data, _ := json.Marshal(taskIDs)
+	data, err := json.Marshal(taskIDs)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("environments: marshal reported task ids failed", "error", err)
+		}
+		return
+	}
 	if err := os.MkdirAll(s.stateDir, 0o700); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("environments: create state dir failed", "dir", s.stateDir, "error", err)
+		}
 		return
 	}
 	path := filepath.Join(s.stateDir, environmentReportedFile)
-	if err := os.WriteFile(path+".tmp", data, 0o600); err == nil {
-		os.Rename(path+".tmp", path)
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("environments: write reported snapshot failed", "path", tmpPath, "error", err)
+		}
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		if s.logger != nil {
+			s.logger.Warn("environments: replace reported snapshot failed", "path", path, "error", err)
+		}
 	}
 }
 

@@ -190,4 +190,39 @@ describe("LocalSearchIndexClient", () => {
     expect(worker.posted.at(-1)).toEqual({ type: "prune", userId: "user", workspaceIds: ["ws", "ws2"] });
     expect(deleteSearchIndexDatabases).not.toHaveBeenCalled();
   });
+
+  it("stops pinging and settles pending wipes when the worker fails", async () => {
+    vi.useFakeTimers();
+    const worker = fakeChannel();
+    const client = new LocalSearchIndexClient(fakeApi, () => worker.channel);
+    client.attach(target);
+    worker.deliver({ type: "hello" });
+
+    const wipePromise = client.wipe();
+    expect(worker.posted.at(-1)).toMatchObject({ type: "wipe" });
+    const countBeforeFail = worker.posted.length;
+
+    worker.fail();
+    await wipePromise;
+    expect(vi.getTimerCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(worker.posted).toHaveLength(countBeforeFail);
+  });
+
+  it("clears the wipe fallback timer once the worker acknowledges wipe", async () => {
+    vi.useFakeTimers();
+    const worker = fakeChannel();
+    const client = new LocalSearchIndexClient(fakeApi, () => worker.channel);
+    client.attach(target);
+    worker.deliver({ type: "hello" });
+
+    const wipePromise = client.wipe();
+    const wipeMsg = worker.posted.at(-1) as { id: number };
+    expect(vi.getTimerCount()).toBe(2); // ping interval + wipe fallback timeout
+
+    worker.deliver({ type: "wiped", id: wipeMsg.id });
+    await wipePromise;
+    expect(vi.getTimerCount()).toBe(1); // only ping interval remains
+  });
 });

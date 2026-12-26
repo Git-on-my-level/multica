@@ -790,7 +790,6 @@ func notifyMentionedMembers(
 	e events.Event,
 	mentions []mention,
 	issueID string,
-	issueTitle string,
 	issueStatus string,
 	title string,
 	body string,
@@ -951,7 +950,7 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 		// Notify @mentions in description
 		if issue.Description != nil && *issue.Description != "" {
 			mentions := parseMentions(*issue.Description)
-			notifyMentionedMembers(bus, queries, e, mentions, issue.ID, issue.Title, issue.Status,
+			notifyMentionedMembers(bus, queries, e, mentions, issue.ID, issue.Status,
 				issue.Title, "", skip, emptyDetails)
 		}
 
@@ -1164,7 +1163,7 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 						skip[editor.ID] = true
 					}
 				}
-				notifyMentionedMembers(bus, queries, e, added, issue.ID, issue.Title, issue.Status,
+				notifyMentionedMembers(bus, queries, e, added, issue.ID, issue.Status,
 					issue.Title, "", skip, emptyDetails)
 			}
 		}
@@ -1236,7 +1235,7 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 		mentioned := map[string]bool{}
 		if len(mentions) > 0 {
 			skip := map[string]bool{e.ActorID: true}
-			mentioned = notifyMentionedMembers(bus, queries, e, mentions, issueID, issueTitle, issueStatus,
+			mentioned = notifyMentionedMembers(bus, queries, e, mentions, issueID, issueStatus,
 				issueTitle, commentContent, skip, commentDetails)
 			if noWake, _ := payload["no_wake"].(bool); noWake {
 				notifyMentionedAgents(ctx, bus, queries, e, mentions, issueID, issueTitle, issueStatus, commentContent, commentDetails)

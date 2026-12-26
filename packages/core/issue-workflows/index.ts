@@ -6,7 +6,6 @@ export {
   sharedWorkflowStatusKeys,
   defaultWorkflow,
   isFixedWorkflowStatus,
-  isOptionalWorkflowStatus,
   statusAcceptsHandoff,
   workflowMiddleKeys,
   workflowNextStatus,

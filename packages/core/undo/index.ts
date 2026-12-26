@@ -3,7 +3,6 @@ export {
   WORKSPACE_UNDO_MAX_ENTRIES,
   createWorkspaceUndoStack,
   workspaceUndoStack,
-  useWorkspaceUndoEntries,
   type WorkspaceUndoEntry,
   type WorkspaceUndoEntryInput,
   type WorkspaceUndoListener,

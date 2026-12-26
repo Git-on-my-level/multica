@@ -62,7 +62,6 @@ export {
 } from "./actor-issues-view-store";
 export {
   useIssueViewStore,
-  createIssueViewStore,
   viewStoreSlice,
   viewStorePersistOptions,
   useClearFiltersOnWorkspaceChange,

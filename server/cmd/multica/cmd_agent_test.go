@@ -2312,3 +2312,28 @@ func TestParseConversationStarters(t *testing.T) {
 		}
 	})
 }
+
+func TestPrintAgentSkillsMutationResultJSON(t *testing.T) {
+	t.Run("returns decode error on invalid JSON", func(t *testing.T) {
+		cmd := &cobra.Command{Use: "add"}
+		cmd.Flags().String("output", "json", "")
+		err := printAgentSkillsMutationResult(cmd, "agent-1", json.RawMessage(`{invalid`))
+		if err == nil || !strings.Contains(err.Error(), "decode agent skills response") {
+			t.Fatalf("err = %v, want decode agent skills response error", err)
+		}
+	})
+
+	t.Run("prints formatted JSON on valid payload", func(t *testing.T) {
+		cmd := &cobra.Command{Use: "add"}
+		cmd.Flags().String("output", "json", "")
+		out, err := captureStdout(t, func() error {
+			return printAgentSkillsMutationResult(cmd, "agent-1", json.RawMessage(`[{"id":"s1","name":"review"}]`))
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, `"name": "review"`) {
+			t.Fatalf("stdout = %q, want formatted JSON with skill name", out)
+		}
+	})
+}

@@ -7591,7 +7591,14 @@ func (s *TaskService) handleFailedTasks(ctx context.Context, tasks []db.AgentTas
 		// flapping todo → in_progress within a tick.
 		retryPending, settled := chatRetries[t.ID]
 		if !settled {
-			child, _ := s.MaybeRetryFailedTask(ctx, t)
+			child, retryErr := s.MaybeRetryFailedTask(ctx, t)
+			if retryErr != nil {
+				slog.Warn("handle failed tasks: auto-retry failed",
+					"task_id", util.UUIDToString(t.ID),
+					"failure_reason", t.FailureReason.String,
+					"error", retryErr,
+				)
+			}
 			retryPending = child != nil
 		}
 		if retryPending {

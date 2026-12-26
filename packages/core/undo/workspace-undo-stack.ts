@@ -1,5 +1,4 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
-import { useStore } from "zustand";
 
 /** Default toast & keyboard undo window (8 seconds). */
 export const WORKSPACE_UNDO_DEFAULT_TTL_MS = 8_000;
@@ -198,7 +197,3 @@ export function createWorkspaceUndoStack(): WorkspaceUndoStack {
 
 /** Shared singleton stack used across the workspace shell. */
 export const workspaceUndoStack = createWorkspaceUndoStack();
-
-export function useWorkspaceUndoEntries(): WorkspaceUndoEntry[] {
-  return useStore(workspaceUndoStack.store, (state) => state.entries);
-}

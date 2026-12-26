@@ -453,25 +453,6 @@ func TestSanitizeName(t *testing.T) {
 	}
 }
 
-func TestRepoNameFromURL(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		input, want string
-	}{
-		{"https://github.com/org/my-repo.git", "my-repo"},
-		{"https://github.com/org/my-repo", "my-repo"},
-		{"git@github.com:org/my-repo.git", "my-repo"},
-		{"https://github.com/org/repo/", "repo"},
-		{"my-repo", "my-repo"},
-		{"", "repo"},
-	}
-	for _, tt := range tests {
-		if got := repoNameFromURL(tt.input); got != tt.want {
-			t.Errorf("repoNameFromURL(%q) = %q, want %q", tt.input, got, tt.want)
-		}
-	}
-}
-
 func TestPrepareDirectoryMode(t *testing.T) {
 	t.Parallel()
 	workspacesRoot := t.TempDir()
@@ -6755,7 +6736,8 @@ func TestPrepareConcurrentSameKeyTasksClaimExclusively(t *testing.T) {
 	if _, err := os.Stat(envs[winner].WorkDir); err != nil {
 		t.Fatalf("winner %s lost its workdir to the loser: %v", ids[winner], err)
 	}
-	owner, err := readEnvRootOwner(envs[winner].RootDir)
+	ownerRec, err := ReadEnvRootOwner(envs[winner].RootDir)
+	owner := ownerRec.TaskID
 	if err != nil {
 		t.Fatalf("read owner: %v", err)
 	}
@@ -6807,7 +6789,7 @@ func TestClaimEnvRootAdoptsEmptyDirectory(t *testing.T) {
 	if reset {
 		t.Fatal("adopting an empty directory should not ask for a reset")
 	}
-	if owner, _ := readEnvRootOwner(envRoot); owner != id {
+	if owner, _ := ReadEnvRootOwner(envRoot); owner.TaskID != id {
 		t.Fatalf("owner = %q, want %q", owner, id)
 	}
 }
@@ -6923,7 +6905,7 @@ func TestClaimEnvRootRepairsTornOwnerMarker(t *testing.T) {
 		t.Fatalf("claimEnvRoot wedged on a torn marker: %v", err)
 	}
 	defer releaseLockFile(lock)
-	if owner, _ := readEnvRootOwner(envRoot); owner != id {
+	if owner, _ := ReadEnvRootOwner(envRoot); owner.TaskID != id {
 		t.Fatalf("owner = %q, want the repairing task %q", owner, id)
 	}
 }

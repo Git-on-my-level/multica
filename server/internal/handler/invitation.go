@@ -293,6 +293,11 @@ func (h *Handler) CreateInvitation(w http.ResponseWriter, r *http.Request) {
 		}
 		invID := uuidToString(inv.ID)
 		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.Error("invitation email send panicked", "email", email, "invitation_id", invID, "panic", rec)
+				}
+			}()
 			if err := h.EmailService.SendInvitationEmail(email, inviterName, workspaceName, invID); err != nil {
 				slog.Warn("failed to send invitation email", "email", email, "error", err)
 			}

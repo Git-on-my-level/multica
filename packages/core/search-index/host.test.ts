@@ -264,4 +264,25 @@ describe("SearchIndexHost", () => {
 
     expect([...stores.keys()].sort()).toEqual(["user:joined-just-now", "user:ws"]);
   });
+
+  it("stops the sweep interval when the last tab disconnects and re-arms on reconnect", async () => {
+    vi.useFakeTimers();
+    const server = new FakeServer();
+    const { host, connect } = setup(server, { portTimeoutMs: 1_000, releaseDelayMs: 500 });
+    const a = connect();
+    const b = connect();
+    expect(vi.getTimerCount()).toBe(1);
+
+    host.disconnect(a);
+    expect(vi.getTimerCount()).toBe(1);
+
+    host.disconnect(b);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // A previously disconnected port speaking again re-arms the sweep timer.
+    b.send({ type: "ping" });
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

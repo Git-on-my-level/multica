@@ -339,7 +339,7 @@ func TestIsolatedCheckoutKeepsLinkedWorktreeHoldingWork(t *testing.T) {
 	if kept.Kept != KeptLocalWork || kept.UncommittedFiles != 1 {
 		t.Fatalf("result = %+v, want the linked worktree kept for its untracked file", kept)
 	}
-	if !isGitWorktree(kept.Path) || isIsolatedCheckout(kept.Path) {
+	if !isGitWorktree(kept.Path) || isIsolatedCheckoutContext(context.Background(), kept.Path) {
 		t.Fatal("linked worktree holding work was migrated")
 	}
 	if got := readFile(t, filepath.Join(kept.Path, "new.txt")); got != "new\n" {
@@ -347,7 +347,7 @@ func TestIsolatedCheckoutKeepsLinkedWorktreeHoldingWork(t *testing.T) {
 	}
 
 	migrated := f.checkout(t, secondTaskID, true)
-	if migrated.Kept != "" || !isIsolatedCheckout(migrated.Path) {
+	if migrated.Kept != "" || !isIsolatedCheckoutContext(context.Background(), migrated.Path) {
 		t.Fatalf("result = %+v, want --fresh to migrate to isolated metadata", migrated)
 	}
 }
@@ -390,7 +390,7 @@ func TestFreshMigrationCarriesUnpushedBranch(t *testing.T) {
 			f.isolated = true
 			migrated := f.checkout(t, tc.taskID, true)
 
-			if migrated.Kept != "" || !isIsolatedCheckout(migrated.Path) {
+			if migrated.Kept != "" || !isIsolatedCheckoutContext(context.Background(), migrated.Path) {
 				t.Fatalf("result = %+v, want --fresh to migrate to isolated metadata", migrated)
 			}
 			if got := gitHead(t, migrated.Path); got != upstream {
@@ -479,7 +479,7 @@ func TestCheckoutRefusesPathHoldingAnotherRepository(t *testing.T) {
 					if got := readFile(t, note); got != "keep\n" {
 						t.Errorf("A's local work = %q, want it kept", got)
 					}
-					if isIsolatedCheckout(first.Path) != existing.isolated {
+					if isIsolatedCheckoutContext(context.Background(), first.Path) != existing.isolated {
 						t.Error("A's checkout was migrated to another metadata shape")
 					}
 				})

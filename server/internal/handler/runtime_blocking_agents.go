@@ -42,9 +42,8 @@ const (
 // both the same vocabulary, and TestBlockingAgentClassMatchesSQLClassification
 // pins them to each other.
 const (
-	blockingAgentClassKeyUser        = "user"
-	blockingAgentClassKeyMika        = "mika"
-	blockingAgentClassKeyOtherSystem = "other_system"
+	blockingAgentClassKeyUser = "user"
+	blockingAgentClassKeyMika = "mika"
 )
 
 // Unknown keys fall to other_system, not user. Only the exact "user" key may

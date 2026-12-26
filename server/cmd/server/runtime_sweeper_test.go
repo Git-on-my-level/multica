@@ -325,9 +325,10 @@ func TestSweepStaleTasksBroadcastsWithWorkspaceID(t *testing.T) {
 		t.Fatalf("expected task %s to be in failed tasks list", taskID)
 	}
 
-	service.NewTaskService(queries, nil, nil, bus).HandleFailedTasks(context.Background(), failedTasks)
+	service.NewTaskService(queries, testPool, nil, bus).HandleFailedTasks(context.Background(), failedTasks)
 
 	// Verify the event was published with WorkspaceID (the core of the bug fix)
+	// and retry_pending=true because the default fixture task has max_attempts=2.
 	mu.Lock()
 	defer mu.Unlock()
 	var foundEvent bool
@@ -343,10 +344,10 @@ func TestSweepStaleTasksBroadcastsWithWorkspaceID(t *testing.T) {
 			if e.TaskID != taskID {
 				t.Fatalf("expected envelope TaskID %s, got %s", taskID, e.TaskID)
 			}
-			if payload["error"] != "task timed out" {
-				t.Fatalf("expected deliverable error %q, got %v", "task timed out", payload["error"])
+			if _, hasErr := payload["error"]; hasErr {
+				t.Fatalf("expected deliverable error to be omitted while retry is pending, got %v", payload["error"])
 			}
-			if payload["failure_reason"] != "timeout" || payload["retry_pending"] != false {
+			if payload["failure_reason"] != "timeout" || payload["retry_pending"] != true {
 				t.Fatalf("unexpected failure metadata: reason=%v retry_pending=%v", payload["failure_reason"], payload["retry_pending"])
 			}
 			foundEvent = true
@@ -357,7 +358,7 @@ func TestSweepStaleTasksBroadcastsWithWorkspaceID(t *testing.T) {
 		t.Fatalf("expected task:failed event for task %s", taskID)
 	}
 
-	// Verify DB: task should be failed
+	// Verify DB: parent task failed and a queued retry child was enqueued.
 	var status string
 	err = testPool.QueryRow(context.Background(), `SELECT status FROM agent_task_queue WHERE id = $1`, taskID).Scan(&status)
 	if err != nil {
@@ -365,6 +366,17 @@ func TestSweepStaleTasksBroadcastsWithWorkspaceID(t *testing.T) {
 	}
 	if status != "failed" {
 		t.Fatalf("expected task status 'failed', got '%s'", status)
+	}
+	var retryStatus string
+	var retryAttempt int
+	err = testPool.QueryRow(context.Background(), `
+		SELECT status, attempt FROM agent_task_queue WHERE parent_task_id = $1
+	`, taskID).Scan(&retryStatus, &retryAttempt)
+	if err != nil {
+		t.Fatalf("expected queued retry child for task %s: %v", taskID, err)
+	}
+	if retryStatus != "queued" || retryAttempt != 2 {
+		t.Fatalf("retry child = (status=%q, attempt=%d), want (queued, 2)", retryStatus, retryAttempt)
 	}
 }
 
@@ -375,7 +387,7 @@ func TestSweepStaleTasksReconcileAgentStatus(t *testing.T) {
 		t.Skip("no database connection")
 	}
 
-	issueID, agentID, _ := setupSweeperTestFixture(t, "running")
+	issueID, agentID, taskID := setupSweeperTestFixture(t, "running")
 	t.Cleanup(func() { cleanupSweeperFixture(t, issueID, agentID) })
 	// Runtime must be stale for the running-task wall clock to fire (MUL-4107).
 	ageOutAgentRuntime(t, agentID, defaultRuntimeReconnectGrace+time.Hour)
@@ -406,7 +418,18 @@ func TestSweepStaleTasksReconcileAgentStatus(t *testing.T) {
 		t.Fatal("expected at least 1 stale task")
 	}
 
-	service.NewTaskService(queries, nil, nil, bus).HandleFailedTasks(context.Background(), failedTasks)
+	service.NewTaskService(queries, testPool, nil, bus).HandleFailedTasks(context.Background(), failedTasks)
+
+	// Queued retry tasks must not prevent agent status from reconciling to idle.
+	var retryStatus string
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT status FROM agent_task_queue WHERE parent_task_id = $1
+	`, taskID).Scan(&retryStatus); err != nil {
+		t.Fatalf("expected queued retry child for task %s: %v", taskID, err)
+	}
+	if retryStatus != "queued" {
+		t.Fatalf("retry child status = %q, want queued", retryStatus)
+	}
 
 	// Verify agent status is now "idle" in DB
 	var agentStatus string
@@ -471,10 +494,11 @@ func TestSweepDispatchedStaleTask(t *testing.T) {
 		t.Fatal("expected at least 1 stale dispatched task")
 	}
 
-	service.NewTaskService(queries, nil, nil, bus).HandleFailedTasks(context.Background(), failedTasks)
+	service.NewTaskService(queries, testPool, nil, bus).HandleFailedTasks(context.Background(), failedTasks)
 
 	// Verify DB: a task that never reached StartTask must retain a causal
-	// preparation failure, not an execution-timeout record.
+	// preparation failure, not an execution-timeout record, while spawning a
+	// queued retry child within its default max_attempts budget.
 	var status, failureReason, failureError string
 	var startedAt *time.Time
 	err = testPool.QueryRow(context.Background(), `
@@ -493,8 +517,19 @@ func TestSweepDispatchedStaleTask(t *testing.T) {
 	if failureReason != "timeout" || failureError != "task preparation timed out before task start" {
 		t.Fatalf("failure = %q / %q, want preparation timeout", failureReason, failureError)
 	}
+	var retryStatus string
+	var retryAttempt int
+	err = testPool.QueryRow(context.Background(), `
+		SELECT status, attempt FROM agent_task_queue WHERE parent_task_id = $1
+	`, taskID).Scan(&retryStatus, &retryAttempt)
+	if err != nil {
+		t.Fatalf("expected queued retry child for dispatched task %s: %v", taskID, err)
+	}
+	if retryStatus != "queued" || retryAttempt != 2 {
+		t.Fatalf("retry child = (status=%q, attempt=%d), want (queued, 2)", retryStatus, retryAttempt)
+	}
 
-	// Verify task:failed event was published WITH WorkspaceID
+	// Verify task:failed event was published WITH WorkspaceID and retry_pending=true
 	mu.Lock()
 	defer mu.Unlock()
 	found := false
@@ -506,6 +541,9 @@ func TestSweepDispatchedStaleTask(t *testing.T) {
 			}
 			if e.WorkspaceID != testWorkspaceID {
 				t.Fatalf("expected WorkspaceID %s, got %s", testWorkspaceID, e.WorkspaceID)
+			}
+			if payload["retry_pending"] != true {
+				t.Fatalf("expected retry_pending=true, got %v", payload["retry_pending"])
 			}
 			found = true
 			break
@@ -1210,11 +1248,12 @@ func TestSweepResetsInProgressIssueToTodo(t *testing.T) {
 		testPool.Exec(ctx, `DELETE FROM issue WHERE id = $1`, issueID)
 	})
 
-	// Create a stale running task for the issue (3 hours old — beyond any timeout).
+	// Create a terminal (max_attempts=1) stale running task for the issue
+	// (3 hours old — beyond any timeout) so no auto-retry keeps it in_progress.
 	var taskID string
 	err = testPool.QueryRow(ctx, `
-		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, dispatched_at, started_at)
-		VALUES ($1, $2, $3, 'running', 0, now() - interval '3 hours', now() - interval '3 hours')
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, max_attempts, dispatched_at, started_at)
+		VALUES ($1, $2, $3, 'running', 0, 1, now() - interval '3 hours', now() - interval '3 hours')
 		RETURNING id
 	`, agentID, runtimeID, issueID).Scan(&taskID)
 	if err != nil {
@@ -1223,6 +1262,14 @@ func TestSweepResetsInProgressIssueToTodo(t *testing.T) {
 
 	queries := db.New(testPool)
 	bus := events.New()
+
+	var taskEvents []events.Event
+	var mu sync.Mutex
+	bus.Subscribe("task:failed", func(e events.Event) {
+		mu.Lock()
+		taskEvents = append(taskEvents, e)
+		mu.Unlock()
+	})
 
 	// Runtime must be stale for the running-task wall clock to fire (MUL-4107).
 	ageOutAgentRuntime(t, agentID, defaultRuntimeReconnectGrace+time.Hour)
@@ -1250,8 +1297,8 @@ func TestSweepResetsInProgressIssueToTodo(t *testing.T) {
 		t.Fatalf("expected task %s to be in failed tasks, got %v", taskID, failedTasks)
 	}
 
-	// This is what we're testing: issue must be reset from in_progress → todo.
-	service.NewTaskService(queries, nil, nil, bus).HandleFailedTasks(ctx, failedTasks)
+	// This is what we're testing: terminal failure resets issue from in_progress → todo.
+	service.NewTaskService(queries, testPool, nil, bus).HandleFailedTasks(ctx, failedTasks)
 
 	var issueStatus string
 	err = testPool.QueryRow(ctx, `SELECT status FROM issue WHERE id = $1`, issueID).Scan(&issueStatus)
@@ -1260,6 +1307,121 @@ func TestSweepResetsInProgressIssueToTodo(t *testing.T) {
 	}
 	if issueStatus != "todo" {
 		t.Fatalf("expected issue status 'todo' after sweep, got '%s' — issue is stuck", issueStatus)
+	}
+
+	var retryCount int
+	if err := testPool.QueryRow(ctx, `SELECT COUNT(*) FROM agent_task_queue WHERE parent_task_id = $1`, taskID).Scan(&retryCount); err != nil {
+		t.Fatalf("failed to count retry children: %v", err)
+	}
+	if retryCount != 0 {
+		t.Fatalf("expected 0 retry children for max_attempts=1 task, got %d", retryCount)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	foundEvent := false
+	for _, e := range taskEvents {
+		payload, _ := e.Payload.(map[string]any)
+		if payload["task_id"] == taskID {
+			if e.WorkspaceID != testWorkspaceID {
+				t.Fatalf("expected WorkspaceID %s, got %s", testWorkspaceID, e.WorkspaceID)
+			}
+			if payload["error"] != "task timed out" {
+				t.Fatalf("expected deliverable error %q on terminal failure, got %v", "task timed out", payload["error"])
+			}
+			if payload["failure_reason"] != "timeout" || payload["retry_pending"] != false {
+				t.Fatalf("unexpected terminal failure metadata: reason=%v retry_pending=%v", payload["failure_reason"], payload["retry_pending"])
+			}
+			foundEvent = true
+			break
+		}
+	}
+	if !foundEvent {
+		t.Fatalf("expected task:failed event for task %s", taskID)
+	}
+}
+
+// TestSweepKeepsInProgressIssueWhenRetryEnqueued verifies the retry-eligible
+// counterpart: when a timed-out running task still has retry budget
+// (max_attempts=2), HandleFailedTasks enqueues a retry child and keeps the
+// issue in in_progress instead of flapping todo → in_progress.
+func TestSweepKeepsInProgressIssueWhenRetryEnqueued(t *testing.T) {
+	if testPool == nil {
+		t.Skip("no database connection")
+	}
+
+	ctx := context.Background()
+
+	var agentID, runtimeID string
+	err := testPool.QueryRow(ctx, `
+		SELECT a.id, a.runtime_id FROM agent a
+		JOIN member m ON m.workspace_id = a.workspace_id
+		JOIN "user" u ON u.id = m.user_id
+		WHERE u.email = $1
+		LIMIT 1
+	`, integrationTestEmail).Scan(&agentID, &runtimeID)
+	if err != nil {
+		t.Fatalf("failed to find test agent: %v", err)
+	}
+
+	var issueID string
+	err = testPool.QueryRow(ctx, `
+		INSERT INTO issue (workspace_id, title, status, priority, creator_type, creator_id, assignee_type, assignee_id)
+		SELECT $1, 'Retry-eligible in_progress issue', 'in_progress', 'none', 'member', m.user_id, 'agent', $2
+		FROM member m WHERE m.workspace_id = $1 LIMIT 1
+		RETURNING id
+	`, testWorkspaceID, agentID).Scan(&issueID)
+	if err != nil {
+		t.Fatalf("failed to create test issue: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Exec(ctx, `DELETE FROM agent_task_queue WHERE issue_id = $1`, issueID)
+		testPool.Exec(ctx, `DELETE FROM issue WHERE id = $1`, issueID)
+	})
+
+	var taskID string
+	err = testPool.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, max_attempts, dispatched_at, started_at)
+		VALUES ($1, $2, $3, 'running', 0, 2, now() - interval '3 hours', now() - interval '3 hours')
+		RETURNING id
+	`, agentID, runtimeID, issueID).Scan(&taskID)
+	if err != nil {
+		t.Fatalf("failed to create stale task: %v", err)
+	}
+
+	queries := db.New(testPool)
+	bus := events.New()
+	ageOutAgentRuntime(t, agentID, defaultRuntimeReconnectGrace+time.Hour)
+
+	failedTasks, err := queries.FailStaleTasks(ctx, db.FailStaleTasksParams{
+		DispatchTimeoutSecs:       300.0,
+		RunningTimeoutSecs:        1.0,
+		RuntimeStaleSecs:          staleThresholdSeconds,
+		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+	})
+	if err != nil {
+		t.Fatalf("FailStaleTasks failed: %v", err)
+	}
+
+	service.NewTaskService(queries, testPool, nil, bus).HandleFailedTasks(ctx, failedTasks)
+
+	var issueStatus string
+	if err := testPool.QueryRow(ctx, `SELECT status FROM issue WHERE id = $1`, issueID).Scan(&issueStatus); err != nil {
+		t.Fatalf("failed to query issue status: %v", err)
+	}
+	if issueStatus != "in_progress" {
+		t.Fatalf("expected issue status 'in_progress' while retry is queued, got %q", issueStatus)
+	}
+
+	var retryStatus string
+	var retryAttempt int
+	if err := testPool.QueryRow(ctx, `
+		SELECT status, attempt FROM agent_task_queue WHERE parent_task_id = $1
+	`, taskID).Scan(&retryStatus, &retryAttempt); err != nil {
+		t.Fatalf("expected queued retry child for task %s: %v", taskID, err)
+	}
+	if retryStatus != "queued" || retryAttempt != 2 {
+		t.Fatalf("retry child = (status=%q, attempt=%d), want (queued, 2)", retryStatus, retryAttempt)
 	}
 }
 
@@ -1301,10 +1463,12 @@ func TestSweepDoesNotResetIssueAlreadyInReview(t *testing.T) {
 		testPool.Exec(ctx, `DELETE FROM issue WHERE id = $1`, issueID)
 	})
 
+	// Use max_attempts=1 so the failure is terminal and HandleFailedTasks reaches
+	// the issue-reset guard instead of skipping it because a retry was enqueued.
 	var taskID string
 	err = testPool.QueryRow(ctx, `
-		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, dispatched_at, started_at)
-		VALUES ($1, $2, $3, 'running', 0, now() - interval '3 hours', now() - interval '3 hours')
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, max_attempts, dispatched_at, started_at)
+		VALUES ($1, $2, $3, 'running', 0, 1, now() - interval '3 hours', now() - interval '3 hours')
 		RETURNING id
 	`, agentID, runtimeID, issueID).Scan(&taskID)
 	if err != nil {
@@ -1327,7 +1491,15 @@ func TestSweepDoesNotResetIssueAlreadyInReview(t *testing.T) {
 		t.Fatalf("FailStaleTasks failed: %v", err)
 	}
 
-	service.NewTaskService(queries, nil, nil, bus).HandleFailedTasks(ctx, failedTasks)
+	service.NewTaskService(queries, testPool, nil, bus).HandleFailedTasks(ctx, failedTasks)
+
+	var retryCount int
+	if err := testPool.QueryRow(ctx, `SELECT COUNT(*) FROM agent_task_queue WHERE parent_task_id = $1`, taskID).Scan(&retryCount); err != nil {
+		t.Fatalf("failed to count retry children: %v", err)
+	}
+	if retryCount != 0 {
+		t.Fatalf("expected 0 retry children for max_attempts=1 task, got %d", retryCount)
+	}
 
 	// Issue should remain in_review — the sweeper must not clobber agent progress.
 	var issueStatus string

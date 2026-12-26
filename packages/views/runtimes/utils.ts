@@ -1090,18 +1090,6 @@ export function summarizeTaskUsage(
   return summary;
 }
 
-/**
- * Sum many runs' usage into one figure — the issue-level total shown on the
- * execution-log header. Runs with no recorded usage contribute nothing and do
- * not make the total null; the total is null only when NO run has usage, i.e.
- * when there is genuinely nothing to show.
- */
-export function summarizeTaskUsageAcross(
-  runs: readonly (readonly Priceable[] | undefined)[],
-): TaskUsageSummary | null {
-  return summarizeTaskUsage(runs.flatMap((u) => u ?? []));
-}
-
 // Cache savings: what cache *reads* would have cost at full input pricing
 // minus what they actually cost at the discounted cache-hit rate. This is a
 // reconstruction of "money the cache saved you", not real-world spend.

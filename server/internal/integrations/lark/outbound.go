@@ -17,17 +17,6 @@ import (
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
-// CardStatus mirrors lark_outbound_card_message.status. Kept as a typed
-// alias so callers can't pass arbitrary strings into the status column.
-type CardStatus string
-
-const (
-	CardStatusPending   CardStatus = "pending"
-	CardStatusStreaming CardStatus = "streaming"
-	CardStatusFinal     CardStatus = "final"
-	CardStatusError     CardStatus = "error"
-)
-
 // CardKind enumerates the small set of card variants the patcher
 // renders. The Renderer is plug-replaceable so the on-wire card
 // template can evolve without touching the patcher's transport / DB

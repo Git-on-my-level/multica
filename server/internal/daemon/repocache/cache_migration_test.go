@@ -38,7 +38,7 @@ func seedLegacyCache(t *testing.T, repoURL string) (*Cache, string, string) {
 	if out, err := runGitCombinedOutput("-c", "core.longpaths=true", "clone", "--bare", "--config", "core.longpaths=true", source, legacyPath); err != nil {
 		t.Fatalf("seed legacy cache: %s: %v", out, err)
 	}
-	if err := ensureRemoteTrackingLayout(legacyPath); err != nil {
+	if err := ensureRemoteTrackingLayoutContext(context.Background(), legacyPath); err != nil {
 		t.Fatal(err)
 	}
 	return cache, legacyPath, filepath.Join(root, "workdir")
@@ -97,11 +97,11 @@ func TestMigrationFailureKeepsUsableLegacyCache(t *testing.T) {
 				t.Fatal("rename denial did not retain the legacy cache")
 			}
 			assertWorktreeCache(t, result.Path, legacyPath)
-			if got, want := gitHead(t, result.Path), gitRefCommit(t, legacyPath, getRemoteDefaultBranch(legacyPath)); got != want {
+			if got, want := gitHead(t, result.Path), gitRefCommit(t, legacyPath, getRemoteDefaultBranchContext(context.Background(), legacyPath)); got != want {
 				t.Fatalf("checkout has %s, want %s", got, want)
 			}
 			cache.renameCache = os.Rename
-			if err := runGit("-C", legacyPath, "worktree", "remove", "--force", result.Path); err != nil {
+			if err := runGitContext(context.Background(), "-C", legacyPath, "worktree", "remove", "--force", result.Path); err != nil {
 				t.Fatal(err)
 			}
 			if err := cache.Sync(migrationWorkspaceID, []RepoInfo{{URL: repoURL}}); err != nil {
@@ -150,9 +150,9 @@ func TestMigrateUnusedLegacyCache(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			cache, legacyPath, workDir := seedLegacyEnterpriseCache(t)
-			baseRef := getRemoteDefaultBranch(legacyPath)
+			baseRef := getRemoteDefaultBranchContext(context.Background(), legacyPath)
 			commit := gitRefCommit(t, legacyPath, baseRef)
-			if err := runGit("-C", legacyPath, "branch", "retained", baseRef); err != nil {
+			if err := runGitContext(context.Background(), "-C", legacyPath, "branch", "retained", baseRef); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(legacyPath, "retained.txt"), []byte("keep cache contents"), 0o644); err != nil {
@@ -305,10 +305,10 @@ func TestMigrationKeepsLockedWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "checkout")
-	if _, err := createWorktreeContext(context.Background(), legacyPath, path, "agent/test/locked", getRemoteDefaultBranch(legacyPath)); err != nil {
+	if _, err := createWorktreeContext(context.Background(), legacyPath, path, "agent/test/locked", getRemoteDefaultBranchContext(context.Background(), legacyPath)); err != nil {
 		t.Fatal(err)
 	}
-	if err := runGit("-C", legacyPath, "worktree", "lock", path); err != nil {
+	if err := runGitContext(context.Background(), "-C", legacyPath, "worktree", "lock", path); err != nil {
 		t.Fatal(err)
 	}
 	// Git's lock protects a checkout on an offline/removable volume as well

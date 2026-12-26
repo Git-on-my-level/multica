@@ -42,7 +42,7 @@ func thinkingFrames(t *testing.T, chunks ...string) []string {
 
 	var frames []string
 	for _, c := range chunks {
-		step, ok := stepFromTaskMessage(thinking(c))
+		step, ok := stepFromMessage(taskMessageFields(thinking(c)))
 		if !ok {
 			t.Fatalf("thinking %q produced no step", c)
 		}
@@ -149,7 +149,7 @@ func TestStepsAndThinkingShareOneBlock(t *testing.T) {
 
 	feed.record(stepFromToolUse("Read", map[string]any{"file_path": "/srv/app/handler.go"}), pack, opened, progressLevelDetail)
 	clock.advance(progressMinInterval)
-	step, _ := stepFromTaskMessage(thinking("这里的分支不太对"))
+	step, _ := stepFromMessage(taskMessageFields(thinking("这里的分支不太对")))
 	frame := feed.record(step, pack, opened, progressLevelDetail)
 
 	stepAt := strings.Index(frame, "正在读取 /srv/app/handler.go")
@@ -170,7 +170,7 @@ func TestStepsAndThinkingShareOneBlock(t *testing.T) {
 func TestThinkingIsForThePrincipalOnly(t *testing.T) {
 	clock := newTestClock()
 	feed := newTestFeed(clock)
-	step, ok := stepFromTaskMessage(thinking("先把去年的报价单翻出来"))
+	step, ok := stepFromMessage(taskMessageFields(thinking("先把去年的报价单翻出来")))
 	if !ok {
 		t.Fatal("a thinking increment produced no step")
 	}
@@ -194,7 +194,7 @@ func TestAFullBubbleFitsTheProtocol(t *testing.T) {
 			"command": strings.Repeat("字", 400) + string(rune('a'+i)),
 		}), pack, opened, progressLevelDetail)
 		clock.advance(progressMinInterval)
-		step, _ := stepFromTaskMessage(thinking(strings.Repeat("思", 400)))
+		step, _ := stepFromMessage(taskMessageFields(thinking(strings.Repeat("思", 400))))
 		last = feed.record(step, pack, opened, progressLevelDetail)
 		clock.advance(progressMinInterval)
 	}

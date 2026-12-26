@@ -49,7 +49,6 @@ const (
 const (
 	FrameHeaderTypeKey   = "type"
 	FrameHeaderTypeEvent = "event"
-	FrameHeaderTypeCard  = "card"
 	FrameHeaderTypePing  = "ping"
 	FrameHeaderTypePong  = "pong"
 

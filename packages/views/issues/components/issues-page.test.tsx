@@ -358,11 +358,6 @@ vi.mock("@multica/core/issues/stores/view-store", () => ({
     (selector?: any) => (selector ? selector(mockViewState) : mockViewState),
     { getState: () => mockViewState, setState: vi.fn() },
   ),
-  createIssueViewStore: () => ({
-    getState: () => mockViewState,
-    setState: vi.fn(),
-    subscribe: vi.fn(),
-  }),
   SORT_OPTIONS: [
     { value: "position", label: "Manual" },
     { value: "priority", label: "Priority" },
