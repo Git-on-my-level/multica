@@ -54,17 +54,11 @@ export const WORKFLOW_TAIL_STATUSES = ["blocked", "done", "cancelled"] as const;
 /** Fixed statuses a workflow may leave out; the others every workflow lists. */
 export const WORKFLOW_OPTIONAL_STATUSES = ["backlog", "blocked"] as const;
 const FIXED_STATUSES = new Set<string>([...WORKFLOW_HEAD_STATUSES, ...WORKFLOW_TAIL_STATUSES]);
-const OPTIONAL_STATUSES = new Set<string>(WORKFLOW_OPTIONAL_STATUSES);
 const NO_HANDOFF_STATUSES = new Set(["backlog", "done", "cancelled"]);
 
 /** Whether a status has a fixed place when a workflow lists it. */
 export function isFixedWorkflowStatus(statusKey: string): boolean {
   return FIXED_STATUSES.has(statusKey);
-}
-
-/** Whether a fixed status may be left out of a workflow. */
-export function isOptionalWorkflowStatus(statusKey: string): boolean {
-  return OPTIONAL_STATUSES.has(statusKey);
 }
 
 /** Whether a column can have a handler: parking and closing columns cannot. */
