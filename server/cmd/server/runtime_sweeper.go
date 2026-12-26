@@ -175,10 +175,10 @@ func runRuntimeSweeper(ctx context.Context, queries *db.Queries, liveness handle
 		// These stages retain their existing cadence and ordering. Runtime GC and
 		// delegated-failure recovery run in independent lower-frequency loops.
 		sweepStaleRuntimes(ctx, queries, liveness, taskSvc, bus)
-		sweepOfflineRuntimeTasks(ctx, queries, taskSvc, reconnectGrace)
-		sweepExpiredRuntimeReconnectRetries(ctx, queries, taskSvc, reconnectGrace)
-		sweepStaleTasks(ctx, queries, taskSvc, bus, reconnectGrace)
-		sweepExpiredQueuedTasks(ctx, queries, taskSvc, reconnectGrace)
+		sweepOfflineRuntimeTasks(ctx, taskSvc, reconnectGrace)
+		sweepExpiredRuntimeReconnectRetries(ctx, taskSvc, reconnectGrace)
+		sweepStaleTasks(ctx, taskSvc, reconnectGrace)
+		sweepExpiredQueuedTasks(ctx, taskSvc, reconnectGrace)
 		sweepDeferredChatFinalizations(ctx, queries, taskSvc)
 	})
 }
@@ -323,7 +323,7 @@ func sweepStaleRuntimes(ctx context.Context, queries *db.Queries, liveness handl
 // call run back-to-back in the same tick, so a daemon that recovers within
 // one extra ~30s sweep re-heartbeats — flipping its row online synchronously
 // — and its running tasks survive what they already survived once.
-func sweepOfflineRuntimeTasks(ctx context.Context, queries *db.Queries, taskSvc *service.TaskService, reconnectGrace time.Duration) (stats runtimeSweepStageStats) {
+func sweepOfflineRuntimeTasks(ctx context.Context, taskSvc *service.TaskService, reconnectGrace time.Duration) (stats runtimeSweepStageStats) {
 	startedAt := time.Now()
 	defer func() {
 		observeRuntimeSweepStage(taskServiceMetrics(taskSvc), obsmetrics.RuntimeSweepStageOfflineTasks, startedAt, stats)
@@ -352,7 +352,7 @@ func sweepOfflineRuntimeTasks(ctx context.Context, queries *db.Queries, taskSvc 
 // sweepExpiredRuntimeReconnectRetries gives health-gated retry waiting a
 // bounded terminal path. Without this stage a daemon that never returns leaves
 // the issue active and prevents its runtime from ever becoming GC-eligible.
-func sweepExpiredRuntimeReconnectRetries(ctx context.Context, queries *db.Queries, taskSvc *service.TaskService, reconnectGrace time.Duration) (stats runtimeSweepStageStats) {
+func sweepExpiredRuntimeReconnectRetries(ctx context.Context, taskSvc *service.TaskService, reconnectGrace time.Duration) (stats runtimeSweepStageStats) {
 	startedAt := time.Now()
 	defer func() {
 		observeRuntimeSweepStage(taskServiceMetrics(taskSvc), obsmetrics.RuntimeSweepStageReconnectRetries, startedAt, stats)
@@ -615,7 +615,7 @@ func gcRuntime(ctx context.Context, txStarter runtimeGCTxStarter, queries *db.Qu
 // in the same tick; this function is a defensive backstop for the residual
 // edge where a runtime row lingers online-with-stale-heartbeat past the
 // wall clock (MUL-4107).
-func sweepStaleTasks(ctx context.Context, queries *db.Queries, taskSvc *service.TaskService, bus *events.Bus, reconnectGrace time.Duration) (stats runtimeSweepStageStats) {
+func sweepStaleTasks(ctx context.Context, taskSvc *service.TaskService, reconnectGrace time.Duration) (stats runtimeSweepStageStats) {
 	startedAt := time.Now()
 	defer func() {
 		observeRuntimeSweepStage(taskServiceMetrics(taskSvc), obsmetrics.RuntimeSweepStageStaleTasks, startedAt, stats)
@@ -668,7 +668,7 @@ func sweepStaleTasks(ctx context.Context, queries *db.Queries, taskSvc *service.
 // queue age — a heartbeating runtime is busy, not dead, and MUL-6558 showed a
 // wall clock killing healthy work behind a slow queue. Capped to
 // queuedExpireBatchSize per tick so a big backlog can't monopolise the DB.
-func sweepExpiredQueuedTasks(ctx context.Context, queries *db.Queries, taskSvc *service.TaskService, reconnectGrace time.Duration) (stats runtimeSweepStageStats) {
+func sweepExpiredQueuedTasks(ctx context.Context, taskSvc *service.TaskService, reconnectGrace time.Duration) (stats runtimeSweepStageStats) {
 	startedAt := time.Now()
 	defer func() {
 		observeRuntimeSweepStage(taskServiceMetrics(taskSvc), obsmetrics.RuntimeSweepStageQueuedExpiry, startedAt, stats)

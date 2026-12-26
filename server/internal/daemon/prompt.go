@@ -354,10 +354,6 @@ func BuildPrompt(task Task, provider string, options ...PromptOption) string {
 	return body
 }
 
-func buildPromptBody(task Task, provider string) string {
-	return buildPromptBodyWithOptions(task, provider, promptOpts{})
-}
-
 func buildPromptBodyWithOptions(task Task, provider string, opts promptOpts) string {
 	if task.WakeupID != "" {
 		var b strings.Builder
@@ -510,10 +506,6 @@ func buildQuickCreatePrompt(task Task) string {
 // The reply instructions (including the current TriggerCommentID as --parent)
 // are re-emitted on every turn so resumed sessions cannot carry forward a
 // previous turn's --parent UUID.
-func buildCommentPrompt(task Task, provider string) string {
-	return buildCommentPromptWithOptions(task, provider, promptOpts{})
-}
-
 func buildCommentPromptWithOptions(task Task, provider string, opts promptOpts) string {
 	var b strings.Builder
 	b.WriteString("You are running as a local coding agent for a Multica workspace.\n\n")

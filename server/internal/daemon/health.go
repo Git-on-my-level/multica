@@ -279,21 +279,14 @@ func (d *Daemon) writeRepoCheckoutAuthError(w http.ResponseWriter, result repoCh
 	http.Error(w, message, http.StatusUnauthorized)
 }
 
-// authorizeRepoCheckoutWorkDir proves the requested checkout directory lies
-// inside the active task's workdir and returns its resolved form. Both sides
+// resolveRepoCheckoutWorkDir proves the requested checkout directory lies
+// inside the active task's workdir and returns both resolved paths. Both sides
 // are resolved the way the kernel opens them — util.ResolveSymlinks, not
 // filepath.EvalSymlinks, which on Windows cannot pass through a directory
 // junction: a workspaces root moved to another drive and left behind as a
 // junction made every checkout fail here (#8946). Any path that cannot be
 // resolved is refused; the error says which side and why, because the caller
 // surfaces it instead of a bare "not owned".
-func authorizeRepoCheckoutWorkDir(activeRoot, requested string) (string, error) {
-	_, workdir, err := resolveRepoCheckoutWorkDir(activeRoot, requested)
-	return workdir, err
-}
-
-// resolveRepoCheckoutWorkDir is authorizeRepoCheckoutWorkDir that also returns
-// the resolved task root.
 func resolveRepoCheckoutWorkDir(activeRoot, requested string) (root, workdir string, err error) {
 	root, err = filepath.Abs(activeRoot)
 	if err == nil {

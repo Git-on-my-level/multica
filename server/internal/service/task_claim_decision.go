@@ -57,10 +57,8 @@ const (
 
 // Outcomes of claim polls (ClaimTaskForRuntime and the batch
 // ClaimTasksForRuntimes) that return before claimTask is ever entered, plus
-// stale-dispatch recovery. claimOutcomeNoTask is ClaimTaskForRuntime's initial
-// slow-log outcome; no funnel call records it.
+// stale-dispatch recovery.
 const (
-	claimOutcomeNoTask                 = "no_task"
 	claimOutcomeEmptyCacheHit          = "empty_cache_hit"
 	claimOutcomeEmptyDB                = "empty_db"
 	claimOutcomeReclaimedDispatched    = "reclaimed_dispatched"

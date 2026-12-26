@@ -170,7 +170,7 @@ func BuildCommentReplyInstructions(provider, issueID, triggerCommentID string, s
 	if triggerCommentID == "" {
 		return ""
 	}
-	return buildCommentReplyInstructionsSlim(provider, issueID, triggerCommentID, squadLeader)
+	return buildCommentReplyInstructionsSlim(issueID, triggerCommentID, squadLeader)
 }
 
 // buildCommentReplyInstructionsSlim is the compressed reply-instructions
@@ -186,7 +186,7 @@ func BuildCommentReplyInstructions(provider, issueID, triggerCommentID string, s
 // canonical `## Comment Formatting` section the same brief carries, so
 // repeating it inline at every comment-triggered step 7 would be
 // duplication, not signal.
-func buildCommentReplyInstructionsSlim(provider, issueID, triggerCommentID string, squadLeader bool) string {
+func buildCommentReplyInstructionsSlim(issueID, triggerCommentID string, squadLeader bool) string {
 	// The squad leader's `no_action` exit (recorded via `squad activity`) is
 	// the one path where posting no comment is correct — the imperative must
 	// carry its own carve-out so a later line never contradicts the

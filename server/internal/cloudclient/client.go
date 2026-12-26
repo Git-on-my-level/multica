@@ -122,7 +122,7 @@ func (c *Client) Do(ctx context.Context, req Request) (*Response, error) {
 		return nil, ErrDisabled
 	}
 
-	op := inferCloudOp(req.Op, req.Method, req.Path)
+	op := inferCloudOp(req.Op, req.Path)
 	start := time.Now()
 	resp, err := c.doInner(ctx, req)
 	if c.recorder != nil {
@@ -216,7 +216,7 @@ func SetServiceAuth(h http.Header, token string) {
 // inferCloudOp returns the symbolic op label for the request metric.
 // Callers may pin Request.Op explicitly; otherwise the bucket is derived
 // from the path so existing call sites don't need to change.
-func inferCloudOp(op, method, path string) string {
+func inferCloudOp(op, path string) string {
 	op = strings.ToLower(strings.TrimSpace(op))
 	if op != "" {
 		return op

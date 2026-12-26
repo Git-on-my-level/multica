@@ -1141,12 +1141,8 @@ func Reuse(params ReuseParams, logger *slog.Logger) *Environment {
 // user's real ~/.codex/. Other runtimes leave HOME untouched and discover
 // user-level skills natively (see context.go for the workdir-local paths
 // they use for workspace skills).
-func hydrateCodexSkills(codexHome string, workspaceSkills []SkillContextForEnv, disabledRuntimeSkills []RuntimeSkillRefForEnv, logger *slog.Logger) ([]string, error) {
-	return hydrateCodexSkillsTracked(codexHome, workspaceSkills, disabledRuntimeSkills, logger, nil)
-}
-
-// hydrateCodexSkillsTracked additionally records, when installed is non-nil,
-// each successful skill write's absolute directory by skill ID.
+// When installed is non-nil, each successful skill write's absolute directory
+// is also recorded by skill ID.
 func hydrateCodexSkillsTracked(codexHome string, workspaceSkills []SkillContextForEnv, disabledRuntimeSkills []RuntimeSkillRefForEnv, logger *slog.Logger, installed map[string]string) ([]string, error) {
 	skillsDir := filepath.Join(codexHome, "skills")
 	if err := os.RemoveAll(skillsDir); err != nil {
@@ -1817,18 +1813,6 @@ func removeStaleEnvRootOwnerTemps(envRoot string) error {
 		}
 	}
 	return nil
-}
-
-// readEnvRootOwner returns the task id that owns envRoot, or "" when no marker
-// is present or it was never written through. An unreadable marker is an
-// error, not an empty owner: treating it as unowned would hand the caller a
-// licence to delete the very directory it could not identify.
-func readEnvRootOwner(envRoot string) (string, error) {
-	owner, err := ReadEnvRootOwner(envRoot)
-	if err != nil {
-		return "", err
-	}
-	return owner.TaskID, nil
 }
 
 // EnvRootOwner is written before any task content so active and partially

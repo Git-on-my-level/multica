@@ -163,9 +163,9 @@ func TestGitRootLockPathIsRepoWide(t *testing.T) {
 	}
 	// The per-worktree git dir is still what the index.lock hint must read:
 	// that is where a linked worktree's own index lives.
-	linkedGitDir, err := gitDirFor(linked)
+	linkedGitDir, err := runGitTrimmed(linked, "rev-parse", "--absolute-git-dir")
 	if err != nil {
-		t.Fatalf("gitDirFor(linked): %v", err)
+		t.Fatalf("rev-parse --absolute-git-dir(linked): %v", err)
 	}
 	if !strings.Contains(filepath.ToSlash(linkedGitDir), "/worktrees/") {
 		t.Fatalf("linked worktree git dir = %q, want it under worktrees/", linkedGitDir)

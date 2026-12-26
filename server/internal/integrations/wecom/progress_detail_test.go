@@ -198,7 +198,7 @@ func TestATranscriptsOwnOutputStillNeverArrives(t *testing.T) {
 		{Type: "tool_result", Tool: "Bash", Output: "total 48\ndrwxr-xr-x  dana staff"},
 		{Type: "text", Content: "here is the answer"},
 	} {
-		if _, ok := stepFromTaskMessage(msg); ok {
+		if _, ok := stepFromMessage(taskMessageFields(msg)); ok {
 			t.Errorf("%s/%s produced a step; its output is the thing to keep out", msg.Type, msg.Tool)
 		}
 	}

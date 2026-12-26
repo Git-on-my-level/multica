@@ -55,9 +55,9 @@ func TestAuthorizeRepoCheckoutWorkDirThroughJunctionedRoot(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := authorizeRepoCheckoutWorkDir(tc.active, tc.requested)
+			_, got, err := resolveRepoCheckoutWorkDir(tc.active, tc.requested)
 			if err != nil {
-				t.Fatalf("authorizeRepoCheckoutWorkDir(%q, %q): %v", tc.active, tc.requested, err)
+				t.Fatalf("resolveRepoCheckoutWorkDir(%q, %q): %v", tc.active, tc.requested, err)
 			}
 			if !strings.EqualFold(got, tc.want) {
 				t.Fatalf("authorized workdir = %q, want %q", got, tc.want)
@@ -79,9 +79,9 @@ func TestAuthorizeRepoCheckoutWorkDirFollowsJunctionsInsideTheWorkdir(t *testing
 	escape := filepath.Join(workDir, "escape")
 	createJunction(t, outside, escape)
 	for _, requested := range []string{escape, filepath.Join(escape, "sub")} {
-		got, err := authorizeRepoCheckoutWorkDir(workDir, requested)
+		_, got, err := resolveRepoCheckoutWorkDir(workDir, requested)
 		if err == nil {
-			t.Fatalf("authorizeRepoCheckoutWorkDir accepted %q (resolved %q), a junction out of the workdir", requested, got)
+			t.Fatalf("resolveRepoCheckoutWorkDir accepted %q (resolved %q), a junction out of the workdir", requested, got)
 		}
 		if !strings.Contains(err.Error(), "outside the active task workdir") {
 			t.Fatalf("rejection of %q should say it is outside the workdir, got: %v", requested, err)
@@ -94,7 +94,7 @@ func TestAuthorizeRepoCheckoutWorkDirFollowsJunctionsInsideTheWorkdir(t *testing
 	}
 	link := filepath.Join(workDir, "link")
 	createJunction(t, inside, link)
-	if _, err := authorizeRepoCheckoutWorkDir(workDir, link); err != nil {
+	if _, _, err := resolveRepoCheckoutWorkDir(workDir, link); err != nil {
 		t.Fatalf("a junction that stays inside the workdir was refused: %v", err)
 	}
 }
@@ -120,7 +120,7 @@ func TestAuthorizeRepoCheckoutWorkDirExtendedLengthSpelling(t *testing.T) {
 		t.Fatalf("resolve workdir: %v", err)
 	}
 
-	got, err := authorizeRepoCheckoutWorkDir(active, `\\?\`+filepath.Join(workDir, "sub"))
+	_, got, err := resolveRepoCheckoutWorkDir(active, `\\?\`+filepath.Join(workDir, "sub"))
 	if err != nil {
 		t.Fatalf("an extended-length subdirectory of the workdir was refused: %v", err)
 	}
@@ -132,8 +132,8 @@ func TestAuthorizeRepoCheckoutWorkDirExtendedLengthSpelling(t *testing.T) {
 		`\\?\` + filepath.Join(workDir, "escape", "sub"),
 		`\\?\` + filepath.Join(workDir, "missing"),
 	} {
-		if got, err := authorizeRepoCheckoutWorkDir(active, requested); err == nil {
-			t.Fatalf("authorizeRepoCheckoutWorkDir(%q, %q) accepted %q", active, requested, got)
+		if _, got, err := resolveRepoCheckoutWorkDir(active, requested); err == nil {
+			t.Fatalf("resolveRepoCheckoutWorkDir(%q, %q) accepted %q", active, requested, got)
 		}
 	}
 }
