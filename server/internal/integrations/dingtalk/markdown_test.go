@@ -37,7 +37,7 @@ func TestQuotePreview_ByteBudget(t *testing.T) {
 
 func TestChunkMarkdown_ShortPassthrough(t *testing.T) {
 	body := "a short body"
-	got := chunkMarkdown(body)
+	got := chunkMarkdownWithFirstBudget(body, markdownByteBudget, markdownByteBudget)
 	if len(got) != 1 || got[0] != body {
 		t.Errorf("short body must pass through unchunked: %v", got)
 	}
@@ -46,7 +46,7 @@ func TestChunkMarkdown_ShortPassthrough(t *testing.T) {
 func TestChunkMarkdown_SplitsUnderByteBudget(t *testing.T) {
 	line := strings.Repeat("x", 1000) + "\n"
 	body := strings.Repeat(line, 40) // ~40k bytes
-	chunks := chunkMarkdown(body)
+	chunks := chunkMarkdownWithFirstBudget(body, markdownByteBudget, markdownByteBudget)
 	if len(chunks) < 2 {
 		t.Fatalf("expected multiple chunks, got %d", len(chunks))
 	}
@@ -66,7 +66,7 @@ func TestChunkMarkdown_ReopensCodeFence(t *testing.T) {
 	// reopened in the next chunk so neither half renders broken.
 	codeLine := strings.Repeat("y", 500) + "\n"
 	body := "```\n" + strings.Repeat(codeLine, 40) + "```\n"
-	chunks := chunkMarkdown(body)
+	chunks := chunkMarkdownWithFirstBudget(body, markdownByteBudget, markdownByteBudget)
 	if len(chunks) < 2 {
 		t.Fatalf("expected the long code block to split, got %d chunks", len(chunks))
 	}
@@ -87,7 +87,7 @@ func TestChunkMarkdown_ReopenPreservesLanguage(t *testing.T) {
 	// string, or the continuation renders unhighlighted.
 	codeLine := strings.Repeat("y", 500) + "\n"
 	body := "```go\n" + strings.Repeat(codeLine, 40) + "```\n"
-	chunks := chunkMarkdown(body)
+	chunks := chunkMarkdownWithFirstBudget(body, markdownByteBudget, markdownByteBudget)
 	if len(chunks) < 2 {
 		t.Fatalf("expected the long code block to split, got %d chunks", len(chunks))
 	}
@@ -98,7 +98,7 @@ func TestChunkMarkdown_ReopenPreservesLanguage(t *testing.T) {
 
 func TestChunkMarkdown_HardSplitsOversizedLine(t *testing.T) {
 	body := strings.Repeat("z", markdownByteBudget*2+50) // single line, no newlines
-	chunks := chunkMarkdown(body)
+	chunks := chunkMarkdownWithFirstBudget(body, markdownByteBudget, markdownByteBudget)
 	if len(chunks) < 2 {
 		t.Fatalf("oversized single line must hard-split, got %d", len(chunks))
 	}
@@ -117,7 +117,7 @@ func TestChunkMarkdown_OversizedLineInsideCodeFence(t *testing.T) {
 	// code blocks (no plain-text leak, no stray empty code-block messages).
 	oversized := strings.Repeat("a", markdownByteBudget*2+50)
 	body := "```\n" + oversized + "\n```\n"
-	chunks := chunkMarkdown(body)
+	chunks := chunkMarkdownWithFirstBudget(body, markdownByteBudget, markdownByteBudget)
 	if len(chunks) < 2 {
 		t.Fatalf("oversized fenced line must split, got %d chunks", len(chunks))
 	}
@@ -140,7 +140,7 @@ func TestChunkMarkdown_LongFenceInfoCannotExhaustPieceBudget(t *testing.T) {
 	// bounded, this made pieceBudget negative and panicked.
 	fence := "```" + strings.Repeat("x", markdownContentByteBudget-5)
 	body := fence + "\n" + strings.Repeat("\u754c", markdownByteBudget) + "\n```\n"
-	chunks := chunkMarkdown(body)
+	chunks := chunkMarkdownWithFirstBudget(body, markdownByteBudget, markdownByteBudget)
 	if len(chunks) < 2 {
 		t.Fatalf("pathological fenced body must split, got %d chunks", len(chunks))
 	}
@@ -150,20 +150,6 @@ func TestChunkMarkdown_LongFenceInfoCannotExhaustPieceBudget(t *testing.T) {
 		}
 		if fences := strings.Count(chunk, "```"); fences%2 != 0 {
 			t.Errorf("chunk %d has unbalanced fences: %d", i, fences)
-		}
-	}
-}
-
-func TestHardSplitDefendsAgainstInvalidBudget(t *testing.T) {
-	for _, budget := range []int{-1, 0, 1} {
-		pieces := hardSplit("\u754c\u754c", budget)
-		if got := strings.Join(pieces, ""); got != "\u754c\u754c" {
-			t.Fatalf("hardSplit budget %d rejoined to %q", budget, got)
-		}
-		for _, piece := range pieces {
-			if !utf8.ValidString(piece) {
-				t.Fatalf("hardSplit budget %d produced invalid UTF-8 %q", budget, piece)
-			}
 		}
 	}
 }

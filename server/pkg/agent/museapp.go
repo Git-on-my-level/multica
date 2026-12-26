@@ -73,7 +73,6 @@ var ErrMuseAppProtocolSkew = fmt.Errorf("museapp backend: protocol skew")
 const (
 	museappEnvEndpoint = "MULTICA_MUSEAPP_ENDPOINT"
 	museappEnvToken    = "MULTICA_MUSEAPP_TOKEN"
-	museappEnvModel    = "MULTICA_MUSEAPP_MODEL"
 )
 
 // museappPollInterval is the steady-state cadence for task status/event polls.

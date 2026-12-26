@@ -1,12 +1,4 @@
-import { propertyIdFromViewKey } from "@multica/core/issues/stores/view-store";
-import type {
-  TableCalculation,
-  TableColumnKey,
-} from "@multica/core/issues/stores/view-store";
-import type {
-  Issue,
-  IssuePropertyValue,
-} from "@multica/core/types";
+import type { Issue } from "@multica/core/types";
 
 /** Export must fail closed when paged Table responses cannot prove that the
  * complete query window was collected. The UI translates this marker instead
@@ -87,59 +79,6 @@ export function refreshFrozenTableRows(
     const live = issueById.get(row.issue.id);
     return live && live !== row.issue ? { ...row, issue: live } : row;
   });
-}
-function columnValue(
-  issue: Issue,
-  columnKey: TableColumnKey,
-): IssuePropertyValue | string | number | null | undefined {
-  const propertyId = propertyIdFromViewKey(columnKey);
-  if (propertyId) return issue.properties[propertyId];
-  switch (columnKey) {
-    case "identifier":
-      return issue.identifier;
-    case "title":
-      return issue.title;
-    case "status":
-      return issue.status;
-    case "priority":
-      return issue.priority;
-    case "assignee":
-      return issue.assignee_id;
-    case "labels":
-      return issue.labels?.map((label) => label.name).join(", ");
-    case "project":
-      return issue.project_id;
-    case "start_date":
-      return issue.start_date;
-    case "due_date":
-      return issue.due_date;
-    case "created_at":
-      return issue.created_at;
-    case "updated_at":
-      return issue.updated_at;
-    case "child_progress":
-    case "pull_requests":
-      return undefined;
-    case "creator":
-      return issue.creator_id;
-  }
-  return undefined;
-}
-
-export function calculateIssueTableColumn(
-  issues: Issue[],
-  columnKey: TableColumnKey,
-  calculation: TableCalculation,
-) {
-  if (calculation === "none") return null;
-  const values = issues
-    .map((issue) => columnValue(issue, columnKey))
-    .filter((value) => value !== undefined && value !== null && value !== "");
-  if (calculation === "count") return values.length;
-  const numbers = values.filter((value): value is number => typeof value === "number");
-  if (numbers.length === 0) return null;
-  const sum = numbers.reduce((total, value) => total + value, 0);
-  return calculation === "sum" ? sum : sum / numbers.length;
 }
 
 function escapeCsvCell(value: unknown) {

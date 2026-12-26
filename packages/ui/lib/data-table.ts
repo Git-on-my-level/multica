@@ -62,23 +62,3 @@ export function getCellStyle<TData>(
     zIndex: 1,
   };
 }
-
-// Mask for the scroll container: content emerging from under the frozen
-// columns fades in over `fade` px instead of appearing at a hard edge.
-//
-// The stops are anchored to the frozen block's width, never to the scroll
-// offset — a mask on a scroll container is positioned against its padding box,
-// which does not scroll, so the fade stays welded to the boundary. Anchoring
-// is also what keeps the frozen columns themselves at full opacity: the
-// generic "fade both ends of a scroller" treatment would dissolve exactly the
-// columns that have to stay solid.
-export function pinnedScrollMask(
-  pinnedWidth: number,
-  fade = 24,
-): React.CSSProperties | undefined {
-  if (pinnedWidth <= 0) return undefined;
-  const gradient =
-    `linear-gradient(to right, black 0, black ${pinnedWidth}px, ` +
-    `transparent ${pinnedWidth}px, black ${pinnedWidth + fade}px, black 100%)`;
-  return { maskImage: gradient, WebkitMaskImage: gradient };
-}

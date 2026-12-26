@@ -137,12 +137,6 @@ func (m *mockStorage) streamCopyCalls() (getReader, uploadStream int) {
 	defer m.mu.Unlock()
 	return m.getReaderCalls, m.uploadStreamCalls
 }
-func (m *mockStorage) PresignGet(_ context.Context, key string, _ time.Duration) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.presignCalls = append(m.presignCalls, key)
-	return "https://signed.example.com/" + key + "?X-Amz-Signature=mock", nil
-}
 func (m *mockStorage) PresignGetWithContentDisposition(_ context.Context, key string, _ time.Duration, contentDisposition string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

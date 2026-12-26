@@ -1412,12 +1412,12 @@ func TestHermesClientHandleSessionNotificationTurnEnd(t *testing.T) {
 func TestParseACPTokenUsageAliases(t *testing.T) {
 	t.Parallel()
 
-	usage := parseACPTokenUsage(json.RawMessage(`{
+	usage := parseACPTokenUsageSnapshot(json.RawMessage(`{
 		"input_tokens": 11,
 		"output_tokens": "7",
 		"cacheReadTokens": 5,
 		"cache_creation_input_tokens": 3
-	}`))
+	}`)).TokenUsage
 
 	if usage.InputTokens != 11 {
 		t.Errorf("InputTokens: got %d, want 11", usage.InputTokens)
@@ -1478,7 +1478,7 @@ func TestParseACPTokenUsageCachedInputBucketing(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if got := parseACPTokenUsage(json.RawMessage(tt.raw)); got != tt.want {
+			if got := parseACPTokenUsageSnapshot(json.RawMessage(tt.raw)).TokenUsage; got != tt.want {
 				t.Fatalf("got %+v, want %+v", got, tt.want)
 			}
 		})
@@ -2015,7 +2015,7 @@ func TestParseACPTokenUsageCostIsOptional(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := parseACPTokenUsage(json.RawMessage(tc.raw)).CostUSDTicks; got != tc.want {
+			if got := parseACPTokenUsageSnapshot(json.RawMessage(tc.raw)).CostUSDTicks; got != tc.want {
 				t.Errorf("CostUSDTicks: got %d, want %d", got, tc.want)
 			}
 		})
@@ -4697,26 +4697,10 @@ func TestParseHermesProfileArgs(t *testing.T) {
 	}
 }
 
-// TestStripHermesProfileArgs asserts only the parsed occurrence is removed (not
-// every -p/--profile spelling), and that the base blocked set does NOT strip the
-// profile flags, so a skill-less task's profile passes through unchanged.
-func TestStripHermesProfileArgs(t *testing.T) {
+// TestHermesBlockedArgsAllowProfileFlags asserts that the base blocked set does
+// NOT strip -p/--profile, so a skill-less task's profile passes through unchanged.
+func TestHermesBlockedArgsAllowProfileFlags(t *testing.T) {
 	t.Parallel()
-	args := []string{"-p", "research", "--yolo", "--profile", "coder"}
-	sel := ParseHermesProfileArgs(args)
-	got := StripHermesProfileArgs(args, sel)
-	want := []string{"--yolo", "--profile", "coder"}
-	if len(got) != len(want) {
-		t.Fatalf("StripHermesProfileArgs = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("StripHermesProfileArgs = %v, want %v", got, want)
-		}
-	}
-	if none := StripHermesProfileArgs([]string{"--yolo"}, ParseHermesProfileArgs([]string{"--yolo"})); len(none) != 1 || none[0] != "--yolo" {
-		t.Fatalf("no selection should leave args unchanged, got %v", none)
-	}
 	if _, ok := hermesBlockedArgs["-p"]; ok {
 		t.Error("hermesBlockedArgs must not unconditionally strip -p")
 	}

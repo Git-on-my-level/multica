@@ -262,31 +262,31 @@ func TestStateRoundTrip(t *testing.T) {
 	t.Setenv("GITHUB_WEBHOOK_SECRET", "test-secret-123")
 	wsID := "11111111-2222-3333-4444-555555555555"
 
-	tok, err := signState(wsID)
+	tok, err := signGitHubState(wsID, false)
 	if err != nil {
-		t.Fatalf("signState: %v", err)
+		t.Fatalf("signGitHubState: %v", err)
 	}
 	if parts := strings.Split(tok, "."); len(parts) != 3 {
 		t.Fatalf("default return state has %d parts, want legacy 3-part format", len(parts))
 	}
-	got, ok := verifyState(tok)
+	got, _, ok := verifyGitHubState(tok)
 	if !ok {
-		t.Fatal("verifyState rejected a freshly-signed token")
+		t.Fatal("verifyGitHubState rejected a freshly-signed token")
 	}
 	if got != wsID {
-		t.Errorf("verifyState() = %q, want %q", got, wsID)
+		t.Errorf("verifyGitHubState() = %q, want %q", got, wsID)
 	}
 
 	// Tampering with the workspace portion must fail (signature is bound
 	// to it). Replace the leading UUID's first hex digit.
 	tampered := "01111111" + tok[8:]
-	if _, ok := verifyState(tampered); ok {
+	if _, _, ok := verifyGitHubState(tampered); ok {
 		t.Error("tampered state token should fail to verify")
 	}
 
 	// Wrong secret rejects.
 	t.Setenv("GITHUB_WEBHOOK_SECRET", "different")
-	if _, ok := verifyState(tok); ok {
+	if _, _, ok := verifyGitHubState(tok); ok {
 		t.Error("token signed with old secret should fail under a new one")
 	}
 }
@@ -310,7 +310,7 @@ func TestGitHubStateDesktopAndLegacyLinks(t *testing.T) {
 		mac := hmac.New(sha256.New, []byte("test-secret-123"))
 		mac.Write([]byte(payload))
 		token := payload + "." + hex.EncodeToString(mac.Sum(nil))
-		if _, ok := verifyState(token); ok {
+		if _, _, ok := verifyGitHubState(token); ok {
 			t.Fatalf("untimed legacy %s state accepted", target)
 		}
 	}
@@ -401,7 +401,7 @@ func TestGitHubSetupCallbackReturnsToInitiatingClient(t *testing.T) {
 func TestGitHubSetupCallbackUnifiedErrorTarget(t *testing.T) {
 	t.Setenv("GITHUB_WEBHOOK_SECRET", "test-secret-123")
 	t.Setenv("FRONTEND_ORIGIN", "https://app.multica.test/")
-	state, err := signState("11111111-2222-3333-4444-555555555555")
+	state, err := signGitHubState("11111111-2222-3333-4444-555555555555", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +415,7 @@ func TestGitHubSetupCallbackUnifiedErrorTarget(t *testing.T) {
 
 func TestSignStateRequiresSecret(t *testing.T) {
 	t.Setenv("GITHUB_WEBHOOK_SECRET", "")
-	if _, err := signState("ws"); err == nil {
+	if _, err := signGitHubState("ws", false); err == nil {
 		t.Error("signState should error when secret is unset")
 	}
 }
@@ -3021,7 +3021,7 @@ func TestSetupCallback_ConsumesPendingInstallationCreated(t *testing.T) {
 		t.Fatalf("pending account_login = %q, want pending-octocat", pendingLogin)
 	}
 
-	state, err := signState(testWorkspaceID)
+	state, err := signGitHubState(testWorkspaceID, false)
 	if err != nil {
 		t.Fatalf("signState: %v", err)
 	}

@@ -153,10 +153,6 @@ func sourceContextIssueChangeDetails(captured, current service.SourceContextIssu
 	return sourceContextIssueChanges{Reasons: reasons, DescriptionAttachmentChanges: attachmentChanges}
 }
 
-func sourceContextIssueChangeReasons(captured, current service.SourceContextIssueSnapshot) []string {
-	return sourceContextIssueChangeDetails(captured, current).Reasons
-}
-
 type sourceContextThreadChanges struct {
 	Reasons           []string
 	ChangedCommentIDs []string
@@ -240,10 +236,6 @@ func sourceContextThreadChangeDetails(captured, current service.SourceContextSna
 		Reasons: reasons, ChangedCommentIDs: changedCommentIDs,
 		AddedComments: addedComments, RemovedCommentIDs: removedCommentIDs,
 	}
-}
-
-func sourceContextThreadChangeReasons(captured, current service.SourceContextSnapshot) []string {
-	return sourceContextThreadChangeDetails(captured, current).Reasons
 }
 
 // issueSourceContextDetail renders an issue's frozen source context for one

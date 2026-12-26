@@ -1,4 +1,3 @@
-export * from "./store";
 export * from "./canonical-id";
 export * from "./queries";
 export * from "./mutations";

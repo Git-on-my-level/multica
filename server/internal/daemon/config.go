@@ -1017,22 +1017,6 @@ var defaultAgentCommandNames = append([]string{
 	"pi", "cursor-agent", "copilot", "kimi", "reasonix", "dsh", "kiro-cli", "codebuddy", "agy", "qodercli", "qoderclicn", "traecli", "grok", "qwen", "qwenpaw", "droid", "amp", "mcode", "muse", "devin", "dim", "zeroclaw", "zcode-acp-server",
 }, agent.BuiltinRuntimeCommands()...)
 
-// zcodeDesktopAppBundlePaths discovers the CLI in default Desktop installs.
-var zcodeDesktopAppBundlePaths = func() []string {
-	if runtime.GOOS == "linux" {
-		return []string{"/opt/ZCode/zcode"}
-	}
-	if runtime.GOOS != "darwin" {
-		return nil
-	}
-	const bundle = "ZCode.app/Contents/Resources/glm/zcode.cjs"
-	paths := []string{filepath.Join("/Applications", bundle)}
-	if home, err := os.UserHomeDir(); err == nil {
-		paths = append(paths, filepath.Join(home, "Applications", bundle))
-	}
-	return paths
-}
-
 // codexDesktopAppBundlePaths returns candidate macOS app-bundle locations for
 // the bundled Codex CLI. OpenAI relocated the Desktop app from Codex.app to
 // ChatGPT.app (#5205), then nested the CLI under Resources/codex-cli/bin

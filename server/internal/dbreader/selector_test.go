@@ -220,7 +220,7 @@ func TestConnectErrorFallsBackToPrimary(t *testing.T) {
 	if !errors.As(connectErr, &typedConnectErr) {
 		t.Fatalf("Ping error = %T, want *pgconn.ConnectError", connectErr)
 	}
-	if !shouldFallback(context.Background(), connectErr) {
+	if !fallbackFor(context.Background(), connectErr).retry {
 		t.Fatalf("shouldFallback(%T) = false, want true", connectErr)
 	}
 
@@ -448,13 +448,13 @@ func TestNotStartedReadFallsBackAndOpensCircuit(t *testing.T) {
 	// The caller giving up is not a replica fault, whatever the callback wraps.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if shouldFallback(ctx, notStarted) {
+	if fallbackFor(ctx, notStarted).retry {
 		t.Fatal("a canceled caller fell back to primary")
 	}
 }
 
 func TestBareContextDeadlineDoesNotFallback(t *testing.T) {
-	if shouldFallback(context.Background(), context.DeadlineExceeded) {
+	if fallbackFor(context.Background(), context.DeadlineExceeded).retry {
 		t.Fatal("bare operation deadline should not fall back")
 	}
 }

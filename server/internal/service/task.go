@@ -1245,21 +1245,6 @@ func taskFailureReason(task db.AgentTaskQueue) string {
 	return "agent_error"
 }
 
-func taskErrorType(reason string) string {
-	switch reason {
-	case "runtime_offline", "runtime_recovery":
-		return "runtime"
-	case "timeout", "codex_semantic_inactivity":
-		return "timeout"
-	case "iteration_limit", "agent_fallback_message":
-		return "agent_output"
-	case "cancelled", "user_cancelled":
-		return "cancelled"
-	default:
-		return "agent_error"
-	}
-}
-
 // EnqueueTaskForIssue creates a queued task for an agent-assigned issue.
 // No context snapshot is stored — the agent fetches all data it needs at
 // runtime via the multica CLI.

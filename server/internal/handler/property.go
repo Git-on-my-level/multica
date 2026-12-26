@@ -47,7 +47,6 @@ const (
 	maxPropertyIconLen              = 32
 	maxPropertyDescriptionLen       = 500
 	maxPropertyTextValueLen         = 2000
-	maxPropertyURLValueLen          = 2048
 	// multi_actor is capped well below the select cap: the whole properties
 	// bag shares one 16KB row budget, and a property holding hundreds of
 	// actors would crowd out every other property on the same issue.
@@ -284,12 +283,6 @@ func propertyOptionIDs(cfg PropertyConfig) map[string]int {
 type actorRef = issueproperty.ActorRef
 
 func propertyTypeIsActor(t string) bool { return issueproperty.IsActor(t) }
-func parseActorRef(s string) (actorRef, error) {
-	return issueproperty.ParseActorRef(s)
-}
-func parseActorRefList(items []any) ([]actorRef, error) {
-	return issueproperty.ParseActorRefList(items)
-}
 func actorRefsInValue(propType string, stored []byte) ([]actorRef, error) {
 	return issueproperty.ActorRefsInValue(propType, stored)
 }

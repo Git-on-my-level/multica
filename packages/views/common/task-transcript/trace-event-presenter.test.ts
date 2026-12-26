@@ -8,7 +8,6 @@ import {
   readImageResult,
   base64ByteLength,
   traceEventDetail,
-  traceEventHasDetail,
   traceEventKind,
   traceEventLabel,
   traceEventSummary,
@@ -151,13 +150,6 @@ describe("readImageResult", () => {
   it("reports the decoded size so the caption is not a base64 length", () => {
     expect(base64ByteLength("AAAA")).toBe(3);
     expect(base64ByteLength("AAA=")).toBe(2);
-  });
-});
-
-describe("traceEventHasDetail", () => {
-  it("is false for an empty body", () => {
-    expect(traceEventHasDetail({ type: "tool_use", input: {} })).toBe(false);
-    expect(traceEventHasDetail({ type: "text" })).toBe(false);
   });
 });
 
@@ -514,7 +506,7 @@ describe("traceEventDetail — Codex changes[]", () => {
   });
 });
 
-describe("traceToolArgSummary / traceEventHasDetail — Codex changes[]", () => {
+describe("traceToolArgSummary — Codex changes[]", () => {
   it("summarises a single-file patch as its path", () => {
     expect(
       traceToolArgSummary({ changes: [{ path: "src/a.go", kind: "update", diff: "@@\n+x" }] }),
@@ -591,25 +583,4 @@ describe("traceToolArgSummary / traceEventHasDetail — Codex changes[]", () => 
     ).toBe("only.go");
   });
 
-  it("makes a patch row expandable — the bug was two blank unexpandable rows", () => {
-    expect(
-      traceEventHasDetail({
-        type: "tool_use",
-        tool: "patch_apply",
-        input: { changes: [{ path: "a.go", kind: "add", content: "x" }] },
-      }),
-    ).toBe(true);
-    expect(
-      traceEventHasDetail({
-        type: "tool_result",
-        tool: "patch_apply",
-        output: "completed (1 file)",
-      }),
-    ).toBe(true);
-    // The regression itself: no payload means no expandable detail.
-    expect(traceEventHasDetail({ type: "tool_use", tool: "patch_apply", input: {} })).toBe(false);
-    expect(traceEventHasDetail({ type: "tool_result", tool: "patch_apply", output: "" })).toBe(
-      false,
-    );
-  });
 });

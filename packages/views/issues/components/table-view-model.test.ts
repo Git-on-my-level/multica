@@ -4,7 +4,6 @@ import { describe, expect, it } from "vitest";
 import type { Issue } from "@multica/core/types";
 import {
   buildIssueTableCsv,
-  calculateIssueTableColumn,
   getIssueTableSelectionRange,
   refreshFrozenTableRows,
   type IssueTableDisplayRow,
@@ -137,25 +136,7 @@ describe("refreshFrozenTableRows", () => {
   });
 });
 
-describe("table calculations and CSV", () => {
-  it("calculates numeric custom-property sums, averages, and counts", () => {
-    const issues = [
-      makeIssue("issue-1", { properties: { estimate: 3 } }),
-      makeIssue("issue-2", { properties: { estimate: 5 } }),
-      makeIssue("issue-3"),
-    ];
-
-    expect(
-      calculateIssueTableColumn(issues, "property:estimate", "sum"),
-    ).toBe(8);
-    expect(
-      calculateIssueTableColumn(issues, "property:estimate", "average"),
-    ).toBe(4);
-    expect(
-      calculateIssueTableColumn(issues, "property:estimate", "count"),
-    ).toBe(2);
-  });
-
+describe("table CSV", () => {
   it("escapes commas, quotes, and newlines in CSV output", () => {
     expect(
       buildIssueTableCsv(

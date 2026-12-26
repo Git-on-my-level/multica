@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   noteInboxAutoArchive,
   noteInboxBarAction,
-  takeInboxAutoArchive,
   takeInboxAutoArchiveReason,
   takeInboxBarAction,
 } from "./auto-archive";
@@ -50,9 +49,6 @@ describe("inbox auto-archive records", () => {
       expect(takeInboxAutoArchiveReason(payload.issue_id, 2_000)).toBe(expected);
       expect(takeInboxAutoArchiveReason(payload.issue_id, 2_000)).toBeNull();
 
-      noteInboxAutoArchive({ ...payload, issue_id: `bool-${payload.issue_id}` }, 1_000);
-      expect(takeInboxAutoArchive(`bool-${payload.issue_id}`, 2_000)).toBe(true);
-      expect(takeInboxAutoArchive(`bool-${payload.issue_id}`, 2_000)).toBe(false);
     },
   );
 
@@ -61,14 +57,14 @@ describe("inbox auto-archive records", () => {
     noteInboxAutoArchive({ issue_id: "issue-b", reason: "retention" }, 1_000);
     noteInboxAutoArchive({ issue_id: "issue-b2", reason: "retention", trigger: "agent_triggered" }, 1_000);
     noteInboxAutoArchive({ reason: "actor_acted" }, 1_000);
-    expect(takeInboxAutoArchive("issue-a", 1_000)).toBe(false);
-    expect(takeInboxAutoArchive("issue-b", 1_000)).toBe(false);
-    expect(takeInboxAutoArchive("issue-b2", 1_000)).toBe(false);
+    expect(takeInboxAutoArchiveReason("issue-a", 1_000)).toBeNull();
+    expect(takeInboxAutoArchiveReason("issue-b", 1_000)).toBeNull();
+    expect(takeInboxAutoArchiveReason("issue-b2", 1_000)).toBeNull();
   });
 
   it("forgets a record once it is stale", () => {
     noteInboxAutoArchive({ issue_id: "issue-c", reason: "actor_acted" }, 1_000);
-    expect(takeInboxAutoArchive("issue-c", 1_000 + 30_001)).toBe(false);
+    expect(takeInboxAutoArchiveReason("issue-c", 1_000 + 30_001)).toBeNull();
   });
 
   it("remains backward-compatible with v0.12.0 client parsing on agent-triggered events", () => {

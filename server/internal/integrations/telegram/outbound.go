@@ -268,14 +268,6 @@ func editIntervalFor(chatID int64) time.Duration {
 
 func (s *chatSchedule) editInterval() time.Duration { return editIntervalFor(s.key.chatID) }
 
-// placeholderSettleRetry re-checks a stream whose placeholder sendMessage is
-// still in flight. A check costs one map lookup — the delivery target is
-// resolved once and cached — so the spacing only trades added latency against
-// wasted wakeups: 250ms is shorter than a typical Telegram round trip, so a
-// settled placeholder is picked up within a check or two, and the wait can
-// never outlast the partial's own 10s send context.
-const placeholderSettleRetry = 250 * time.Millisecond
-
 // streamSweepGrace is how quiet a streamed reply must be before this process
 // asks the database whether its turn is over.
 //

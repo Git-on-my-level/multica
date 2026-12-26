@@ -59,15 +59,10 @@ export function takeInboxAutoArchiveReason(
   return entry && now - entry.at <= AUTO_ARCHIVE_TTL_MS ? entry.reason : null;
 }
 
-/** Whether the user's own action just archived `issueId`'s notifications. Consumes the record. */
-export function takeInboxAutoArchive(issueId: string, now = Date.now()): boolean {
-  return takeInboxAutoArchiveReason(issueId, now) !== null;
-}
-
 /**
  * What the user did to an issue from its Inbox bar in this window. These
  * actions archive the notification on the server, so once the archive comes
- * back as the user's own (`takeInboxAutoArchive`), the bar can name the
+ * back as the user's own (`takeInboxAutoArchiveReason`), the bar can name the
  * action instead of a bare "Notification archived".
  */
 export type InboxBarAction =
