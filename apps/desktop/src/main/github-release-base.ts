@@ -3,7 +3,6 @@ import { join } from "node:path";
 import {
   DEFAULT_GITHUB_REPO,
   githubReleasesLatestDownloadUrl,
-  githubReleasesUrl,
 } from "@multica/core/constants/github";
 
 /** This fork's Desktop default — never fall through to upstream releases. */
@@ -45,9 +44,4 @@ export function resolveGithubRepo(): string {
 /** Base URL for GitHub release asset downloads (checksums + CLI archives). */
 export function githubLatestDownloadBase(): string {
   return githubReleasesLatestDownloadUrl(resolveGithubRepo());
-}
-
-/** Human-facing releases page for the newest GitHub Release. */
-export function githubReleasesLatestPageUrl(): string {
-  return `${githubReleasesUrl(resolveGithubRepo())}/latest`;
 }
