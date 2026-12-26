@@ -235,7 +235,7 @@ func main() {
 		if waitErr != nil {
 			t.Fatalf("query descendant pid %d: %v", pid, waitErr)
 		}
-		if waitErr == nil && state == windows.WAIT_OBJECT_0 {
+		if state == windows.WAIT_OBJECT_0 {
 			descendantAlive = false
 			return
 		}

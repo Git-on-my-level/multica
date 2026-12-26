@@ -1533,15 +1533,15 @@ func TestParseActorRefListUnit(t *testing.T) {
 		t.Fatalf("list was canonicalized to sorted order: %v", got)
 	}
 
-	over := make([]any, 0, maxPropertyActorValues+1)
-	for i := 0; i < maxPropertyActorValues+1; i++ {
+	over := make([]any, 0, issueproperty.MaxActorValues+1)
+	for i := 0; i < issueproperty.MaxActorValues+1; i++ {
 		over = append(over, "member:"+uuid.NewString())
 	}
 	_, err = issueproperty.ParseActorRefList(over)
-	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("more than %d", maxPropertyActorValues)) {
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("more than %d", issueproperty.MaxActorValues)) {
 		t.Fatalf("over-cap list: expected cap error, got %v", err)
 	}
-	if refs, err := issueproperty.ParseActorRefList(over[:maxPropertyActorValues]); err != nil || len(refs) != maxPropertyActorValues {
+	if refs, err := issueproperty.ParseActorRefList(over[:issueproperty.MaxActorValues]); err != nil || len(refs) != issueproperty.MaxActorValues {
 		t.Fatalf("list at the cap rejected: %d refs, %v", len(refs), err)
 	}
 
@@ -1745,12 +1745,12 @@ func TestIssueActorPropertyValues(t *testing.T) {
 		}
 	}
 	// The cap is enforced on the raw array, before any workspace resolution.
-	over := make([]string, 0, maxPropertyActorValues+1)
-	for i := 0; i < maxPropertyActorValues+1; i++ {
+	over := make([]string, 0, issueproperty.MaxActorValues+1)
+	for i := 0; i < issueproperty.MaxActorValues+1; i++ {
 		over = append(over, "member:"+uuid.NewString())
 	}
 	if w := setIssuePropertyRaw(t, issueID, reviewers.ID, over); w.Code != http.StatusBadRequest ||
-		!strings.Contains(w.Body.String(), fmt.Sprintf("more than %d", maxPropertyActorValues)) {
+		!strings.Contains(w.Body.String(), fmt.Sprintf("more than %d", issueproperty.MaxActorValues)) {
 		t.Fatalf("multi_actor over cap: expected 400 cap error, got %d: %s", w.Code, w.Body.String())
 	}
 }

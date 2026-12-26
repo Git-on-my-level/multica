@@ -245,8 +245,8 @@ func TestHelperStatusErrorsAreClassified(t *testing.T) {
 		{"DeleteJSONWithBody (squad member remove)", func(c *APIClient, ctx context.Context) error {
 			return c.DeleteJSONWithBody(ctx, "/api/squads/abc/members", map[string]any{"member_id": "x"})
 		}},
-		{"UploadFile (issue attachment)", func(c *APIClient, ctx context.Context) error {
-			_, err := c.UploadFile(ctx, []byte("x"), "x.txt", "abc")
+		{"UploadIssueAttachment (issue attachment)", func(c *APIClient, ctx context.Context) error {
+			_, err := c.UploadIssueAttachment(ctx, []byte("x"), "x.txt", "abc")
 			return err
 		}},
 		{"UploadFileWithURL (avatar)", func(c *APIClient, ctx context.Context) error {

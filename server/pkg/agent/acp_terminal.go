@@ -24,13 +24,14 @@ const (
 // terminal capability. Output is retained as a bounded tail, matching ACP's
 // truncation contract without allowing a command to grow memory unboundedly.
 type acpTerminal struct {
-	cmd        *exec.Cmd
-	mu         sync.Mutex
-	output     []byte
-	limit      int
-	truncated  bool
-	done       chan struct{}
-	exitStatus *acpTerminalExitStatus
+	cmd          *exec.Cmd
+	mu           sync.Mutex
+	output       []byte
+	limit        int
+	truncated    bool
+	done         chan struct{}
+	exitStatus   *acpTerminalExitStatus
+	stopCtxWatch func() bool
 }
 
 type acpTerminalExitStatus struct {
@@ -147,13 +148,14 @@ func (c *hermesClient) acpTerminalCreate(params json.RawMessage) (map[string]any
 		env = append(env, item.Name+"="+item.Value)
 	}
 
+	termCtx := c.terminalContext()
 	var cmd *exec.Cmd
 	if len(p.Args) > 0 {
-		cmd = NewCommand(p.Command, nil).exec(c.terminalContext(), p.Args...)
+		cmd = NewCommand(p.Command, nil).exec(termCtx, p.Args...)
 	} else if runtime.GOOS == "windows" {
-		cmd = NewCommand("cmd.exe", nil).exec(c.terminalContext(), "/d", "/s", "/c", p.Command)
+		cmd = NewCommand("cmd.exe", nil).exec(termCtx, "/d", "/s", "/c", p.Command)
 	} else {
-		cmd = NewCommand("/bin/sh", nil).exec(c.terminalContext(), "-c", p.Command)
+		cmd = NewCommand("/bin/sh", nil).exec(termCtx, "-c", p.Command)
 	}
 	hideAgentWindow(cmd)
 	cmd.Dir = cwd
@@ -179,8 +181,20 @@ func (c *hermesClient) acpTerminalCreate(params json.RawMessage) (map[string]any
 	c.terminals[id] = t
 	c.terminalMu.Unlock()
 
+	if termCtx.Done() != nil {
+		stop := context.AfterFunc(termCtx, func() {
+			_ = c.acpTerminalRelease(id)
+		})
+		t.mu.Lock()
+		t.stopCtxWatch = stop
+		t.mu.Unlock()
+	}
+
+	// Do not call releaseProcessGroup here: on Unix it terminates remaining
+	// descendants (breaking background children that must survive parent exit
+	// until terminal/release), and on Windows it closes the Job Object before
+	// terminal/kill or terminal/release can terminate descendants.
 	go func() {
-		defer releaseProcessGroup(cmd)
 		err := cmd.Wait()
 		status := &acpTerminalExitStatus{}
 		if err == nil {
@@ -234,7 +248,17 @@ func (c *hermesClient) acpTerminalRelease(id string) error {
 	if !ok {
 		return nil
 	}
+	t.mu.Lock()
+	stopWatch := t.stopCtxWatch
+	t.stopCtxWatch = nil
+	t.mu.Unlock()
+	if stopWatch != nil {
+		stopWatch()
+	}
 	if err := t.kill(); err != nil {
+		return fmt.Errorf("release terminal %q: %w", id, err)
+	}
+	if err := releaseProcessGroup(t.cmd); err != nil {
 		return fmt.Errorf("release terminal %q: %w", id, err)
 	}
 

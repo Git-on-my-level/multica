@@ -47,10 +47,6 @@ const (
 	maxPropertyIconLen              = 32
 	maxPropertyDescriptionLen       = 500
 	maxPropertyTextValueLen         = 2000
-	// multi_actor is capped well below the select cap: the whole properties
-	// bag shares one 16KB row budget, and a property holding hundreds of
-	// actors would crowd out every other property on the same issue.
-	maxPropertyActorValues = 20
 )
 
 var validPropertyTypes = []string{"text", "number", "select", "multi_select", "date", "checkbox", "url", "actor", "multi_actor", "multi_text", "multi_url"}

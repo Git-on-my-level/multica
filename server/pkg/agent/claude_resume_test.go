@@ -194,6 +194,9 @@ func runFakeClaudeResumeInterruptedTurn() {
 				frames <- frame
 			}
 		}
+		if err := scanner.Err(); err != nil {
+			fmt.Fprintf(os.Stderr, "fake claude stdin scan: %v\n", err)
+		}
 		close(frames)
 	}()
 	out := json.NewEncoder(os.Stdout)

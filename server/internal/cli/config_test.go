@@ -430,8 +430,8 @@ func TestCLIConfig_TaskRootRejectsProfilePathTraversal(t *testing.T) {
 func TestCLIConfig_TaskRootMustBeAbsolute(t *testing.T) {
 	t.Setenv("MULTICA_TASK_CONFIG_ROOT", "relative/task-multica")
 
-	if _, err := CLIConfigPath(); err == nil || !strings.Contains(err.Error(), "must be an absolute path") {
-		t.Fatalf("CLIConfigPath error = %v, want absolute path validation", err)
+	if _, err := CLIConfigPathForProfile(""); err == nil || !strings.Contains(err.Error(), "must be an absolute path") {
+		t.Fatalf("CLIConfigPathForProfile error = %v, want absolute path validation", err)
 	}
 }
 

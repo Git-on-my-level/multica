@@ -411,3 +411,28 @@ func TestObserveCapsSiblings(t *testing.T) {
 		t.Fatalf("%d siblings exceed the server limit %d", len(got.Accounts), cli.MaxExtraAccounts)
 	}
 }
+
+func TestAccountPoolSaveLockedCleansUpTmpOnRenameFailureAndHandlesNilLogger(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, accountPoolStateFile)
+	// Block os.Rename with a directory at statePath.
+	if err := os.MkdirAll(statePath, 0o700); err != nil {
+		t.Fatalf("seed blocking dir: %v", err)
+	}
+	p := newAccountPool(&cli.AccountPoolsConfig{
+		Accounts: map[string][]cli.AccountSpec{
+			"codex": {{ID: "codex-2", Home: filepath.Join(dir, "codex-2")}},
+		},
+	}, statePath, nil)
+	if p == nil {
+		t.Fatal("expected non-nil pool")
+	}
+
+	p.mu.Lock()
+	p.saveLocked()
+	p.mu.Unlock()
+
+	if _, err := os.Stat(statePath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("expected temp file %s to be removed after rename failure, stat err = %v", statePath+".tmp", err)
+	}
+}

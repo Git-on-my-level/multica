@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -161,8 +160,7 @@ func (b *ompBackend) Execute(ctx context.Context, prompt string, opts ExecOption
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		scanner := bufio.NewScanner(stdout)
-		scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024)
+		scanner := newAgentStreamScanner(stdout)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if line == "" {
@@ -170,7 +168,14 @@ func (b *ompBackend) Execute(ctx context.Context, prompt string, opts ExecOption
 			}
 			c.handleLine(line)
 		}
-		c.closeAllPending(fmt.Errorf("omp process exited"))
+		if scanErr := scanner.Err(); scanErr != nil {
+			// Close the read pipe before failing waiters so an omp process
+			// still writing an oversized frame cannot block on a full pipe.
+			_ = stdout.Close()
+			c.closeAllPending(fmt.Errorf("omp stdout scan failed: %w", scanErr))
+		} else {
+			c.closeAllPending(fmt.Errorf("omp process exited"))
+		}
 	}()
 
 	go func() {
