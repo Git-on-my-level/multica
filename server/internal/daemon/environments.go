@@ -365,13 +365,7 @@ func (s *environmentService) saveReported() {
 		taskIDs = append(taskIDs, id)
 	}
 	sort.Strings(taskIDs)
-	data, err := json.Marshal(taskIDs)
-	if err != nil {
-		if s.logger != nil {
-			s.logger.Warn("environments: marshal reported task ids failed", "error", err)
-		}
-		return
-	}
+	data, _ := json.Marshal(taskIDs)
 	if err := os.MkdirAll(s.stateDir, 0o700); err != nil {
 		if s.logger != nil {
 			s.logger.Warn("environments: create state dir failed", "dir", s.stateDir, "error", err)

@@ -6737,12 +6737,11 @@ func TestPrepareConcurrentSameKeyTasksClaimExclusively(t *testing.T) {
 		t.Fatalf("winner %s lost its workdir to the loser: %v", ids[winner], err)
 	}
 	ownerRec, err := ReadEnvRootOwner(envs[winner].RootDir)
-	owner := ownerRec.TaskID
 	if err != nil {
 		t.Fatalf("read owner: %v", err)
 	}
-	if owner != ids[winner] {
-		t.Fatalf("env root owner = %q, want the winning task %q", owner, ids[winner])
+	if ownerRec.TaskID != ids[winner] {
+		t.Fatalf("env root owner = %q, want the winning task %q", ownerRec.TaskID, ids[winner])
 	}
 }
 
@@ -6789,8 +6788,12 @@ func TestClaimEnvRootAdoptsEmptyDirectory(t *testing.T) {
 	if reset {
 		t.Fatal("adopting an empty directory should not ask for a reset")
 	}
-	if owner, _ := ReadEnvRootOwner(envRoot); owner.TaskID != id {
-		t.Fatalf("owner = %q, want %q", owner, id)
+	owner, err := ReadEnvRootOwner(envRoot)
+	if err != nil {
+		t.Fatalf("read owner: %v", err)
+	}
+	if owner.TaskID != id {
+		t.Fatalf("owner = %q, want %q", owner.TaskID, id)
 	}
 }
 
@@ -6905,8 +6908,12 @@ func TestClaimEnvRootRepairsTornOwnerMarker(t *testing.T) {
 		t.Fatalf("claimEnvRoot wedged on a torn marker: %v", err)
 	}
 	defer releaseLockFile(lock)
-	if owner, _ := ReadEnvRootOwner(envRoot); owner.TaskID != id {
-		t.Fatalf("owner = %q, want the repairing task %q", owner, id)
+	owner, err := ReadEnvRootOwner(envRoot)
+	if err != nil {
+		t.Fatalf("read owner: %v", err)
+	}
+	if owner.TaskID != id {
+		t.Fatalf("owner = %q, want the repairing task %q", owner.TaskID, id)
 	}
 }
 
