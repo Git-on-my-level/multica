@@ -62,6 +62,7 @@
     "./issues/subscribed": "./issues/subscribed.ts",
     "./issues/ownership": "./issues/ownership.ts",
     "./issues/date": "./issues/date.ts",
+    "./issues/pr-not-needed": "./issues/pr-not-needed.ts",
     "./issues/ws-updaters": "./issues/ws-updaters.ts",
     "./issues/sidebar-list": "./issues/sidebar-list.ts",
     "./issues/sidebar-project-prefs": "./issues/sidebar-project-prefs.ts",

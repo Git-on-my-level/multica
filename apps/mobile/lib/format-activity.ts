@@ -11,6 +11,7 @@
  */
 import { SQUAD_HANDOFF_ROUND_LIMIT, type IssuePriority, type TimelineEntry } from "@multica/core/types";
 import { formatDateOnly } from "@multica/core/issues/date";
+import { prNotNeededDetails } from "@multica/core/issues/pr-not-needed";
 import { i18n } from "@/lib/i18n/singleton";
 import { STATUS_LABEL, isBuiltInIssueStatus } from "@/lib/issue-status";
 
@@ -74,6 +75,8 @@ export function formatActivity(
         from: statusName(details.from, resolveStatusLabel),
         to: statusName(details.to, resolveStatusLabel),
       });
+    case "pr_not_needed":
+      return t("issues:activity.pr_not_needed", prNotNeededDetails(entry.details));
     case "priority_changed":
       return t("issues:activity.priority_changed", {
         from: priorityName(details.from),

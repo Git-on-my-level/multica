@@ -696,6 +696,7 @@
     "removed_assignee": "담당자를 제거했습니다",
     "changed_assignee": "담당자를 변경했습니다",
     "status_changed": "상태를 {{from}}에서 {{to}}로 변경했습니다",
+    "pr_not_needed": "{{prs}} 병합을 기다리지 않고 태스크를 완료했습니다 ({{reason}})",
     "priority_changed": "우선순위를 {{from}}에서 {{to}}로 변경했습니다",
     "start_date_set": "시작일을 {{date}}로 설정했습니다",
     "start_date_removed": "시작일을 제거했습니다",

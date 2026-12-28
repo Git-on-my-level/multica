@@ -696,6 +696,7 @@
     "removed_assignee": "移除了负责人",
     "changed_assignee": "更改了负责人",
     "status_changed": "状态从 {{from}} 改为 {{to}}",
+    "pr_not_needed": "未等 {{prs}} 合并就将任务标为已完成，原因是{{reason}}",
     "priority_changed": "优先级从 {{from}} 改为 {{to}}",
     "start_date_set": "开始日期设为 {{date}}",
     "start_date_removed": "移除了开始日期",

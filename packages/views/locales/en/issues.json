@@ -713,6 +713,7 @@
     "removed_assignee": "removed assignee",
     "changed_assignee": "changed assignee",
     "status_changed": "changed status from {{from}} to {{to}}",
+    "pr_not_needed": "marked this issue done without waiting for {{prs}} — {{reason}}",
     "priority_changed": "changed priority from {{from}} to {{to}}",
     "start_date_set": "set start date to {{date}}",
     "start_date_removed": "removed start date",

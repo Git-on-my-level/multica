@@ -65,3 +65,14 @@ describe("formatActivity duplicate marks (MUL-7349)", () => {
     ).toBe("把 MUL-2 标记为这个任务的重复");
   });
 });
+
+it("shows the PR completion exception and its reason in the issue timeline", async () => {
+  await i18n.changeLanguage("en");
+  const activity = entry("pr_not_needed", {
+    pull_requests: ["github #12", "gitlab #34"],
+    pr_not_needed_reason: "Already shipped separately",
+  });
+  expect(formatActivity(activity, noActor)).toBe(
+    "marked this issue done without waiting for github #12, gitlab #34 — Already shipped separately",
+  );
+});

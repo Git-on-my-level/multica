@@ -746,6 +746,7 @@
     "removed_assignee": "убрал(а) исполнителя",
     "changed_assignee": "изменил(а) исполнителя",
     "status_changed": "изменил(а) статус с {{from}} на {{to}}",
+    "pr_not_needed": "отметил(а) задачу выполненной, не дожидаясь {{prs}} — {{reason}}",
     "priority_changed": "изменил(а) приоритет с {{from}} на {{to}}",
     "start_date_set": "установил(а) дату начала {{date}}",
     "start_date_removed": "убрал(а) дату начала",
