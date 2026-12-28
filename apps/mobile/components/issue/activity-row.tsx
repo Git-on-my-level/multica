@@ -2,7 +2,7 @@
  * Activity (non-comment) timeline row. Mirrors the visual contract of web's
  * `packages/views/issues/components/issue-detail.tsx:1046-1100`:
  *
- *   1. Single-line layout — `[lead icon] [actor name] [verb...truncate] [×N badge?] [time→]`
+ *   1. Single line except for PR exception reasons — `[lead icon] [actor name] [verb...truncate] [×N badge?] [time→]`
  *   2. Contextual lead icon by action:
  *        - status_changed   → StatusIcon for the NEW status (details.to)
  *        - priority_changed → PriorityIcon for the NEW priority (details.to)
@@ -130,19 +130,20 @@ export function ActivityRow({ entry }: { entry: TimelineEntry }) {
   const actorName =
     entry.actor_name || resolveName(entry.actor_type, entry.actor_id);
   const verb = formatActivity(entry, resolveName, catalog.labelOf);
+  const showFullReason = entry.action === "pr_not_needed";
   const showCoalesceBadge =
     (entry.coalesced_count ?? 1) > 1 &&
     entry.action !== "task_completed" &&
     entry.action !== "task_failed";
 
   return (
-    <View className="flex-row items-center px-4 gap-2">
+    <View className={`flex-row px-4 gap-2 ${showFullReason ? "items-start" : "items-center"}`}>
       <View className="w-4 items-center justify-center shrink-0">
         <LeadIcon entry={entry} catalog={catalog} mutedFg={mutedFg} />
       </View>
       <Text
         className="text-xs text-muted-foreground flex-1"
-        numberOfLines={1}
+        numberOfLines={showFullReason ? undefined : 1}
       >
         <Text className="text-xs text-muted-foreground font-medium">
           {actorName}

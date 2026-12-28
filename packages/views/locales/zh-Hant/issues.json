@@ -696,6 +696,7 @@
     "removed_assignee": "移除了負責人",
     "changed_assignee": "更改了負責人",
     "status_changed": "狀態從 {{from}} 改為 {{to}}",
+    "pr_not_needed": "未等 {{prs}} 合併就將任務標為已完成，原因是{{reason}}",
     "priority_changed": "優先順序從 {{from}} 改為 {{to}}",
     "start_date_set": "開始日期設為 {{date}}",
     "start_date_removed": "移除了開始日期",

@@ -183,19 +183,22 @@ function ProcessEventRow({
   }
 
   const handoff = isStatusChange && !!details.handoff_to_id;
+  const showFullReason = entry.action === "pr_not_needed";
+  const actor = !(isWakeup && entry.actor_type === "system") && (
+    <span className="shrink-0 font-medium text-foreground">
+      {entry.actor_name || ctx.getActorName(entry.actor_type, entry.actor_id)}
+    </span>
+  );
   return (
     <div className="text-label text-muted-foreground">
-      <div className="flex items-center">
+      <div className={cn("flex", showFullReason ? "items-start" : "items-center")}>
         <div className="relative z-10 mr-2 flex w-4 shrink-0 justify-center bg-background">
           {leadIcon}
         </div>
-        <div className="flex min-w-0 flex-1 items-center gap-1">
-          {!(isWakeup && entry.actor_type === "system") && (
-            <span className="shrink-0 font-medium text-foreground">
-              {entry.actor_name || ctx.getActorName(entry.actor_type, entry.actor_id)}
-            </span>
-          )}
-          <span className="truncate">
+        <div className={cn("flex min-w-0 flex-1 gap-1", showFullReason ? "items-start" : "items-center")}>
+          {!showFullReason && actor}
+          <span className={showFullReason ? "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]" : "truncate"}>
+            {showFullReason && <>{actor}{" "}</>}
             <ActivityText
               entry={entry}
               text={

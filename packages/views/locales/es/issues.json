@@ -692,6 +692,7 @@
     "removed_assignee": "eliminó al asignado",
     "changed_assignee": "cambió al asignado",
     "status_changed": "cambió el estado de {{from}} a {{to}}",
+    "pr_not_needed": "marcó esta tarea como completada sin esperar a {{prs}} — {{reason}}",
     "priority_changed": "cambió la prioridad de {{from}} a {{to}}",
     "start_date_set": "estableció la fecha de inicio en {{date}}",
     "start_date_removed": "eliminó la fecha de inicio",

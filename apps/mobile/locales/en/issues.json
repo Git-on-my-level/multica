@@ -81,6 +81,7 @@
   "activity": {
     "created": "created the issue",
     "status_changed": "changed status: {{from}} → {{to}}",
+    "pr_not_needed": "marked this issue done without waiting for {{prs}} — {{reason}}",
     "priority_changed": "changed priority: {{from}} → {{to}}",
     "self_assigned": "self-assigned",
     "removed_assignee": "removed assignee",

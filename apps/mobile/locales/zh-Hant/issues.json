@@ -81,6 +81,7 @@
   "activity": {
     "created": "建立了任務",
     "status_changed": "更改了狀態：{{from}} → {{to}}",
+    "pr_not_needed": "未等 {{prs}} 合併就將任務標為已完成，原因是{{reason}}",
     "priority_changed": "更改了優先順序：{{from}} → {{to}}",
     "self_assigned": "指派給了自己",
     "removed_assignee": "移除了負責人",

@@ -1,5 +1,6 @@
 import { isBuiltInIssueStatus } from "@multica/core/issue-statuses";
 import { formatDateOnly } from "@multica/core/issues/date";
+import { prNotNeededDetails } from "@multica/core/issues/pr-not-needed";
 import { SQUAD_HANDOFF_ROUND_LIMIT, type TimelineEntry } from "@multica/core/types";
 import type { useT } from "../../i18n";
 import { priorityLabel } from "../utils/priority-label";
@@ -62,6 +63,8 @@ export function formatActivity(
       return (entry.details as { disabled?: unknown } | undefined)?.disabled === true
         ? t(($) => $.activity.pr_auto_complete_disabled)
         : t(($) => $.activity.pr_auto_complete_enabled);
+    case "pr_not_needed":
+      return t(($) => $.activity.pr_not_needed, prNotNeededDetails(entry.details));
     case "priority_changed":
       return t(($) => $.activity.priority_changed, {
         from: priorityLabel(details.from ?? "?", t),

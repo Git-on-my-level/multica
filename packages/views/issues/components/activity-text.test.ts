@@ -56,3 +56,19 @@ describe("squad handoff activity", () => {
     expect(latestSquadHandoffRound([backToLeader, second])).toBeNull();
   });
 });
+
+describe("PR completion exceptions", () => {
+  it("names all open PRs and includes the recorded reason", () => {
+    const text = formatActivity({
+      action: "pr_not_needed",
+      actor_type: "member",
+      actor_id: "member-1",
+      details: {
+        pull_requests: ["github #12", "gitlab #34"],
+        pr_not_needed_reason: "Already shipped separately",
+      },
+    }, t, "en");
+
+    expect(text).toBe('activity.pr_not_needed{"prs":"github #12, gitlab #34","reason":"Already shipped separately"}');
+  });
+});
