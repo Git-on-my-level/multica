@@ -56,7 +56,7 @@ func TestCheckoutReusesLegacyCache(t *testing.T) {
 			// Seed the checkout as an older daemon would, before migration exists.
 			path := filepath.Join(params.WorkDir, repoNameFromURL(source))
 			branch := "agent/test/" + taskKey(params.TaskID)
-			baseRef := getRemoteDefaultBranch(legacyPath)
+			baseRef := getRemoteDefaultBranchContext(context.Background(), legacyPath)
 			result := &WorktreeResult{Path: path, BranchName: branch}
 			var err error
 			if isolated {
@@ -129,7 +129,7 @@ func TestCreateWorktreeHookFailureRollsBack(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "checkout")
 	const branch = "agent/test/failed-hook"
-	baseRef := getRemoteDefaultBranch(barePath)
+	baseRef := getRemoteDefaultBranchContext(context.Background(), barePath)
 	if _, err := createWorktreeContext(context.Background(), barePath, path, branch, baseRef); err == nil {
 		t.Fatal("checkout with a failing hook must fail")
 	}
@@ -161,10 +161,10 @@ func TestCreateWorktreeFailureDoesNotLeakBranch(t *testing.T) {
 				t.Fatal(err)
 			}
 			barePath := cache.Lookup("ws", source)
-			baseRef := getRemoteDefaultBranch(barePath)
+			baseRef := getRemoteDefaultBranchContext(context.Background(), barePath)
 			const branch = "agent/test/failed-checkout"
 			if collision {
-				if err := runGit("-C", barePath, "branch", branch, baseRef); err != nil {
+				if err := runGitContext(context.Background(), "-C", barePath, "branch", branch, baseRef); err != nil {
 					t.Fatal(err)
 				}
 			}

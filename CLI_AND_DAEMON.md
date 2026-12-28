@@ -470,9 +470,9 @@ Daemon behavior is configured via flags or environment variables:
 | Agent tool watchdog | — | `MULTICA_AGENT_TOOL_WATCHDOG` | same as the idle watchdog (`0` = never force-stop during a tool call) |
 | Codex semantic inactivity timeout | `--codex-semantic-inactivity-timeout` | `MULTICA_CODEX_SEMANTIC_INACTIVITY_TIMEOUT` | same as the idle watchdog (Codex's timer is not tool-aware, so it tracks the larger of the idle / tool budgets) |
 | Codex first-turn no-progress timeout | — | `MULTICA_CODEX_FIRST_TURN_TIMEOUT` | `0` (keeps the built-in `60s` ceiling) |
-| Codex handshake timeout | `--codex-handshake-timeout` | `MULTICA_CODEX_HANDSHAKE_TIMEOUT` | `30s`; `thread/start` and `thread/resume`: `60s` (an explicit value overrides both budgets globally) |
+| Codex handshake timeout | `--codex-handshake-timeout` | `MULTICA_CODEX_HANDSHAKE_TIMEOUT` | initialize: `2m`; `thread/start` and `thread/resume`: `60s` (an explicit value overrides both budgets globally) |
 | Codex turn-interrupt timeout | — | `MULTICA_CODEX_TURN_INTERRUPT_TIMEOUT` | `2s` (bounded grace period for `turn/interrupt` acknowledgement and `turn/completed`; tune from the logged interrupt latency on unusually slow hosts) |
-| OpenCode idle watchdog | — | `MULTICA_OPENCODE_IDLE_WATCHDOG` | `10m` (`0` falls back to the generic idle watchdog; cannot extend it) |
+| OpenCode idle watchdog | — | `MULTICA_OPENCODE_IDLE_WATCHDOG` | `0` (falls back to the generic idle watchdog; cannot extend it) |
 | Max concurrent tasks | `--max-concurrent-tasks` | `MULTICA_DAEMON_MAX_CONCURRENT_TASKS` | `20` |
 | Task CLI | — | `MULTICA_TASK_CLI_PATH` | daemon executable (absolute path of the CLI that runs get as `MULTICA_CLI_PATH`, such as a wrapper; a missing or non-executable file stops the daemon from starting) |
 | Daemon ID | `--daemon-id` | `MULTICA_DAEMON_ID` | Persistent UUID stored in `~/.multica/daemon.id` and shared across profiles |
@@ -1543,6 +1543,8 @@ multica issue list --output json
 multica daemon status --output json
 ```
 
+`--json` is shorthand for `--output json`. An unsupported `--output` value is a usage error.
+
 ## Error Messages
 
 The CLI funnels command errors returned to the top-level handler through a
@@ -1586,7 +1588,7 @@ The process exit code is tiered so scripts can branch on the failure class:
 | --- | --- |
 | `0` | success |
 | `1` | generic / unclassified error |
-| `2` | network error (timeout, DNS, connection refused, TLS, offline) |
+| `2` | network error (timeout, DNS, connection refused, TLS, offline), or a usage error (unknown subcommand, invalid `--output`) |
 | `3` | authentication / authorization (HTTP 401, 403) |
 | `4` | not found (HTTP 404) |
 | `5` | validation (HTTP 400, 422) |

@@ -79,7 +79,8 @@ func TestProviderTokenUsageContract(t *testing.T) {
 						if err := json.Unmarshal(mustMarshal(t, msg), &decoded); err != nil {
 							t.Fatal(err)
 						}
-						got = claudeResultUsage(decoded, "claude-sonnet-4-6")["claude-sonnet-4-6"]
+						usage, _ := claudeResultUsageSince(decoded, "claude-sonnet-4-6", nil)
+						got = usage["claude-sonnet-4-6"]
 					}
 					if got != tc.want {
 						t.Fatalf("normalized usage = %+v, want %+v (reasoning is included in output)", got, tc.want)

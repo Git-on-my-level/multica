@@ -21,7 +21,6 @@ import {
   isSelfHealingRuntime,
   sliceWindow,
   summarizeTaskUsage,
-  summarizeTaskUsageAcross,
   todayIso,
   weekStartIso,
 } from "./utils";
@@ -2307,27 +2306,6 @@ describe("summarizeTaskUsage", () => {
     // 712K cache reads at opus: would have cost 5/M, actually cost 0.50/M.
     const s = summarizeTaskUsage([opus]);
     expect(s?.cacheSavings).toBeCloseTo((712_000 * (5 - 0.5)) / 1_000_000, 5);
-  });
-});
-
-describe("summarizeTaskUsageAcross", () => {
-  const slice = {
-    model: "claude-opus-5",
-    input_tokens: 1_000_000,
-    output_tokens: 0,
-    cache_read_tokens: 0,
-    cache_write_tokens: 0,
-  };
-
-  it("skips runs with no usage instead of nulling the whole total", () => {
-    const total = summarizeTaskUsageAcross([[slice], undefined, [], [slice]]);
-    expect(total?.tokens).toBe(2_000_000);
-    expect(total?.cost).toBeCloseTo(10, 5);
-  });
-
-  it("is null only when no run has any usage", () => {
-    expect(summarizeTaskUsageAcross([undefined, [], undefined])).toBeNull();
-    expect(summarizeTaskUsageAcross([])).toBeNull();
   });
 });
 

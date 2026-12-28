@@ -39,6 +39,8 @@ type eventPage struct {
 var eventCmd = &cobra.Command{
 	Use:   "event",
 	Short: "Read the retired workspace event stream (no capture since 2026-09-13; read issue/task state instead)",
+	// Retired: stays callable, but is not listed in help.
+	Hidden: true,
 }
 
 var eventListCmd = &cobra.Command{

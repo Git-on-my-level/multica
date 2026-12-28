@@ -23,7 +23,6 @@ export { RAIL_SPACES, spaceForPath } from "./spaces";
 export type { AppSpaceId, RailSpaceId } from "./spaces";
 export {
   parseTabSubject,
-  tabSubjectKey,
 } from "./tab-subject";
 export type { TabSubject, TabActorType } from "./tab-subject";
 export {

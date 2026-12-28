@@ -11,8 +11,6 @@ export const issueViewKeys = {
   all: (wsId: string) => ["issue-views", wsId] as const,
   list: (wsId: string, scope: IssueViewScope) =>
     [...issueViewKeys.all(wsId), scope.scope_type, scope.scope_id ?? null] as const,
-  detail: (wsId: string, id: string) =>
-    [...issueViewKeys.all(wsId), "detail", id] as const,
   everywhere: (wsId: string) => [...issueViewKeys.all(wsId), "everywhere"] as const,
 };
 
@@ -41,15 +39,6 @@ export function issueViewListOptions(wsId: string, scope: IssueViewScope) {
     queryKey: issueViewKeys.list(wsId, scope),
     queryFn: () => api.listIssueViews(scope),
     enabled: !!wsId,
-  });
-}
-
-/** One view by id — the sidebar pin rows resolve their label/target here. */
-export function issueViewDetailOptions(wsId: string, id: string) {
-  return queryOptions({
-    queryKey: issueViewKeys.detail(wsId, id),
-    queryFn: () => api.getIssueView(id),
-    enabled: !!wsId && !!id,
   });
 }
 

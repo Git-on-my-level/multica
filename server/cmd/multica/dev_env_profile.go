@@ -145,5 +145,8 @@ func readDevEnvManifest(path string) map[string]string {
 			values[key] = value
 		}
 	}
+	if scanner.Err() != nil {
+		return map[string]string{}
+	}
 	return values
 }

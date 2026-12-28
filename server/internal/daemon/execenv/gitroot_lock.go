@@ -75,38 +75,8 @@ var gitRootLockWait = 3 * time.Minute
 // repo root so tasks on different repos never wait on each other.
 var gitRootLocks sync.Map // gitRoot -> *sync.Mutex
 
-// gitDirCache memoises the git dir per repo root. Resolving it costs a git
-// invocation and the answer cannot change for the life of a process: a repo
-// root's git dir is fixed once the repo exists.
-var gitDirCache sync.Map // gitRoot -> string
-
-// gitDirFor returns the absolute git dir backing gitRoot's working tree.
-//
-// Not filepath.Join(gitRoot, ".git"): in a linked worktree .git is a FILE
-// pointing at $COMMON/.git/worktrees/<name>, and that directory — not the
-// common one — is where this working tree's index and index.lock live. Asking
-// git keeps the lock in the same place as the contention in both layouts.
-func gitDirFor(gitRoot string) (string, error) {
-	if v, ok := gitDirCache.Load(gitRoot); ok {
-		return v.(string), nil
-	}
-	dir, err := runGitTrimmed(gitRoot, "rev-parse", "--absolute-git-dir")
-	if err != nil {
-		return "", fmt.Errorf("execenv: resolve git dir for %q: %w", gitRoot, err)
-	}
-	if dir == "" {
-		return "", fmt.Errorf("execenv: resolve git dir for %q: empty result", gitRoot)
-	}
-	// git reports paths with forward slashes on every platform, including
-	// Windows. Normalise before this becomes a filesystem path, so the lock
-	// file and every path derived from it are native.
-	dir = filepath.Clean(filepath.FromSlash(dir))
-	gitDirCache.Store(gitRoot, dir)
-	return dir, nil
-}
-
-// gitCommonDirCache memoises the common git dir per repo root, for the same
-// reason gitDirCache does: one git invocation, an answer that cannot change.
+// gitCommonDirCache memoises the common git dir per repo root: resolving it
+// costs one git invocation, and the answer cannot change once the repo exists.
 var gitCommonDirCache sync.Map // gitRoot -> string
 
 // gitCommonDirFor returns the git dir shared by every working tree of the

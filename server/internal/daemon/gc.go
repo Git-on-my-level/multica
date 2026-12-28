@@ -1443,12 +1443,8 @@ const (
 	repoMaintenanceMarker = ".multica-maintenance-pending"
 )
 
-// pruneRepoWorktrees runs `git worktree prune` on all bare repos in the cache,
-// then evicts the ones nothing needs anymore.
-func (d *Daemon) pruneRepoWorktrees(workspacesRoot string, stats *gcStats) {
-	d.pruneRepoWorktreesContext(context.Background(), workspacesRoot, stats)
-}
-
+// pruneRepoWorktreesContext runs `git worktree prune` on all bare repos in the
+// cache, then evicts the ones nothing needs anymore.
 func (d *Daemon) pruneRepoWorktreesContext(ctx context.Context, workspacesRoot string, stats *gcStats) {
 	reposRoot := filepath.Join(workspacesRoot, reposDirName)
 	wsEntries, err := os.ReadDir(reposRoot)
@@ -1640,14 +1636,10 @@ func (d *Daemon) evictRepoCacheLocked(ctx context.Context, barePath string, stat
 	)
 }
 
-// linkedWorktreeCount returns how many linked worktrees a bare repo still has.
+// linkedWorktreeCountContext returns how many linked worktrees a bare repo still has.
 // `git worktree list --porcelain` emits one blank-line-separated block per
 // worktree and marks the bare repo's own block with a `bare` line; only the
 // linked blocks represent checkouts that would break if the repo went away.
-func linkedWorktreeCount(barePath string) (int, error) {
-	return linkedWorktreeCountContext(context.Background(), barePath)
-}
-
 func linkedWorktreeCountContext(ctx context.Context, barePath string) (int, error) {
 	out, err := runGitGCCommandContext(ctx, barePath, "worktree", "list", "--porcelain")
 	if err != nil {
@@ -1862,13 +1854,21 @@ func repoMaintenanceArtifactPaths(barePath string) []string {
 	return artifacts
 }
 
+func isRepoMaintenanceArtifactWithinRepo(barePath, path string) (string, bool) {
+	rel, err := filepath.Rel(barePath, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
 func (d *Daemon) cleanupNewRepoMaintenanceArtifacts(barePath string, before repoMaintenanceArtifactSnapshot) {
 	for _, path := range repoMaintenanceArtifactPaths(barePath) {
 		if _, existed := before[path]; existed {
 			continue
 		}
-		rel, err := filepath.Rel(barePath, path)
-		if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		rel, ok := isRepoMaintenanceArtifactWithinRepo(barePath, path)
+		if !ok {
 			d.logger.Warn("gc: refused maintenance artifact cleanup outside repo", "repo", barePath, "path", path)
 			continue
 		}

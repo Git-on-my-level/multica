@@ -11,62 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const appendWorkspaceEvent = `-- name: AppendWorkspaceEvent :one
-SELECT id, workspace_id, sequence, source_id, event_type, aggregate_kind, aggregate_id, actor_type, actor_id, occurred_at, recorded_at, payload FROM append_workspace_event(
-    $1,
-    $2,
-    $3,
-    $4,
-    $5,
-    $6,
-    $7,
-    $8,
-    $9
-)
-`
-
-type AppendWorkspaceEventParams struct {
-	WorkspaceID   pgtype.UUID        `json:"workspace_id"`
-	SourceID      string             `json:"source_id"`
-	EventType     string             `json:"event_type"`
-	AggregateKind string             `json:"aggregate_kind"`
-	AggregateID   pgtype.UUID        `json:"aggregate_id"`
-	ActorType     string             `json:"actor_type"`
-	ActorID       pgtype.UUID        `json:"actor_id"`
-	Payload       []byte             `json:"payload"`
-	OccurredAt    pgtype.Timestamptz `json:"occurred_at"`
-}
-
-func (q *Queries) AppendWorkspaceEvent(ctx context.Context, arg AppendWorkspaceEventParams) (WorkspaceEventOutbox, error) {
-	row := q.db.QueryRow(ctx, appendWorkspaceEvent,
-		arg.WorkspaceID,
-		arg.SourceID,
-		arg.EventType,
-		arg.AggregateKind,
-		arg.AggregateID,
-		arg.ActorType,
-		arg.ActorID,
-		arg.Payload,
-		arg.OccurredAt,
-	)
-	var i WorkspaceEventOutbox
-	err := row.Scan(
-		&i.ID,
-		&i.WorkspaceID,
-		&i.Sequence,
-		&i.SourceID,
-		&i.EventType,
-		&i.AggregateKind,
-		&i.AggregateID,
-		&i.ActorType,
-		&i.ActorID,
-		&i.OccurredAt,
-		&i.RecordedAt,
-		&i.Payload,
-	)
-	return i, err
-}
-
 const countPrunableWorkspaceEvents = `-- name: CountPrunableWorkspaceEvents :one
 WITH first_retained AS (
     SELECT MIN(sequence) AS sequence

@@ -115,19 +115,6 @@ func webURLSpans(body string) [][]int {
 	return spans
 }
 
-// chunkMarkdown splits body into pieces each at most markdownByteBudget bytes,
-// preferring line boundaries. A code fence (```) left open at a boundary is
-// closed at the end of the chunk and reopened at the start of the next so each
-// chunk is self-contained markdown. A single line longer than the budget is
-// hard-split on a byte boundary that respects UTF-8 rune edges.
-func chunkMarkdown(body string) []string {
-	return chunkMarkdownWithBudget(body, markdownByteBudget)
-}
-
-func chunkMarkdownWithBudget(body string, byteBudget int) []string {
-	return chunkMarkdownWithFirstBudget(body, byteBudget, byteBudget)
-}
-
 // Reserve attribution space only in the first emitted answer chunk. Later
 // chunks use the full budget, including when an oversized line is split.
 func chunkMarkdownWithFirstBudget(body string, firstBudget, laterBudget int) []string {
@@ -257,30 +244,4 @@ func isBlankChunk(text string) bool {
 		}
 	}
 	return true
-}
-
-// hardSplit breaks s into byte-budget pieces without cutting a UTF-8 rune.
-func hardSplit(s string, budget int) []string {
-	// All production callers provide a much larger budget. Keep this helper
-	// total anyway: a future synthetic prefix change must not turn a malformed
-	// budget into an infinite loop, negative slice, or split UTF-8 rune.
-	if budget < utf8.UTFMax {
-		budget = utf8.UTFMax
-	}
-	var pieces []string
-	for len(s) > budget {
-		cut := budget
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		if cut == 0 {
-			cut = budget
-		}
-		pieces = append(pieces, s[:cut])
-		s = s[cut:]
-	}
-	if s != "" {
-		pieces = append(pieces, s)
-	}
-	return pieces
 }

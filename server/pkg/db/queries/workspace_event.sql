@@ -20,19 +20,6 @@ SELECT COALESCE(
            0
        )::bigint AS max_sequence;
 
--- name: AppendWorkspaceEvent :one
-SELECT * FROM append_workspace_event(
-    @workspace_id,
-    @source_id,
-    @event_type,
-    @aggregate_kind,
-    @aggregate_id,
-    @actor_type,
-    @actor_id,
-    @payload,
-    @occurred_at
-);
-
 -- name: DeleteWorkspaceEventsByWorkspace :exec
 DELETE FROM workspace_event_outbox WHERE workspace_id = @workspace_id;
 

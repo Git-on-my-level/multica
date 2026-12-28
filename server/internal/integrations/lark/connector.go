@@ -31,8 +31,3 @@ type EventEmitter func(ctx context.Context, msg InboundMessage) (DispatchResult,
 type EventConnector interface {
 	Run(ctx context.Context, inst Installation, emit EventEmitter) error
 }
-
-// ConnectorFactory builds an EventConnector. Kept for the bootstrap /
-// fallback path (NoopConnectorFactory); the real WS connector is a single
-// shared instance whose Run is parameterized by the installation.
-type ConnectorFactory func(inst Installation) (EventConnector, error)

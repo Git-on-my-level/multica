@@ -42,6 +42,7 @@ export class LocalSearchIndexClient {
   private target: IndexTarget | null = null;
   private serving = false;
   private nextId = 1;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
   private readonly searches = new Map<number, (result: SearchIssuesResponse | SearchProjectsResponse | null) => void>();
   private readonly wipes = new Map<number, () => void>();
 
@@ -103,12 +104,18 @@ export class LocalSearchIndexClient {
     if (channel) {
       const id = this.nextId++;
       const done = new Promise<void>((resolve) => {
-        this.wipes.set(id, resolve);
-        setTimeout(resolve, 5_000);
+        const timer = setTimeout(() => {
+          this.wipes.delete(id);
+          resolve();
+        }, 5_000);
+        this.wipes.set(id, () => {
+          clearTimeout(timer);
+          this.wipes.delete(id);
+          resolve();
+        });
       });
       channel.post({ type: "wipe", id });
       await done;
-      this.wipes.delete(id);
     }
     await deleteAllSearchIndexDatabases().catch(() => undefined);
   }
@@ -189,11 +196,19 @@ export class LocalSearchIndexClient {
     channel.onError(() => {
       this.failed = true;
       this.serving = false;
+      if (this.pingTimer !== null) {
+        clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
       for (const resolve of this.searches.values()) resolve(null);
       this.searches.clear();
+      for (const resolve of [...this.wipes.values()]) resolve();
+      this.wipes.clear();
     });
     // Lets the worker tell a live tab from one that closed without pagehide.
-    setInterval(() => this.channel?.post({ type: "ping" }), PING_INTERVAL_MS);
+    this.pingTimer = setInterval(() => {
+      if (!this.failed) this.channel?.post({ type: "ping" });
+    }, PING_INTERVAL_MS);
     if (typeof window !== "undefined") {
       window.addEventListener("pagehide", () => this.channel?.post({ type: "close" }));
       // A page restored from the back/forward cache said "close" on the way

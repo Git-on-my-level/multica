@@ -54,7 +54,7 @@ func TestCursorUserMcpAuthLoginCarriesAcrossTasks(t *testing.T) {
 	}
 
 	secondRoot, secondWork := newCursorUserTaskRoot(t, root, "task-2")
-	if got := linkCursorUserMcpAuth(userData, secondRoot, secondWork, "", store, nil); got != userData {
+	if got, _ := linkCursorUserMcpAuthMirror(userData, secondRoot, secondWork, "", store, nil); got != userData {
 		t.Fatalf("link second task = %q, want %q", got, userData)
 	}
 	if got := CursorMcpServersNeedingLogin(userData, secondWork); !reflect.DeepEqual(got, []string{"mobbin"}) {
@@ -66,7 +66,7 @@ func TestCursorUserMcpAuthLoginCarriesAcrossTasks(t *testing.T) {
 		t.Fatalf("sync login: %v", err)
 	}
 	assertCursorAuthJSON(t, store, testCursorLogin)
-	if got := linkCursorUserMcpAuth(userData, secondRoot, secondWork, "", store, nil); got != userData {
+	if got, _ := linkCursorUserMcpAuthMirror(userData, secondRoot, secondWork, "", store, nil); got != userData {
 		t.Fatalf("relink second task = %q, want %q", got, userData)
 	}
 	if got := CursorMcpServersNeedingLogin(userData, secondWork); got != nil {
@@ -87,7 +87,7 @@ func TestCursorUserMcpAuthLeavesUserProjectsAlone(t *testing.T) {
 	userAuth := CursorMcpAuthPath(userData, userRepo)
 	writeTestFile(t, userAuth, userLogin)
 	envRoot, _ := newCursorUserTaskRoot(t, root, "in-place")
-	if got := linkCursorUserMcpAuth(userData, envRoot, userRepo, "", store, nil); got != "" {
+	if got, _ := linkCursorUserMcpAuthMirror(userData, envRoot, userRepo, "", store, nil); got != "" {
 		t.Fatalf("in-place link = %q, want none", got)
 	}
 	if info, err := os.Lstat(userAuth); err != nil || !info.Mode().IsRegular() || readFile(t, userAuth) != userLogin {
@@ -99,7 +99,7 @@ func TestCursorUserMcpAuthLeavesUserProjectsAlone(t *testing.T) {
 	nestedRoot, nestedWork := newCursorUserTaskRoot(t, filepath.Join(enclosing, "multica_workspaces"), "task-1")
 	enclosingAuth := CursorMcpAuthPath(userData, nestedWork)
 	writeTestFile(t, enclosingAuth, userLogin)
-	if got := linkCursorUserMcpAuth(userData, nestedRoot, nestedWork, "", store, nil); got != "" {
+	if got, _ := linkCursorUserMcpAuthMirror(userData, nestedRoot, nestedWork, "", store, nil); got != "" {
 		t.Fatalf("enclosed task link = %q, want none", got)
 	}
 	if readFile(t, enclosingAuth) != userLogin {
@@ -125,7 +125,7 @@ func TestCursorUserMcpAuthLinksWorktreeTask(t *testing.T) {
 	gitRun(t, repo, "worktree", "add", "-b", "agent/task-1", worktree)
 
 	writeTestFile(t, store, testCursorLogin)
-	if got := linkCursorUserMcpAuth(userData, envRoot, worktree, "", store, nil); got != userData {
+	if got, _ := linkCursorUserMcpAuthMirror(userData, envRoot, worktree, "", store, nil); got != userData {
 		t.Fatalf("worktree link = %q, want %q", got, userData)
 	}
 	taskAuth := CursorMcpAuthPath(userData, worktree)
@@ -160,7 +160,7 @@ func TestCursorUserMcpAuthAdoptsExistingTaskLogin(t *testing.T) {
 	// A login Cursor saved in this task's own project before it was linked.
 	firstRoot, firstWork := newCursorUserTaskRoot(t, root, "task-1")
 	writeTestFile(t, CursorMcpAuthPath(userData, firstWork), testCursorLogin)
-	if got := linkCursorUserMcpAuth(userData, firstRoot, firstWork, "", store, nil); got != userData {
+	if got, _ := linkCursorUserMcpAuthMirror(userData, firstRoot, firstWork, "", store, nil); got != userData {
 		t.Fatalf("link = %q, want %q", got, userData)
 	}
 	if got := readFile(t, store); got != testCursorLogin {
@@ -170,7 +170,7 @@ func TestCursorUserMcpAuthAdoptsExistingTaskLogin(t *testing.T) {
 	// Once the store holds a login, a task's own file no longer replaces it.
 	secondRoot, secondWork := newCursorUserTaskRoot(t, root, "task-2")
 	writeTestFile(t, CursorMcpAuthPath(userData, secondWork), `{"mobbin":{"tokens":{"access_token":"stale"}}}`)
-	if got := linkCursorUserMcpAuth(userData, secondRoot, secondWork, "", store, nil); got != userData {
+	if got, _ := linkCursorUserMcpAuthMirror(userData, secondRoot, secondWork, "", store, nil); got != userData {
 		t.Fatalf("link = %q, want %q", got, userData)
 	}
 	if got := readFile(t, store); got != testCursorLogin {

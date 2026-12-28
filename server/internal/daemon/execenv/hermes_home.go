@@ -392,7 +392,7 @@ func prepareHermesHomeTracked(hermesHome, sourceHome string, sourceMustExist boo
 		return hermesSessionMount{}, fmt.Errorf("create task memories dir: %w", err)
 	}
 
-	if err := mirrorSharedHermesHome(sharedHome, hermesHome, logger); err != nil {
+	if err := mirrorSharedHermesHome(sharedHome, hermesHome); err != nil {
 		return hermesSessionMount{}, fmt.Errorf("mirror shared hermes home: %w", err)
 	}
 	if err := writeDerivedHermesConfig(sharedHome, hermesHome, env, logger); err != nil {
@@ -401,7 +401,7 @@ func prepareHermesHomeTracked(hermesHome, sourceHome string, sourceMustExist boo
 	if err := writeDerivedHermesEnv(sharedHome, hermesHome); err != nil {
 		return hermesSessionMount{}, fmt.Errorf("derive hermes .env: %w", err)
 	}
-	if err := writeHermesBoundSkills(hermesHome, workspaceSkills, logger, installed); err != nil {
+	if err := writeHermesBoundSkills(hermesHome, workspaceSkills, installed); err != nil {
 		return hermesSessionMount{}, err
 	}
 	return sessions, nil
@@ -526,7 +526,7 @@ func dotenvLineKey(line string) string {
 // user's real home (auth/OAuth refreshes propagate, no credential copy lingers
 // in task scratch). The shared home itself is never written — we only read it
 // and create links pointing into it.
-func mirrorSharedHermesHome(sharedHome, hermesHome string, logger *slog.Logger) error {
+func mirrorSharedHermesHome(sharedHome, hermesHome string) error {
 	entries, err := os.ReadDir(sharedHome)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -913,7 +913,7 @@ func computeHermesExternalDirs(sharedHome string, existing []string, env map[str
 // skill removed since the last run can't linger, then writes only the
 // Multica-bound skills. They keep their natural slug (no user skills share this
 // dir) and therefore take precedence over any same-named external skill.
-func writeHermesBoundSkills(hermesHome string, workspaceSkills []SkillContextForEnv, logger *slog.Logger, installed map[string]string) error {
+func writeHermesBoundSkills(hermesHome string, workspaceSkills []SkillContextForEnv, installed map[string]string) error {
 	skillsDir := filepath.Join(hermesHome, "skills")
 	if err := os.RemoveAll(skillsDir); err != nil {
 		return fmt.Errorf("clear hermes skills dir: %w", err)

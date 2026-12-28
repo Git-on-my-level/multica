@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { create } from "zustand";
-import { createStore, type StoreApi } from "zustand/vanilla";
+import type { StoreApi } from "zustand/vanilla";
 import { createJSONStorage, persist } from "zustand/middleware";
 import type { IssueStatus, IssuePriority, ProjectStatus, PropertyFilterValue } from "../../types";
 import { PROJECT_STATUS_ORDER } from "../../projects/config";
@@ -1002,15 +1002,6 @@ export function mergeViewStatePersisted<T extends IssueViewState>(
       merged.sortDirection,
     ),
   };
-}
-
-/** Factory: creates a vanilla StoreApi for use with React Context. */
-export function createIssueViewStore(persistKey: string): StoreApi<IssueViewState> {
-  const store = createStore<IssueViewState>()(
-    persist(viewStoreSlice, viewStorePersistOptions(persistKey))
-  );
-  registerForWorkspaceRehydration(() => store.persist.rehydrate());
-  return store;
 }
 
 /** Global singleton for the /issues page. */

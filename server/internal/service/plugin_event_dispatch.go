@@ -56,11 +56,10 @@ type PluginEventDispatcher struct {
 }
 
 type dispatchJob struct {
-	installation db.PluginInstallation
-	hook         plugincontract.Hook
-	eventType    string
-	issueID      pgtype.UUID
-	payload      any
+	workspaceID pgtype.UUID
+	eventType   string
+	issueID     pgtype.UUID
+	payload     any
 }
 
 func NewPluginEventDispatcher(service *PluginService) *PluginEventDispatcher {
@@ -160,9 +159,9 @@ func (d *PluginEventDispatcher) Dispatch(eventType, workspaceID string, payload 
 	// pays for neither.
 	select {
 	case d.queue <- dispatchJob{
-		installation: db.PluginInstallation{WorkspaceID: parsedWorkspace},
-		eventType:    eventType,
-		payload:      payload,
+		workspaceID: parsedWorkspace,
+		eventType:   eventType,
+		payload:     payload,
 	}:
 	default:
 		d.mu.Lock()
@@ -235,7 +234,7 @@ func (d *PluginEventDispatcher) run(job dispatchJob) {
 	// and finding it means parsing the payload.
 	job.issueID = issueIDFromPayload(job.payload)
 
-	installations, err := d.service.Queries.ListWorkspacePluginInstallations(ctx, job.installation.WorkspaceID)
+	installations, err := d.service.Queries.ListWorkspacePluginInstallations(ctx, job.workspaceID)
 	if err != nil {
 		slog.Warn("plugins: event dispatch could not list installations", "error", err)
 		return

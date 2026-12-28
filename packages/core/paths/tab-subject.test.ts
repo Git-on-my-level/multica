@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseTabSubject, tabSubjectKey, type TabSubject } from "./tab-subject";
+import { parseTabSubject, type TabSubject } from "./tab-subject";
 
 describe("parseTabSubject", () => {
   // Table-driven over every desktop workspace route, including collection vs
@@ -89,31 +89,5 @@ describe("parseTabSubject", () => {
       kind: "issue",
       id: "bug-1",
     });
-  });
-});
-
-describe("tabSubjectKey", () => {
-  it("is stable for the same subject and distinct across selections", () => {
-    expect(tabSubjectKey({ kind: "issue", id: "x" })).toBe("issue:x");
-    expect(tabSubjectKey({ kind: "chat", sessionId: null })).toBe("chat:");
-    expect(tabSubjectKey({ kind: "chat", sessionId: "s1" })).toBe("chat:s1");
-    expect(tabSubjectKey({ kind: "myAgents" })).not.toBe(
-      tabSubjectKey({ kind: "page", page: "myIssues" }),
-    );
-    expect(
-      tabSubjectKey({ kind: "actor", actorType: "member", id: "m1" }),
-    ).toBe("actor:member:m1");
-  });
-
-  it("distinguishes archived inbox and the attachment filename", () => {
-    expect(tabSubjectKey({ kind: "inbox", selectedKey: "k", view: "inbox" })).toBe(
-      "inbox:inbox:k",
-    );
-    expect(tabSubjectKey({ kind: "inbox", selectedKey: "k", view: "archived" })).toBe(
-      "inbox:archived:k",
-    );
-    expect(
-      tabSubjectKey({ kind: "attachment", id: "a1", filename: "x.pdf" }),
-    ).toBe("attachment:a1:x.pdf");
   });
 });

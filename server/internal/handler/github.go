@@ -387,13 +387,6 @@ func isGitHubRepositoryBrowseConfigured() bool {
 		strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY")) != ""
 }
 
-// signState produces an opaque token that binds a workspace ID to the
-// install flow so the setup callback can recover the workspace without
-// trusting query params alone. Format: "<workspaceID>.<nonce>.<sigHex>".
-func signState(workspaceID string) (string, error) {
-	return signGitHubState(workspaceID, false)
-}
-
 func signGitHubState(workspaceID string, desktop bool) (string, error) {
 	secret := githubWebhookSecret()
 	if secret == "" {
@@ -412,11 +405,6 @@ func signGitHubState(workspaceID string, desktop bool) (string, error) {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(payload))
 	return payload + "." + hex.EncodeToString(mac.Sum(nil)), nil
-}
-
-func verifyState(token string) (string, bool) {
-	workspaceID, _, ok := verifyGitHubState(token)
-	return workspaceID, ok
 }
 
 func verifyGitHubState(token string) (workspaceID, connectionID string, ok bool) {

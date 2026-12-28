@@ -172,7 +172,7 @@ func (h *History) ChannelOverview(ctx context.Context, chatSessionID pgtype.UUID
 		return channel.HistoryPage{}, err
 	}
 	raw = filterContextGeneration(raw, opts, start, end, t.botUserID, allowedBotMessages)
-	page := normalizePage(ctx, t.client, h.logger, raw, t.botUserID, limit, true)
+	page := normalizePage(ctx, t.client, h.logger, raw, t.botUserID, true)
 	page.NextCursor = nextCursor
 	page.ChannelType = string(TypeSlack)
 	return page, nil
@@ -246,7 +246,7 @@ func (h *History) Thread(ctx context.Context, chatSessionID pgtype.UUID, threadI
 		return channel.HistoryPage{}, err
 	}
 	raw = filterContextGeneration(raw, opts, start, end, t.botUserID, allowedBotMessages)
-	page := normalizePage(ctx, t.client, h.logger, raw, t.botUserID, limit, false)
+	page := normalizePage(ctx, t.client, h.logger, raw, t.botUserID, false)
 	page.NextCursor = nextCursor
 	page.ChannelType = string(TypeSlack)
 	page.ThreadID = ts
@@ -456,7 +456,7 @@ func historyTarget(b db.ChannelChatSessionBinding) (channelID, threadRoot string
 // computes the back-paging cursor. When overview is true, a message that heads a
 // thread (reply_count > 0) is tagged with its thread id + reply count so the
 // agent can drill in with `multica chat thread <id>`.
-func normalizePage(ctx context.Context, client historyClient, logger *slog.Logger, raw []slack.Message, botUserID string, limit int, overview bool) channel.HistoryPage {
+func normalizePage(ctx context.Context, client historyClient, logger *slog.Logger, raw []slack.Message, botUserID string, overview bool) channel.HistoryPage {
 	sort.SliceStable(raw, func(i, j int) bool { return slackTSLess(raw[i].Timestamp, raw[j].Timestamp) })
 
 	names := resolveUserNames(ctx, client, logger, raw, botUserID)

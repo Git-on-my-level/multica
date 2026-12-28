@@ -5,20 +5,29 @@ import { renderWithI18n } from "../../test/i18n";
 const state = vi.hoisted(() => ({ role: "member" as string, create: vi.fn() }));
 vi.mock("@multica/core/hooks", () => ({ useWorkspaceId: () => "ws-1" }));
 vi.mock("@multica/core/permissions", () => ({ useCurrentMember: () => ({ role: state.role }) }));
-vi.mock("@multica/core/quick-actions", () => ({ useCreateQuickAction: () => ({ mutateAsync: state.create }) }));
 vi.mock("../../autopilots/components/pickers/agent-picker", () => ({ AgentPicker: () => null }));
 import type { QuickAction } from "@multica/core/types";
-import { CreateQuickActionDialog, QuickActionDialog } from "./quick-action-dialog";
+import { QuickActionDialog } from "./quick-action-dialog";
 
 describe("shared quick action creation", () => {
-  beforeEach(() => { state.role = "member"; state.create.mockReset(); state.create.mockResolvedValue({}); });
+  beforeEach(() => { state.role = "member"; state.create.mockReset(); state.create.mockResolvedValue(undefined); });
+  function renderCreate(onClose = vi.fn()) {
+    return renderWithI18n(
+      <QuickActionDialog
+        open
+        action={null}
+        onOpenChange={(open) => { if (!open) onClose(); }}
+        onSubmit={state.create}
+      />,
+    );
+  }
   function fill() {
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Review" } });
     fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Review this issue" } });
   }
   it("lets a member create a private action and closes after success", async () => {
     const close = vi.fn();
-    renderWithI18n(<CreateQuickActionDialog onClose={close} />);
+    renderCreate(close);
     expect(screen.queryByRole("button", { name: /Team/ })).not.toBeInTheDocument();
     fill();
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -27,7 +36,7 @@ describe("shared quick action creation", () => {
   });
   it("allows an admin to choose a team action", async () => {
     state.role = "admin";
-    renderWithI18n(<CreateQuickActionDialog onClose={vi.fn()} />);
+    renderCreate();
     fill();
     fireEvent.click(screen.getByRole("button", { name: /Team/ }));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -36,7 +45,7 @@ describe("shared quick action creation", () => {
   it("preserves the draft after a failed creation", async () => {
     state.create.mockRejectedValue(new Error("Save failed"));
     const close = vi.fn();
-    renderWithI18n(<CreateQuickActionDialog onClose={close} />);
+    renderCreate(close);
     fill();
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
@@ -44,7 +53,7 @@ describe("shared quick action creation", () => {
     expect(screen.getByLabelText("Prompt")).toHaveValue("Review this issue");
   });
   it("blocks empty and template prompts before submission", () => {
-    renderWithI18n(<CreateQuickActionDialog onClose={vi.fn()} />);
+    renderCreate();
     const save = screen.getByRole("button", { name: "Save" });
     expect(save).toBeDisabled();
     fill();

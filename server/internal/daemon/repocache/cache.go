@@ -139,10 +139,6 @@ func runGitOutputWithTimeoutContext(parent context.Context, timeout time.Duratio
 	return out, err
 }
 
-func runGit(args ...string) error {
-	return runGitContext(context.Background(), args...)
-}
-
 func runGitContext(ctx context.Context, args ...string) error {
 	return runGitWithTimeoutContext(ctx, repoCacheGitTimeout, args...)
 }
@@ -162,12 +158,6 @@ func runGitWithTimeoutContext(parent context.Context, timeout time.Duration, arg
 // RepoInfo describes a repository to cache.
 type RepoInfo struct {
 	URL string
-}
-
-// CachedRepo describes a cached bare clone ready for worktree creation.
-type CachedRepo struct {
-	URL       string // remote URL
-	LocalPath string // absolute path to the bare clone
 }
 
 // Cache manages bare git clones for workspace repositories.
@@ -770,10 +760,6 @@ func gitFetchContext(ctx context.Context, barePath string) error {
 
 // runGitFetch is the raw `git fetch origin` wrapper. Callers should go through
 // gitFetch, which migrates legacy caches first.
-func runGitFetch(barePath string) error {
-	return runGitFetchContext(context.Background(), barePath)
-}
-
 func runGitFetchContext(ctx context.Context, barePath string) error {
 	if out, err := runGitCombinedOutputContext(ctx, "-C", barePath, "fetch", "origin"); err != nil {
 		return fmt.Errorf("git fetch: %s: %w", strings.TrimSpace(string(out)), err)
@@ -788,10 +774,6 @@ func runGitFetchContext(ctx context.Context, barePath string) error {
 // the refspec, performs a backfill fetch to populate refs/remotes/origin/*,
 // and runs `git remote set-head origin --auto` so getRemoteDefaultBranch can
 // resolve the remote's default branch.
-func ensureRemoteTrackingLayout(barePath string) error {
-	return ensureRemoteTrackingLayoutContext(context.Background(), barePath)
-}
-
 func ensureRemoteTrackingLayoutContext(ctx context.Context, barePath string) error {
 	cur, err := readFetchRefspecContext(ctx, barePath)
 	if err != nil {
@@ -818,10 +800,6 @@ func ensureRemoteTrackingLayoutContext(ctx context.Context, barePath string) err
 // readFetchRefspec returns the current remote.origin.fetch config value, or
 // the empty string if it's not set. Distinguishes "missing" (exit 1) from
 // real git errors.
-func readFetchRefspec(barePath string) (string, error) {
-	return readFetchRefspecContext(context.Background(), barePath)
-}
-
 func readFetchRefspecContext(ctx context.Context, barePath string) (string, error) {
 	out, err := runGitOutputContext(ctx, "-C", barePath, "config", "--get", "remote.origin.fetch")
 	if err != nil {
@@ -831,10 +809,6 @@ func readFetchRefspecContext(ctx context.Context, barePath string) (string, erro
 		return "", fmt.Errorf("read remote.origin.fetch: %w", err)
 	}
 	return strings.TrimSpace(string(out)), nil
-}
-
-func setFetchRefspec(barePath, refspec string) error {
-	return setFetchRefspecContext(context.Background(), barePath, refspec)
 }
 
 func setFetchRefspecContext(ctx context.Context, barePath, refspec string) error {
@@ -1340,10 +1314,6 @@ func localCloneArgs(goos, barePath, checkoutPath string) []string {
 // createIsolatedCheckout seeds a new isolated checkout from the cache. A
 // non-empty carryBranch names a cache branch to import as a local branch of
 // the same name — the branch of the linked worktree this checkout replaces.
-func createIsolatedCheckout(barePath, repoURL, checkoutPath, branchName, baseRef, baseCommit, carryBranch string) (_ string, retErr error) {
-	return createIsolatedCheckoutContext(context.Background(), barePath, repoURL, checkoutPath, branchName, baseRef, baseCommit, carryBranch)
-}
-
 func createIsolatedCheckoutContext(ctx context.Context, barePath, repoURL, checkoutPath, branchName, baseRef, baseCommit, carryBranch string) (_ string, retErr error) {
 	if out, err := runGitCombinedOutputContext(
 		ctx,
@@ -1431,10 +1401,6 @@ func resolveCommitContext(ctx context.Context, repoPath, ref string) (string, er
 	return commit, nil
 }
 
-func isIsolatedCheckout(path string) bool {
-	return isIsolatedCheckoutContext(context.Background(), path)
-}
-
 func isIsolatedCheckoutContext(ctx context.Context, path string) bool {
 	info, err := os.Stat(filepath.Join(path, ".git"))
 	if err != nil || !info.IsDir() {
@@ -1451,10 +1417,6 @@ const partialCloneFilter = "blob:none"
 
 // isPartialClone reports whether a repository was created as a partial clone,
 // i.e. whether git will lazily fetch missing objects from its promisor remote.
-func isPartialClone(repoPath string) bool {
-	return isPartialCloneContext(context.Background(), repoPath)
-}
-
 func isPartialCloneContext(ctx context.Context, repoPath string) bool {
 	out, err := runGitOutputWithTimeoutContext(ctx, 30*time.Second, "-C", repoPath, "config", "--get", "remote.origin.promisor")
 	if err != nil {
@@ -1928,10 +1890,6 @@ func updateExistingWorktreeContext(ctx context.Context, worktreePath, branchName
 //
 // Returns "" only when none of the above resolve — which the caller treats
 // as a hard error with a clear "cache has no usable refs" message.
-func getRemoteDefaultBranch(barePath string) string {
-	return getRemoteDefaultBranchContext(context.Background(), barePath)
-}
-
 func getRemoteDefaultBranchContext(ctx context.Context, barePath string) string {
 	// 1) Primary: refs/remotes/origin/HEAD set by `git remote set-head
 	//    origin --auto` during ensureRemoteTrackingLayout. Verify the
@@ -2009,10 +1967,6 @@ func getRemoteDefaultBranchContext(ctx context.Context, barePath string) string 
 // that haven't successfully populated refs/remotes/origin/* yet. Healthy
 // modern caches should never reach this path because origin/* resolution
 // succeeds first.
-func bareHeadBranch(barePath string) string {
-	return bareHeadBranchContext(context.Background(), barePath)
-}
-
 func bareHeadBranchContext(ctx context.Context, barePath string) string {
 	out, err := runGitOutputContext(ctx, "-C", barePath, "symbolic-ref", "HEAD")
 	if err != nil {

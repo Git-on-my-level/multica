@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -83,7 +84,7 @@ func attachRepo(d *Daemon, workspaceID, repoURL string) {
 
 func runRepoGC(d *Daemon) *gcStats {
 	stats := &gcStats{byPattern: map[string]int{}}
-	d.pruneRepoWorktrees(d.cfg.WorkspacesRoot, stats)
+	d.pruneRepoWorktreesContext(context.Background(), d.cfg.WorkspacesRoot, stats)
 	return stats
 }
 
@@ -274,9 +275,9 @@ func TestLinkedWorktreeCount(t *testing.T) {
 	d := newGCTestDaemon(t, http.NewServeMux())
 	barePath := newEvictTestRepo(t, d, "11111111-1111-1111-1111-111111111111", testRepoURL)
 
-	count, err := linkedWorktreeCount(barePath)
+	count, err := linkedWorktreeCountContext(context.Background(), barePath)
 	if err != nil {
-		t.Fatalf("linkedWorktreeCount: %v", err)
+		t.Fatalf("linkedWorktreeCountContext: %v", err)
 	}
 	if count != 0 {
 		t.Fatalf("bare repo with no checkouts = %d, want 0 (its own block is marked bare)", count)
@@ -287,9 +288,9 @@ func TestLinkedWorktreeCount(t *testing.T) {
 	runGitForGC(t, "", "-C", barePath, "worktree", "add", "-b", "agent/a/1", first, "HEAD")
 	runGitForGC(t, "", "-C", barePath, "worktree", "add", "-b", "agent/b/2", second, "HEAD")
 
-	count, err = linkedWorktreeCount(barePath)
+	count, err = linkedWorktreeCountContext(context.Background(), barePath)
 	if err != nil {
-		t.Fatalf("linkedWorktreeCount: %v", err)
+		t.Fatalf("linkedWorktreeCountContext: %v", err)
 	}
 	if count != 2 {
 		t.Errorf("linked worktrees = %d, want 2", count)

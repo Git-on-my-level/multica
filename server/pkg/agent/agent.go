@@ -79,6 +79,10 @@ type ExecOptions struct {
 	// protocol transport, including Codex app-server and Claude SDK hooks;
 	// zero uses the provider default rather than disabling the bound.
 	HandshakeTimeout time.Duration
+	// InitializeHandshakeTimeout optionally gives Codex's cold initialize RPC a
+	// separate budget. Zero uses the Codex default, or HandshakeTimeout when a
+	// caller explicitly sets that legacy global override.
+	InitializeHandshakeTimeout time.Duration
 	// TurnInterruptTimeout bounds how long the Codex backend waits for the
 	// app-server to acknowledge turn/interrupt and emit turn/completed after a
 	// task is cancelled. Zero uses the provider default. A positive override is
@@ -86,13 +90,13 @@ type ExecOptions struct {
 	// longer execution or handshake budgets.
 	TurnInterruptTimeout time.Duration
 	// ThreadHandshakeTimeout optionally gives Codex's heavier thread/start and
-	// thread/resume RPCs a wider budget than initialize and turn/start. Zero
+	// thread/resume RPCs a dedicated budget alongside initialize and turn/start. Zero
 	// preserves the legacy behavior for callers that explicitly set
 	// HandshakeTimeout; when both are zero Codex uses separate built-in defaults.
 	ThreadHandshakeTimeout time.Duration
 	ResumeSessionID        string // if non-empty, resume a previous agent session
-	RequireSameSession  bool // Never create a new conversation for a pinned retry.
-	RequireCursorResume bool // Cursor recovery must use ResumeSessionID without CLI overrides.
+	RequireSameSession     bool   // Never create a new conversation for a pinned retry.
+	RequireCursorResume    bool   // Cursor recovery must use ResumeSessionID without CLI overrides.
 	// RelocatePiSessionCwd retargets a managed native Pi transcript to the
 	// prepared local worktree before resuming. Other runtimes ignore it.
 	RelocatePiSessionCwd bool

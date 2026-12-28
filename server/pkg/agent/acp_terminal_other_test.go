@@ -133,6 +133,59 @@ func TestACPManagedTerminalReleaseTerminatesProcessTreeAfterParentExit(t *testin
 	}
 }
 
+func TestACPManagedTerminalContextCancelReleasesProcessTree(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	c := &hermesClient{
+		terminalCtx: ctx,
+		terminalCwd: t.TempDir(),
+		terminalEnv: os.Environ(),
+		terminals:   make(map[string]*acpTerminal),
+	}
+	params, err := json.Marshal(map[string]any{
+		"sessionId": "s",
+		"command":   "/bin/sh",
+		"args": []string{"-c", fmt.Sprintf(
+			"sleep 30 >/dev/null 2>&1 & child=$!; echo $child > %q",
+			pidFile,
+		)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := c.acpTerminalCreate(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created["terminalId"].(string)
+	childPID := waitForACPChildPID(t, pidFile, 2*time.Second)
+	defer func() { _ = syscall.Kill(childPID, syscall.SIGKILL) }()
+
+	request := json.RawMessage(`{"sessionId":"s","terminalId":"` + id + `"}`)
+	if _, err := c.acpTerminalResponse("terminal/wait_for_exit", request); err != nil {
+		t.Fatal(err)
+	}
+	if !processExists(childPID) {
+		t.Fatalf("background child process %d exited before context cancel", childPID)
+	}
+
+	cancel()
+	deadline := time.Now().Add(3 * time.Second)
+	for (processExists(childPID) || func() bool { _, ok := c.acpTerminalFor(id); return ok }()) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if processExists(childPID) {
+		t.Fatalf("background child process %d survived terminal context cancellation", childPID)
+	}
+	if _, ok := c.acpTerminalFor(id); ok {
+		t.Fatalf("terminal %q remained registered after context cancellation", id)
+	}
+}
+
 func waitForACPChildPID(t *testing.T, path string, timeout time.Duration) int {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

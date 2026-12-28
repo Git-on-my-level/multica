@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   githubLatestDownloadBase,
   githubRepoFromAppUpdateYaml,
-  githubReleasesLatestPageUrl,
   normalizeDesktopGithubRepo,
   resolveGithubRepo,
 } from "./github-release-base";
@@ -65,19 +64,6 @@ describe("githubLatestDownloadBase", () => {
     process.env.MULTICA_GITHUB_REPO = "acme/multica";
     expect(githubLatestDownloadBase()).toBe(
       "https://github.com/acme/multica/releases/latest/download",
-    );
-  });
-});
-
-describe("githubReleasesLatestPageUrl", () => {
-  afterEach(() => {
-    delete process.env.MULTICA_GITHUB_REPO;
-  });
-
-  it("points at the latest release page for the resolved repo", () => {
-    process.env.MULTICA_GITHUB_REPO = "acme/multica";
-    expect(githubReleasesLatestPageUrl()).toBe(
-      "https://github.com/acme/multica/releases/latest",
     );
   });
 });

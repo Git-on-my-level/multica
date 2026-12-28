@@ -255,8 +255,8 @@ func TestEventDispatchTreatsMissingFlagsAsDisabled(t *testing.T) {
 	dispatcher := NewPluginEventDispatcher(service)
 	t.Cleanup(dispatcher.Close)
 	dispatcher.runGuarded(dispatchJob{
-		installation: db.PluginInstallation{WorkspaceID: testInstallationID(t)},
-		eventType:    plugincontract.EventIssueCreated,
+		workspaceID: testInstallationID(t),
+		eventType:   plugincontract.EventIssueCreated,
 	})
 
 	select {

@@ -3291,7 +3291,7 @@ func TestResolveCodexHandshakeTimeouts(t *testing.T) {
 		wantThread time.Duration
 	}{
 		{
-			name:       "cold initialize and thread setup both get 60 seconds",
+			name:       "turn and thread setup defaults stay independent",
 			wantBase:   60 * time.Second,
 			wantThread: 60 * time.Second,
 		},
@@ -3321,17 +3321,40 @@ func TestResolveCodexHandshakeTimeouts(t *testing.T) {
 	}
 }
 
+func TestResolveCodexInitializeHandshakeTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts ExecOptions
+		want time.Duration
+	}{
+		{name: "built-in cold budget", want: 2 * time.Minute},
+		{name: "legacy global override including its default", opts: ExecOptions{HandshakeTimeout: 60 * time.Second}, want: 60 * time.Second},
+		{name: "dedicated initialize override", opts: ExecOptions{HandshakeTimeout: 10 * time.Second, InitializeHandshakeTimeout: 90 * time.Second}, want: 90 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, _ := resolveCodexHandshakeTimeouts(tc.opts)
+			if got := resolveCodexInitializeHandshakeTimeout(tc.opts, base); got != tc.want {
+				t.Fatalf("initialize timeout = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCodexHandshakeTimeoutFor(t *testing.T) {
 	c := &codexClient{
-		handshakeTimeout:       30 * time.Second,
-		threadHandshakeTimeout: 60 * time.Second,
+		handshakeTimeout:           30 * time.Second,
+		initializeHandshakeTimeout: 2 * time.Minute,
+		threadHandshakeTimeout:     60 * time.Second,
 	}
 	for _, method := range []string{"thread/start", "thread/resume"} {
 		if got := c.handshakeTimeoutFor(method); got != 60*time.Second {
 			t.Fatalf("handshakeTimeoutFor(%q) = %s, want 60s", method, got)
 		}
 	}
-	for _, method := range []string{"initialize", "thread/name/set", "turn/start"} {
+	if got := c.handshakeTimeoutFor("initialize"); got != 2*time.Minute {
+		t.Fatalf("initialize timeout = %s, want 2m", got)
+	}
+	for _, method := range []string{"thread/name/set", "turn/start"} {
 		if got := c.handshakeTimeoutFor(method); got != 30*time.Second {
 			t.Fatalf("handshakeTimeoutFor(%q) = %s, want 30s", method, got)
 		}
@@ -3341,6 +3364,10 @@ func TestCodexHandshakeTimeoutFor(t *testing.T) {
 		if got := c.handshakeTimeoutFor(method); got != 30*time.Second {
 			t.Fatalf("zero thread timeout handshakeTimeoutFor(%q) = %s, want base 30s fallback", method, got)
 		}
+	}
+	c.initializeHandshakeTimeout = 0
+	if got := c.handshakeTimeoutFor("initialize"); got != 30*time.Second {
+		t.Fatalf("zero initialize timeout = %s, want base 30s fallback", got)
 	}
 }
 

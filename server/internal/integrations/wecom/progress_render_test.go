@@ -48,7 +48,7 @@ func toolUse(tool string, input map[string]any) protocol.TaskMessagePayload {
 // lineFor renders one task message the way the bubble would.
 func lineFor(t *testing.T, msg protocol.TaskMessagePayload, loc Locale) string {
 	t.Helper()
-	step, ok := stepFromTaskMessage(msg)
+	step, ok := stepFromMessage(taskMessageFields(msg))
 	if !ok {
 		t.Fatalf("%s/%s produced no step at all", msg.Type, msg.Tool)
 	}
@@ -114,7 +114,7 @@ func TestOnlyTheRunsOwnWorkRefreshesTheBubble(t *testing.T) {
 		{Type: "text", Content: "here is the answer"},
 		{Type: "", Content: "x"},
 	} {
-		if _, ok := stepFromTaskMessage(msg); ok {
+		if _, ok := stepFromMessage(taskMessageFields(msg)); ok {
 			t.Errorf("%q produced a progress step; it should not refresh the bubble", msg.Type)
 		}
 	}
@@ -123,7 +123,7 @@ func TestOnlyTheRunsOwnWorkRefreshesTheBubble(t *testing.T) {
 		{Type: "error", Content: "boom"},
 		{Type: "thinking", Content: "hmm"},
 	} {
-		if _, ok := stepFromTaskMessage(msg); !ok {
+		if _, ok := stepFromMessage(taskMessageFields(msg)); !ok {
 			t.Errorf("%q produced no step; it is part of watching the run work", msg.Type)
 		}
 	}
@@ -141,7 +141,7 @@ func TestPayloadSurvivesASerializationRoundTrip(t *testing.T) {
 		"tool":  "Read",
 		"input": map[string]any{"file_path": "/x/y/config.go"},
 	}
-	step, ok := stepFromTaskMessage(raw)
+	step, ok := stepFromMessage(taskMessageFields(raw))
 	if !ok {
 		t.Fatal("the map form produced no step")
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,14 +19,20 @@ import (
 func (h *Handler) cleanupInactiveQoder(ctx context.Context) {
 	rows, err := h.DB.Query(ctx, `SELECT c.workspace_id::text FROM cloud_agent_connection c WHERE c.provider='qoder_cloud' AND c.journal_encrypted<>'' AND (NOT c.enabled OR NOT EXISTS(SELECT 1 FROM member m WHERE m.workspace_id=c.workspace_id AND m.user_id=c.owner_id AND m.role IN ('owner','admin')))`)
 	if err != nil {
+		slog.WarnContext(ctx, "qoder cleanup: list inactive journals failed", "error", err)
 		return
 	}
 	var workspaces []string
 	for rows.Next() {
 		var ws string
-		if rows.Scan(&ws) == nil {
-			workspaces = append(workspaces, ws)
+		if scanErr := rows.Scan(&ws); scanErr != nil {
+			slog.WarnContext(ctx, "qoder cleanup: scan workspace id failed", "error", scanErr)
+			continue
 		}
+		workspaces = append(workspaces, ws)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		slog.WarnContext(ctx, "qoder cleanup: iterate inactive journals failed", "error", rowsErr)
 	}
 	rows.Close()
 	for _, ws := range workspaces {

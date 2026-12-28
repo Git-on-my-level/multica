@@ -3,13 +3,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
-
-	"log/slog"
 )
 
 func TestNewReturnsOmpBackend(t *testing.T) {
@@ -364,5 +365,55 @@ func TestParseACPModelConfigOptions(t *testing.T) {
 	// one (that's the other ACP agents' shape, handled by parseACPSessionNewModels).
 	if got := parseACPConfigOptionModels(json.RawMessage(`{"models":{"availableModels":[{"modelId":"x"}]}}`)); got != nil {
 		t.Errorf("expected nil for models-block-only payload, got %+v", got)
+	}
+}
+
+func TestOmpExecuteSurfacesStdoutScannerOverflow(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fixture")
+	}
+
+	script := fmt.Sprintf(`#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"ses_overflow"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      dd if=/dev/zero bs=1048576 count=%d 2>/dev/null | tr '\000' x
+      printf '\n'
+      exit 0
+      ;;
+  esac
+done
+`, agentStreamMaxLineBytes/(1024*1024)+1)
+
+	fakePath := filepath.Join(t.TempDir(), "omp")
+	writeTestExecutable(t, fakePath, []byte(script))
+
+	backend, err := New("omp", Config{ExecutablePath: fakePath, Logger: slog.Default()})
+	if err != nil {
+		t.Fatalf("new omp backend: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	session, err := backend.Execute(ctx, "trigger overflow", ExecOptions{Timeout: 20 * time.Second})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	for range session.Messages {
+	}
+	res := <-session.Result
+	if res.Status != "failed" {
+		t.Fatalf("status = %q, want failed (error=%q)", res.Status, res.Error)
+	}
+	if !strings.Contains(res.Error, "omp stdout scan failed") {
+		t.Fatalf("error = %q, want omp stdout scan failed", res.Error)
 	}
 }

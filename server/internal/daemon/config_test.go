@@ -656,7 +656,10 @@ func TestLoadConfig_CodexHandshakeTimeout(t *testing.T) {
 		t.Fatalf("LoadConfig with default: %v", err)
 	}
 	if cfg.CodexHandshakeTimeout != 60*time.Second {
-		t.Fatalf("CodexHandshakeTimeout = %s, want cold-start default 60s", cfg.CodexHandshakeTimeout)
+		t.Fatalf("CodexHandshakeTimeout = %s, want turn-start default 60s", cfg.CodexHandshakeTimeout)
+	}
+	if cfg.CodexInitializeHandshakeTimeout != 2*time.Minute {
+		t.Fatalf("CodexInitializeHandshakeTimeout = %s, want cold-start default 2m", cfg.CodexInitializeHandshakeTimeout)
 	}
 	if cfg.CodexThreadHandshakeTimeout != 60*time.Second {
 		t.Fatalf("CodexThreadHandshakeTimeout = %s, want default 60s", cfg.CodexThreadHandshakeTimeout)
@@ -674,6 +677,9 @@ func TestLoadConfig_CodexHandshakeTimeout(t *testing.T) {
 	if cfg.CodexHandshakeTimeout != 47*time.Second {
 		t.Fatalf("CodexHandshakeTimeout = %s, want 47s from env", cfg.CodexHandshakeTimeout)
 	}
+	if cfg.CodexInitializeHandshakeTimeout != 47*time.Second {
+		t.Fatalf("CodexInitializeHandshakeTimeout = %s, want legacy 47s env override", cfg.CodexInitializeHandshakeTimeout)
+	}
 	if cfg.CodexThreadHandshakeTimeout != 47*time.Second {
 		t.Fatalf("CodexThreadHandshakeTimeout = %s, want legacy 47s env override", cfg.CodexThreadHandshakeTimeout)
 	}
@@ -688,6 +694,9 @@ func TestLoadConfig_CodexHandshakeTimeout(t *testing.T) {
 	}
 	if cfg.CodexHandshakeTimeout != 24*time.Hour {
 		t.Fatalf("CodexHandshakeTimeout = %s, want 24h from 1d env", cfg.CodexHandshakeTimeout)
+	}
+	if cfg.CodexInitializeHandshakeTimeout != 24*time.Hour {
+		t.Fatalf("CodexInitializeHandshakeTimeout = %s, want legacy 24h env override", cfg.CodexInitializeHandshakeTimeout)
 	}
 	if cfg.CodexThreadHandshakeTimeout != 24*time.Hour {
 		t.Fatalf("CodexThreadHandshakeTimeout = %s, want legacy 24h env override", cfg.CodexThreadHandshakeTimeout)
@@ -704,6 +713,9 @@ func TestLoadConfig_CodexHandshakeTimeout(t *testing.T) {
 	if cfg.CodexHandshakeTimeout != DefaultCodexHandshakeTimeout {
 		t.Fatalf("CodexHandshakeTimeout = %s, want default %s for zero env", cfg.CodexHandshakeTimeout, DefaultCodexHandshakeTimeout)
 	}
+	if cfg.CodexInitializeHandshakeTimeout != DefaultCodexInitializeHandshakeTimeout {
+		t.Fatalf("CodexInitializeHandshakeTimeout = %s, want default %s for zero env", cfg.CodexInitializeHandshakeTimeout, DefaultCodexInitializeHandshakeTimeout)
+	}
 	if cfg.CodexThreadHandshakeTimeout != DefaultCodexThreadHandshakeTimeout {
 		t.Fatalf("CodexThreadHandshakeTimeout = %s, want default %s for zero env", cfg.CodexThreadHandshakeTimeout, DefaultCodexThreadHandshakeTimeout)
 	}
@@ -718,6 +730,9 @@ func TestLoadConfig_CodexHandshakeTimeout(t *testing.T) {
 	}
 	if cfg.CodexHandshakeTimeout != 12*time.Second {
 		t.Fatalf("CodexHandshakeTimeout = %s, want 12s from override", cfg.CodexHandshakeTimeout)
+	}
+	if cfg.CodexInitializeHandshakeTimeout != 12*time.Second {
+		t.Fatalf("CodexInitializeHandshakeTimeout = %s, want legacy 12s override", cfg.CodexInitializeHandshakeTimeout)
 	}
 	if cfg.CodexThreadHandshakeTimeout != 12*time.Second {
 		t.Fatalf("CodexThreadHandshakeTimeout = %s, want legacy 12s override", cfg.CodexThreadHandshakeTimeout)
@@ -1002,8 +1017,11 @@ func TestLoadConfig_OpenCodeIdleWatchdog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig with default: %v", err)
 	}
-	if cfg.OpenCodeIdleWatchdog != DefaultOpenCodeIdleWatchdog {
-		t.Fatalf("OpenCodeIdleWatchdog = %s, want default %s", cfg.OpenCodeIdleWatchdog, DefaultOpenCodeIdleWatchdog)
+	if cfg.OpenCodeIdleWatchdog != 0 {
+		t.Fatalf("OpenCodeIdleWatchdog = %s, want zero so the generic idle watchdog remains effective", cfg.OpenCodeIdleWatchdog)
+	}
+	if cfg.CodeArtsIdleWatchdog != 10*time.Minute {
+		t.Fatalf("CodeArtsIdleWatchdog = %s, want its historical 10m default", cfg.CodeArtsIdleWatchdog)
 	}
 
 	t.Setenv("MULTICA_OPENCODE_IDLE_WATCHDOG", "7m")
@@ -1016,6 +1034,9 @@ func TestLoadConfig_OpenCodeIdleWatchdog(t *testing.T) {
 	}
 	if cfg.OpenCodeIdleWatchdog != 7*time.Minute {
 		t.Fatalf("OpenCodeIdleWatchdog = %s, want 7m from env", cfg.OpenCodeIdleWatchdog)
+	}
+	if cfg.CodeArtsIdleWatchdog != 7*time.Minute {
+		t.Fatalf("CodeArtsIdleWatchdog = %s, want 7m from env", cfg.CodeArtsIdleWatchdog)
 	}
 
 	// Zero disables the OpenCode-specific override while leaving the generic
@@ -1030,6 +1051,34 @@ func TestLoadConfig_OpenCodeIdleWatchdog(t *testing.T) {
 	}
 	if cfg.OpenCodeIdleWatchdog != 0 {
 		t.Fatalf("OpenCodeIdleWatchdog = %s, want zero from env", cfg.OpenCodeIdleWatchdog)
+	}
+	if cfg.CodeArtsIdleWatchdog != 0 {
+		t.Fatalf("CodeArtsIdleWatchdog = %s, want zero from env", cfg.CodeArtsIdleWatchdog)
+	}
+}
+
+func TestIdleWatchdogTimeoutForProvider(t *testing.T) {
+	cfg := Config{
+		OpenCodeIdleWatchdog: 0,
+		CodeArtsIdleWatchdog: 10 * time.Minute,
+	}
+	if got := idleWatchdogTimeoutForProvider(cfg, "opencode"); got != 0 {
+		t.Fatalf("OpenCode idle override = %s, want generic fallback", got)
+	}
+	if got := idleWatchdogTimeoutForProvider(cfg, "codearts"); got != 10*time.Minute {
+		t.Fatalf("CodeArts idle override = %s, want 10m", got)
+	}
+	if got := idleWatchdogTimeoutForProvider(cfg, "codex"); got != 0 {
+		t.Fatalf("Codex idle override = %s, want generic fallback", got)
+	}
+
+	cfg.OpenCodeIdleWatchdog = 7 * time.Minute
+	cfg.CodeArtsIdleWatchdog = 7 * time.Minute
+	if got := idleWatchdogTimeoutForProvider(cfg, "opencode"); got != 7*time.Minute {
+		t.Fatalf("OpenCode idle override = %s, want shared 7m override", got)
+	}
+	if got := idleWatchdogTimeoutForProvider(cfg, "codearts"); got != 7*time.Minute {
+		t.Fatalf("CodeArts idle override = %s, want shared 7m override", got)
 	}
 }
 

@@ -585,6 +585,7 @@ func (m *Manager) persistLocked(e *entry) {
 		return
 	}
 	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		m.logger.Warn("persist environment state failed", "id", e.rec.ID, "error", err)
 	}
 }

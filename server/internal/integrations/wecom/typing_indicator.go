@@ -40,7 +40,6 @@ import (
 // its round's own pack — but a deployment that configures no second language
 // produces exactly these words, so they are what those tests pin.
 var (
-	streamCopyNoReply    = copyFor(DefaultLocale).StreamNoReply
 	streamCopyNotStarted = copyFor(DefaultLocale).StreamNotStarted
 	streamCopyFailed     = copyFor(DefaultLocale).StreamFailed
 	streamCopyCancelled  = copyFor(DefaultLocale).StreamCancelled

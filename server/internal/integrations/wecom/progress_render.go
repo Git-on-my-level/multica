@@ -286,12 +286,6 @@ var progressKindByTool = map[string]progressKind{
 // Rejecting those two here is what keeps this subscriber cheap — together they
 // are most of the event's volume and neither reaches the database lookup
 // behind this function.
-func stepFromTaskMessage(payload any) (progressStep, bool) {
-	return stepFromMessage(taskMessageFields(payload))
-}
-
-// stepFromMessage is stepFromTaskMessage for a message already read, off an
-// event or off its task_message row.
 func stepFromMessage(msg taskMessage) (progressStep, bool) {
 	switch msg.msgType {
 	case "tool_use":

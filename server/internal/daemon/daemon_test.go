@@ -1392,24 +1392,6 @@ func TestBuildPromptCommentTriggeredNoContent(t *testing.T) {
 	}
 }
 
-func TestIsWorkspaceNotFoundError(t *testing.T) {
-	t.Parallel()
-
-	err := &requestError{
-		Method:     http.MethodPost,
-		Path:       "/api/daemon/register",
-		StatusCode: http.StatusNotFound,
-		Body:       `{"error":"workspace not found"}`,
-	}
-	if !isWorkspaceNotFoundError(err) {
-		t.Fatal("expected workspace not found error to be recognized")
-	}
-
-	if isWorkspaceNotFoundError(&requestError{StatusCode: http.StatusInternalServerError, Body: `{"error":"workspace not found"}`}) {
-		t.Fatal("did not expect 500 to be treated as workspace not found")
-	}
-}
-
 func TestIsTaskNotFoundError(t *testing.T) {
 	t.Parallel()
 
@@ -7133,5 +7115,31 @@ func TestHermesProfileChainCoversLaunchPrefix(t *testing.T) {
 	}
 	if strings.Join(strippedCustom, "\x00") != "--yolo" {
 		t.Errorf("custom = %v, want only the selector's value removed", strippedCustom)
+	}
+}
+
+func TestDaemonRunCancelsDerivedContextOnEarlyFailure(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("MULTICA_TASK_CONFIG_ROOT", "")
+
+	d := New(Config{
+		ServerBaseURL:  "http://127.0.0.1:1",
+		WorkspacesRoot: t.TempDir(),
+		DaemonID:       "daemon-early-fail",
+		DeviceName:     "test-host",
+		HealthPort:     0,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	err := d.Run(context.Background())
+	if err == nil {
+		t.Fatal("expected Run to fail without CLI auth token")
+	}
+	if d.rootCtx == nil {
+		t.Fatal("expected rootCtx to be initialized")
+	}
+	if !errors.Is(d.rootCtx.Err(), context.Canceled) {
+		t.Fatalf("rootCtx.Err() = %v, want context.Canceled after early Run failure", d.rootCtx.Err())
 	}
 }

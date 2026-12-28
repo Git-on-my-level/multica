@@ -1245,21 +1245,6 @@ func taskFailureReason(task db.AgentTaskQueue) string {
 	return "agent_error"
 }
 
-func taskErrorType(reason string) string {
-	switch reason {
-	case "runtime_offline", "runtime_recovery":
-		return "runtime"
-	case "timeout", "codex_semantic_inactivity":
-		return "timeout"
-	case "iteration_limit", "agent_fallback_message":
-		return "agent_output"
-	case "cancelled", "user_cancelled":
-		return "cancelled"
-	default:
-		return "agent_error"
-	}
-}
-
 // EnqueueTaskForIssue creates a queued task for an agent-assigned issue.
 // No context snapshot is stored — the agent fetches all data it needs at
 // runtime via the multica CLI.
@@ -3961,7 +3946,7 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 		agent, err := qtx.GetAgentForClaimUpdate(ctx, agentID)
 		getAgentMs = time.Since(t0).Milliseconds()
 		if err != nil {
-			outcome = "error_get_agent"
+			outcome = claimOutcomeErrorGetAgent
 			if errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("agent not found: %w", err)
 			}
@@ -3976,7 +3961,7 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 			claimRuntimeID = agent.RuntimeID
 		}
 		if !claimRuntimeID.Valid {
-			outcome = "no_runtime"
+			outcome = claimOutcomeNoRuntime
 			return nil
 		}
 		// A daemon may still hold a stale candidate after the agent is rebound.
@@ -3989,11 +3974,11 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 		if runtimeID.Valid {
 			if agent.RuntimeID.Valid {
 				if agent.RuntimeID != runtimeID {
-					outcome = "runtime_mismatch"
+					outcome = claimOutcomeRuntimeMismatch
 					return nil
 				}
 			} else if !HasRuntimeSelector(agent.RuntimeSelector) {
-				outcome = "no_runtime"
+				outcome = claimOutcomeNoRuntime
 				return nil
 			}
 		}
@@ -4002,12 +3987,12 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 		running, err := qtx.CountRunningTasks(ctx, agentID)
 		countRunningMs = time.Since(t0).Milliseconds()
 		if err != nil {
-			outcome = "error_count_running"
+			outcome = claimOutcomeErrorCountRunning
 			return fmt.Errorf("count running tasks: %w", err)
 		}
 		if running >= int64(agent.MaxConcurrentTasks) {
 			decisionDetail = claimDecisionDetail{running: running, maxConcurrent: int64(agent.MaxConcurrentTasks)}
-			outcome = "no_capacity"
+			outcome = claimOutcomeNoCapacity
 			return nil
 		}
 
@@ -4075,7 +4060,7 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 				}
 				return nil
 			}
-			outcome = "error_claim"
+			outcome = claimOutcomeErrorClaim
 			return fmt.Errorf("claim task: %w", err)
 		}
 
@@ -4109,7 +4094,7 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 				TaskID:       task.ID,
 			}); err != nil {
 				reanchorMs = time.Since(t0).Milliseconds()
-				outcome = "error_reanchor_chat_input"
+				outcome = claimOutcomeErrorReanchorChatInput
 				return fmt.Errorf("reanchor claimed direct chat input: %w", err)
 			}
 			reanchorMs = time.Since(t0).Milliseconds()
@@ -4121,7 +4106,7 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 	})
 	if err != nil {
 		if outcome == "unknown" {
-			outcome = "error_transaction"
+			outcome = claimOutcomeErrorTransaction
 		}
 		return nil, err
 	}
@@ -7606,7 +7591,14 @@ func (s *TaskService) handleFailedTasks(ctx context.Context, tasks []db.AgentTas
 		// flapping todo → in_progress within a tick.
 		retryPending, settled := chatRetries[t.ID]
 		if !settled {
-			child, _ := s.MaybeRetryFailedTask(ctx, t)
+			child, retryErr := s.MaybeRetryFailedTask(ctx, t)
+			if retryErr != nil {
+				slog.Warn("handle failed tasks: auto-retry failed",
+					"task_id", util.UUIDToString(t.ID),
+					"failure_reason", t.FailureReason.String,
+					"error", retryErr,
+				)
+			}
 			retryPending = child != nil
 		}
 		if retryPending {

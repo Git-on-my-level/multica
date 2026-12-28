@@ -1440,7 +1440,7 @@ func decodePropertiesBag(t *testing.T, w *httptest.ResponseRecorder) map[string]
 
 func TestParseActorRefUnit(t *testing.T) {
 	memberID := uuid.NewString()
-	ref, err := parseActorRef("member:" + memberID)
+	ref, err := issueproperty.ParseActorRef("member:" + memberID)
 	if err != nil {
 		t.Fatalf("member reference rejected: %v", err)
 	}
@@ -1462,7 +1462,7 @@ func TestParseActorRefUnit(t *testing.T) {
 		"urn:uuid:" + canonical,
 		strings.ReplaceAll(canonical, "-", ""),
 	} {
-		got, err := parseActorRef("member:" + variant)
+		got, err := issueproperty.ParseActorRef("member:" + variant)
 		if err != nil {
 			t.Fatalf("uuid variant %q rejected: %v", variant, err)
 		}
@@ -1490,7 +1490,7 @@ func TestParseActorRefUnit(t *testing.T) {
 		{"nested kind", "member:agent:" + uuid.NewString(), "must be a UUID"},
 	}
 	for _, tc := range cases {
-		_, err := parseActorRef(tc.value)
+		_, err := issueproperty.ParseActorRef(tc.value)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.want, err)
 		}
@@ -1507,14 +1507,14 @@ func TestParseActorRefListUnit(t *testing.T) {
 	second := "member:22222222-2222-4222-8222-222222222222"
 	third := "member:00000000-0000-4000-8000-000000000000"
 
-	if _, err := parseActorRefList(nil); err == nil {
+	if _, err := issueproperty.ParseActorRefList(nil); err == nil {
 		t.Fatalf("nil list accepted")
 	}
-	if _, err := parseActorRefList([]any{}); err == nil {
+	if _, err := issueproperty.ParseActorRefList([]any{}); err == nil {
 		t.Fatalf("empty array accepted")
 	}
 
-	refs, err := parseActorRefList([]any{first, second, third, second})
+	refs, err := issueproperty.ParseActorRefList([]any{first, second, third, second})
 	if err != nil {
 		t.Fatalf("valid list rejected: %v", err)
 	}
@@ -1533,22 +1533,22 @@ func TestParseActorRefListUnit(t *testing.T) {
 		t.Fatalf("list was canonicalized to sorted order: %v", got)
 	}
 
-	over := make([]any, 0, maxPropertyActorValues+1)
-	for i := 0; i < maxPropertyActorValues+1; i++ {
+	over := make([]any, 0, issueproperty.MaxActorValues+1)
+	for i := 0; i < issueproperty.MaxActorValues+1; i++ {
 		over = append(over, "member:"+uuid.NewString())
 	}
-	_, err = parseActorRefList(over)
-	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("more than %d", maxPropertyActorValues)) {
+	_, err = issueproperty.ParseActorRefList(over)
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("more than %d", issueproperty.MaxActorValues)) {
 		t.Fatalf("over-cap list: expected cap error, got %v", err)
 	}
-	if refs, err := parseActorRefList(over[:maxPropertyActorValues]); err != nil || len(refs) != maxPropertyActorValues {
+	if refs, err := issueproperty.ParseActorRefList(over[:issueproperty.MaxActorValues]); err != nil || len(refs) != issueproperty.MaxActorValues {
 		t.Fatalf("list at the cap rejected: %d refs, %v", len(refs), err)
 	}
 
-	if _, err := parseActorRefList([]any{first, 42}); err == nil {
+	if _, err := issueproperty.ParseActorRefList([]any{first, 42}); err == nil {
 		t.Fatalf("non-string element accepted")
 	}
-	if _, err := parseActorRefList([]any{first, "squad:" + uuid.NewString()}); err == nil {
+	if _, err := issueproperty.ParseActorRefList([]any{first, "squad:" + uuid.NewString()}); err == nil {
 		t.Fatalf("unknown kind inside a list accepted")
 	}
 }
@@ -1745,12 +1745,12 @@ func TestIssueActorPropertyValues(t *testing.T) {
 		}
 	}
 	// The cap is enforced on the raw array, before any workspace resolution.
-	over := make([]string, 0, maxPropertyActorValues+1)
-	for i := 0; i < maxPropertyActorValues+1; i++ {
+	over := make([]string, 0, issueproperty.MaxActorValues+1)
+	for i := 0; i < issueproperty.MaxActorValues+1; i++ {
 		over = append(over, "member:"+uuid.NewString())
 	}
 	if w := setIssuePropertyRaw(t, issueID, reviewers.ID, over); w.Code != http.StatusBadRequest ||
-		!strings.Contains(w.Body.String(), fmt.Sprintf("more than %d", maxPropertyActorValues)) {
+		!strings.Contains(w.Body.String(), fmt.Sprintf("more than %d", issueproperty.MaxActorValues)) {
 		t.Fatalf("multi_actor over cap: expected 400 cap error, got %d: %s", w.Code, w.Body.String())
 	}
 }

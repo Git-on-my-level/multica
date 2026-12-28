@@ -256,3 +256,17 @@ func TestEnvironmentHandlersRequireATaskCredential(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvironmentSaveReportedCleansUpTmpOnRenameFailure(t *testing.T) {
+	s, _ := newTestEnvironmentService(t)
+	s.reported["task-1"] = reportedSnapshot{fingerprint: "fp"}
+	// Place a directory at the target file path so os.Rename fails cleanly.
+	target := filepath.Join(s.stateDir, environmentReportedFile)
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatalf("seed blocking dir: %v", err)
+	}
+	s.saveReported()
+	if _, err := os.Stat(target + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("expected temp file %s to be removed after rename failure, stat err = %v", target+".tmp", err)
+	}
+}

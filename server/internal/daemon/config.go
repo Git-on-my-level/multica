@@ -33,17 +33,21 @@ const (
 	// (DefaultAgentIdleWatchdog), so a session that keeps emitting events is
 	// never killed merely for running long (MUL-3064). Operators who want a
 	// hard ceiling for cost/resource control can set MULTICA_AGENT_TIMEOUT.
-	DefaultAgentTimeout                   = 0
-	DefaultCodexSemanticInactivityTimeout = 10 * time.Minute
-	DefaultCodexHandshakeTimeout          = 60 * time.Second
-	DefaultCodexTurnInterruptTimeout      = 2 * time.Second
-	DefaultCodexThreadHandshakeTimeout    = 60 * time.Second
-	// DefaultOpenCodeIdleWatchdog shortens the no-message budget for OpenCode
-	// runs while they are not executing a tool. OpenCode streams text and tool
-	// events incrementally, so a completely silent interval here covers both a
-	// missing first model token and a stalled response stream. The generic
+	DefaultAgentTimeout                    = 0
+	DefaultCodexSemanticInactivityTimeout  = 10 * time.Minute
+	DefaultCodexHandshakeTimeout           = 60 * time.Second
+	DefaultCodexInitializeHandshakeTimeout = 2 * time.Minute
+	DefaultCodexTurnInterruptTimeout       = 2 * time.Second
+	DefaultCodexThreadHandshakeTimeout     = 60 * time.Second
+	// DefaultOpenCodeIdleWatchdog leaves OpenCode on the generic no-message
+	// budget. Reasoning models can legitimately exceed a shorter provider-
+	// specific window between ACP updates, including after a completed tool
+	// call. Operators can still opt into a shorter window; the generic
 	// AgentIdleWatchdog remains the global enable/disable switch.
-	DefaultOpenCodeIdleWatchdog = 10 * time.Minute
+	DefaultOpenCodeIdleWatchdog = 0
+	// CodeArts retains its historical shorter default independently of the
+	// OpenCode fallback above. Both honor the same optional environment override.
+	DefaultCodeArtsIdleWatchdog = 10 * time.Minute
 	// DefaultAgentIdleWatchdog is the per-task safety net that force-stops a
 	// run when the backend has emitted no message for this long AND its
 	// message queue is empty. Backends like Claude Code can hang indefinitely
@@ -145,6 +149,7 @@ type Config struct {
 	// for app-servers that are legitimately slow to their first event (GH #3262).
 	CodexFirstTurnNoProgressTimeout time.Duration
 	CodexHandshakeTimeout           time.Duration
+	CodexInitializeHandshakeTimeout time.Duration
 	// CodexTurnInterruptTimeout is the bounded grace period after cancellation
 	// for app-server to acknowledge turn/interrupt and emit turn/completed.
 	// Operators can tune it with MULTICA_CODEX_TURN_INTERRUPT_TIMEOUT using the
@@ -152,6 +157,7 @@ type Config struct {
 	CodexTurnInterruptTimeout   time.Duration
 	CodexThreadHandshakeTimeout time.Duration
 	OpenCodeIdleWatchdog        time.Duration // OpenCode-specific no-message window; 0 falls back to AgentIdleWatchdog and values above it cannot extend the global bound
+	CodeArtsIdleWatchdog        time.Duration // CodeArts-specific no-message window with the same override and fallback semantics as OpenCode
 	AgentIdleWatchdog           time.Duration // force-stop a run when the backend goes silent this long with an empty queue (0 = disabled)
 	AgentToolWatchdog           time.Duration // force-stop a run when a single tool call stays in flight (silent) this long (0 = never force-stop during a tool call, which now also covers a live Cursor background shell); defaults to AgentIdleWatchdog, so operators tune one number unless they deliberately want a wider tool budget
 	ClaudeArgs                  []string
@@ -174,6 +180,17 @@ type Config struct {
 	// (account_pool_fork.go), from the local CLI config. nil means every
 	// provider runs under its default login only.
 	AccountPools *cli.AccountPoolsConfig
+}
+
+func idleWatchdogTimeoutForProvider(cfg Config, provider string) time.Duration {
+	switch provider {
+	case "opencode":
+		return cfg.OpenCodeIdleWatchdog
+	case "codearts":
+		return cfg.CodeArtsIdleWatchdog
+	default:
+		return 0
+	}
 }
 
 // Overrides allows CLI flags to override environment variables and defaults.
@@ -385,6 +402,10 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	codeArtsIdleWatchdog, err := durationFromEnv("MULTICA_OPENCODE_IDLE_WATCHDOG", DefaultCodeArtsIdleWatchdog)
+	if err != nil {
+		return Config{}, err
+	}
 
 	// The in-flight-tool budget defaults to the idle budget: the tool window
 	// only ever existed because 30 min was too short for a real build/install/
@@ -489,17 +510,20 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	if overrides.CodexHandshakeTimeout > 0 {
 		codexHandshakeTimeout = overrides.CodexHandshakeTimeout
 	}
-	// Preserve the legacy global override semantics while giving the heavy
-	// thread RPCs a wider built-in default. The CLI resolves flag, env and
-	// persisted config values into Overrides, while embedded callers may reach
-	// LoadConfig with the environment directly.
+	// Preserve the legacy global override semantics while giving initialize and
+	// the heavy thread RPCs independent built-in defaults. The CLI resolves
+	// flag, env and persisted config values into Overrides, while embedded
+	// callers may reach LoadConfig with the environment directly.
+	codexInitializeHandshakeTimeout := DefaultCodexInitializeHandshakeTimeout
 	codexThreadHandshakeTimeout := DefaultCodexThreadHandshakeTimeout
 	if raw, ok := os.LookupEnv("MULTICA_CODEX_HANDSHAKE_TIMEOUT"); ok && strings.TrimSpace(raw) != "" {
 		if parsed, parseErr := parseFlexDuration(strings.TrimSpace(raw)); parseErr == nil && parsed > 0 {
+			codexInitializeHandshakeTimeout = codexHandshakeTimeout
 			codexThreadHandshakeTimeout = codexHandshakeTimeout
 		}
 	}
 	if overrides.CodexHandshakeTimeout > 0 {
+		codexInitializeHandshakeTimeout = overrides.CodexHandshakeTimeout
 		codexThreadHandshakeTimeout = overrides.CodexHandshakeTimeout
 	}
 	codexTurnInterruptTimeout, err := durationFromEnv("MULTICA_CODEX_TURN_INTERRUPT_TIMEOUT", DefaultCodexTurnInterruptTimeout)
@@ -713,9 +737,11 @@ func LoadConfig(overrides Overrides) (Config, error) {
 		CodexSemanticInactivityTimeout:  codexSemanticInactivityTimeout,
 		CodexFirstTurnNoProgressTimeout: codexFirstTurnNoProgressTimeout,
 		CodexHandshakeTimeout:           codexHandshakeTimeout,
+		CodexInitializeHandshakeTimeout: codexInitializeHandshakeTimeout,
 		CodexTurnInterruptTimeout:       codexTurnInterruptTimeout,
 		CodexThreadHandshakeTimeout:     codexThreadHandshakeTimeout,
 		OpenCodeIdleWatchdog:            openCodeIdleWatchdog,
+		CodeArtsIdleWatchdog:            codeArtsIdleWatchdog,
 		AgentIdleWatchdog:               agentIdleWatchdog,
 		AgentToolWatchdog:               agentToolWatchdog,
 		ClaudeArgs:                      claudeArgs,
@@ -1010,22 +1036,6 @@ var defaultAgentCommandNames = append([]string{
 	"claude", "codex", "opencode", "codearts", "deveco", "openclaw", "hermes",
 	"pi", "cursor-agent", "copilot", "kimi", "reasonix", "dsh", "kiro-cli", "codebuddy", "agy", "qodercli", "qoderclicn", "traecli", "grok", "qwen", "qwenpaw", "droid", "amp", "mcode", "muse", "devin", "dim", "zeroclaw", "zcode-acp-server",
 }, agent.BuiltinRuntimeCommands()...)
-
-// zcodeDesktopAppBundlePaths discovers the CLI in default Desktop installs.
-var zcodeDesktopAppBundlePaths = func() []string {
-	if runtime.GOOS == "linux" {
-		return []string{"/opt/ZCode/zcode"}
-	}
-	if runtime.GOOS != "darwin" {
-		return nil
-	}
-	const bundle = "ZCode.app/Contents/Resources/glm/zcode.cjs"
-	paths := []string{filepath.Join("/Applications", bundle)}
-	if home, err := os.UserHomeDir(); err == nil {
-		paths = append(paths, filepath.Join(home, "Applications", bundle))
-	}
-	return paths
-}
 
 // codexDesktopAppBundlePaths returns candidate macOS app-bundle locations for
 // the bundled Codex CLI. OpenAI relocated the Desktop app from Codex.app to

@@ -83,7 +83,7 @@ export class SearchIndexHost {
   connect(port: PortLike): (message: TabMessage) => void {
     const entry: PortEntry = { port, target: null, lastSeen: this.now(), suspended: null };
     this.ports.set(port, entry);
-    this.sweepTimer ??= setInterval(() => this.sweep(), Math.min(this.portTimeoutMs, 60_000));
+    this.ensureSweepTimer();
     port.postMessage({ type: "hello" });
     return (message) => this.handle(entry, message);
   }
@@ -92,6 +92,10 @@ export class SearchIndexHost {
     const entry = this.ports.get(port);
     if (!entry) return;
     this.ports.delete(port);
+    if (this.ports.size === 0 && this.sweepTimer !== null) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
     this.detach(entry);
     for (const [id, pending] of this.pending) {
       if (pending.entry === entry) {
@@ -102,11 +106,16 @@ export class SearchIndexHost {
     }
   }
 
+  private ensureSweepTimer(): void {
+    this.sweepTimer ??= setInterval(() => this.sweep(), Math.min(this.portTimeoutMs, 60_000));
+  }
+
   private handle(entry: PortEntry, message: TabMessage): void {
     entry.lastSeen = this.now();
     if (!this.ports.has(entry.port)) {
       if (message.type === "close") return;
       this.ports.set(entry.port, entry);
+      this.ensureSweepTimer();
       const suspended = entry.suspended;
       entry.suspended = null;
       if (suspended && message.type !== "attach" && message.type !== "detach") this.attach(entry, suspended);

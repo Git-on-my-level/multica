@@ -2242,6 +2242,7 @@ func (d *Daemon) run(ctx context.Context, healthLn net.Listener) error {
 	var err error
 	// Wrap context so handleUpdate can cancel the daemon for restart.
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	d.cancelFunc = cancel
 	d.setLifecycleCtx(ctx)
 	d.rootCtx = ctx
@@ -10009,10 +10010,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		taskModelSelection{Model: model, ThinkingLevel: thinkingLevel, ServiceTier: serviceTier}, taskLog)
 	model, thinkingLevel, serviceTier = selection.Model, selection.ThinkingLevel, selection.ServiceTier
 
-	var idleWatchdogTimeout time.Duration
-	if provider == "opencode" || provider == "codearts" {
-		idleWatchdogTimeout = d.cfg.OpenCodeIdleWatchdog
-	}
+	idleWatchdogTimeout := idleWatchdogTimeoutForProvider(d.cfg, provider)
 	execOpts := agent.ExecOptions{
 		SkillInvocation:            skillInvocation,
 		EnableTaskSupplement:       taskSupplementNegotiated,
@@ -10026,6 +10024,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		FirstTurnNoProgressTimeout: d.cfg.CodexFirstTurnNoProgressTimeout,
 		IdleWatchdogTimeout:        idleWatchdogTimeout,
 		HandshakeTimeout:           d.cfg.CodexHandshakeTimeout,
+		InitializeHandshakeTimeout: d.cfg.CodexInitializeHandshakeTimeout,
 		TurnInterruptTimeout:       d.cfg.CodexTurnInterruptTimeout,
 		ThreadHandshakeTimeout:     d.cfg.CodexThreadHandshakeTimeout,
 		ResumeSessionID:            task.PriorSessionID,
@@ -12379,12 +12378,7 @@ func layerCustomEnvAndHermesHome(agentEnv, customEnv map[string]string, overlayH
 	}
 }
 
-// prepareReasonixTaskStateHome isolates persisted transcripts and leases per
-// (runtime, agent) while leaving REASONIX_HOME untouched. Current Reasonix
-// reads credentials/config from REASONIX_HOME and state from
-// REASONIX_STATE_HOME, so `reasonix setup` remains the sole credential owner
-// and Multica never copies API keys into task-managed files.
-func prepareReasonixTaskStateHome(profile, runtimeID, agentID string) (string, error) {
+func prepareScopedTaskDir(profile, subdir, runtimeID, agentID string) (string, error) {
 	profileDir, err := cli.ProfileDir(profile)
 	if err != nil {
 		return "", err
@@ -12397,7 +12391,7 @@ func prepareReasonixTaskStateHome(profile, runtimeID, agentID string) (string, e
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(profileDir, "reasonix-state", runtimeSegment, agentSegment)
+	path := filepath.Join(profileDir, subdir, runtimeSegment, agentSegment)
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		return "", err
 	}
@@ -12407,30 +12401,16 @@ func prepareReasonixTaskStateHome(profile, runtimeID, agentID string) (string, e
 	return path, nil
 }
 
+// prepareReasonixTaskStateHome isolates persisted transcripts and leases per
+// (runtime, agent) while leaving REASONIX_HOME untouched.
+func prepareReasonixTaskStateHome(profile, runtimeID, agentID string) (string, error) {
+	return prepareScopedTaskDir(profile, "reasonix-state", runtimeID, agentID)
+}
+
 // prepareDshTaskSessionRoot keeps DSH transcripts private to one Multica
-// runtime/agent pair. Credentials and the user's DSH profile remain in the
-// ordinary DSH_HOME; only session persistence is redirected.
+// runtime/agent pair.
 func prepareDshTaskSessionRoot(profile, runtimeID, agentID string) (string, error) {
-	profileDir, err := cli.ProfileDir(profile)
-	if err != nil {
-		return "", err
-	}
-	runtimeSegment, err := validateReasonixStateSegment("runtime", runtimeID)
-	if err != nil {
-		return "", err
-	}
-	agentSegment, err := validateReasonixStateSegment("agent", agentID)
-	if err != nil {
-		return "", err
-	}
-	path := filepath.Join(profileDir, "dsh-sessions", runtimeSegment, agentSegment)
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return "", err
-	}
-	if err := os.Chmod(path, 0o700); err != nil {
-		return "", err
-	}
-	return path, nil
+	return prepareScopedTaskDir(profile, "dsh-sessions", runtimeID, agentID)
 }
 
 func validateReasonixStateSegment(name, value string) (string, error) {

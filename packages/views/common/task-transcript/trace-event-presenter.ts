@@ -632,14 +632,3 @@ export function base64ByteLength(base64: string): number {
   return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
 }
 
-export function traceEventHasDetail(event: TraceEvent): boolean {
-  switch (traceEventKind(event)) {
-    case "tool_use":
-      return !!event.input && Object.keys(event.input).length > 0;
-    case "tool_result":
-      return !!event.output && event.output.length > 0;
-    default:
-      return !!event.content && event.content.length > 0;
-  }
-}
-

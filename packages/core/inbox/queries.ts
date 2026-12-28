@@ -158,19 +158,6 @@ export function inboxUnreadSummaryEnabled(
 }
 
 /**
- * Whether any workspace OTHER than `currentWsId` has unread inbox items.
- * Drives the workspace-switcher dot: the active workspace's own unread is
- * already surfaced by the Inbox nav count, so it is excluded here to avoid a
- * duplicate signal.
- */
-export function hasOtherWorkspaceUnread(
-  summary: InboxWorkspaceUnread[],
-  currentWsId: string | null | undefined,
-): boolean {
-  return summary.some((s) => s.workspace_id !== currentWsId && s.count > 0);
-}
-
-/**
  * Set of workspace ids that have unread inbox items. Lets the workspace
  * switcher dropdown mark WHICH workspace a pending message lives in (the
  * aggregate switcher dot only says "somewhere else"). Workspaces with a zero

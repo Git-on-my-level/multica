@@ -3,6 +3,7 @@
 package repocache
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -34,7 +35,7 @@ func TestIsolatedCheckoutIsCommittableOnWindows(t *testing.T) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
-	baseRef := getRemoteDefaultBranch(barePath)
+	baseRef := getRemoteDefaultBranchContext(context.Background(), barePath)
 	baseCommit := gitRefCommit(t, barePath, baseRef)
 
 	// Exercise the production checkout under the longest readable env-root
@@ -122,7 +123,7 @@ func TestIsolatedCheckoutAcrossVolumesOnWindows(t *testing.T) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
-	baseCommit := gitRefCommit(t, barePath, getRemoteDefaultBranch(barePath))
+	baseCommit := gitRefCommit(t, barePath, getRemoteDefaultBranchContext(context.Background(), barePath))
 
 	result, err := cache.CreateWorktree(WorktreeParams{
 		WorkspaceID:         "ws-1",

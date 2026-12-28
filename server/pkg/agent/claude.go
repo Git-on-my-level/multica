@@ -672,10 +672,6 @@ func (t *claudeTurn) controlReplied() {
 	}
 }
 
-func (b *claudeBackend) handleAssistant(msg claudeSDKMessage, ch chan<- Message, usage map[string]TokenUsage, seenUsage map[string]struct{}) assistantTurn {
-	return b.handleAssistantWithStream(msg, ch, usage, seenUsage, nil)
-}
-
 func (b *claudeBackend) handleAssistantWithStream(msg claudeSDKMessage, ch chan<- Message, usage map[string]TokenUsage, seenUsage map[string]struct{}, coalescer *claudeStreamCoalescer) assistantTurn {
 	var content claudeMessageContent
 	if err := json.Unmarshal(msg.Message, &content); err != nil {
@@ -1187,11 +1183,6 @@ func claudeRefusalFailure(stopReason string, sawRefusalNoFallback, isError bool,
 		msg += " (" + detail + ")"
 	}
 	return msg
-}
-
-func claudeResultUsage(msg claudeSDKMessage, fallbackModel string) map[string]TokenUsage {
-	usage, _ := claudeResultUsageSince(msg, fallbackModel, nil)
-	return usage
 }
 
 func claudeResultUsageSince(msg claudeSDKMessage, fallbackModel string, baseline map[string]TokenUsage) (map[string]TokenUsage, bool) {

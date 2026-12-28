@@ -60,8 +60,6 @@ export const THEME_ANCHORS = {
   tab: "Desktop only: one tab in `tab-bar`; `data-active` and `data-pinned` are true or false.",
 } as const;
 
-export type ThemeAnchor = keyof typeof THEME_ANCHORS;
-
 /**
  * `data-slot` values of UI primitives that are public too. Buttons also carry
  * `data-variant` and `data-size`.

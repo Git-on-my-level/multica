@@ -1,7 +1,6 @@
 "use client";
 
 import { create } from "zustand";
-import type { FilterDimension } from "../issues/stores/view-store";
 import type { IssueViewScope } from "./queries";
 
 /**
@@ -32,35 +31,3 @@ export const useActiveIssueViewStore = create<ActiveIssueViewState>((set) => ({
       return { active };
     }),
 }));
-
-/**
- * Dimensions fixed by a view's saved query. These render as locked chips
- * (no remove affordance) and their sections are disabled in the filter menu
- * — the view's identity cannot be edited in place, only narrowed around.
- */
-export function lockedDimensionsFromQuery(
-  query: Record<string, unknown>,
-): Set<FilterDimension> {
-  const locked = new Set<FilterDimension>();
-  const nonEmptyArray = (v: unknown) => Array.isArray(v) && v.length > 0;
-  if (nonEmptyArray(query.statusFilters)) locked.add("status");
-  if (nonEmptyArray(query.priorityFilters)) locked.add("priority");
-  if (nonEmptyArray(query.assigneeFilters) || query.includeNoAssignee === true) {
-    locked.add("assignee");
-  }
-  if (nonEmptyArray(query.creatorFilters)) locked.add("creator");
-  if (nonEmptyArray(query.projectFilters) || query.includeNoProject === true) {
-    locked.add("project");
-  }
-  if (nonEmptyArray(query.projectStatusFilters)) locked.add("projectStatus");
-  if (nonEmptyArray(query.labelFilters)) locked.add("label");
-  if (nonEmptyArray(query.relationFilters)) locked.add("relation");
-  if (nonEmptyArray(query.dueDateFilters)) locked.add("dueDate");
-  const propertyFilters = query.propertyFilters;
-  if (propertyFilters && typeof propertyFilters === "object") {
-    for (const [id, selected] of Object.entries(propertyFilters as Record<string, unknown>)) {
-      if (nonEmptyArray(selected)) locked.add(`property:${id}`);
-    }
-  }
-  return locked;
-}

@@ -35,11 +35,11 @@ func TestTriggerCommentHeadersAvoidCapitalizedEmphasis(t *testing.T) {
 		prompt string
 		header string
 	}{
-		"new comment":               {buildCommentPrompt(comment, "codex"), "[NEW COMMENT] A user just left a new comment. Focus on the comment below; earlier comments are context:"},
-		"edited comment":            {buildCommentPrompt(edited, "codex"), "[EDITED COMMENT] A user edited a comment after your previous run in this session started. Focus on the comment below; earlier comments are context:"},
-		"new comment, coalesced":    {buildCommentPrompt(coalesced, "codex"), "[NEW COMMENT] A user just left a new comment. " + coalescedFocus},
-		"new comment, ids only":     {buildCommentPrompt(coalescedIDs, "codex"), "[NEW COMMENT] A user just left a new comment. " + coalescedFocus},
-		"edited comment, coalesced": {buildCommentPrompt(editedCoalesced, "codex"), "[EDITED COMMENT] A user edited a comment after your previous run in this session started. " + coalescedFocus},
+		"new comment":               {buildCommentPromptWithOptions(comment, "codex", promptOpts{}), "[NEW COMMENT] A user just left a new comment. Focus on the comment below; earlier comments are context:"},
+		"edited comment":            {buildCommentPromptWithOptions(edited, "codex", promptOpts{}), "[EDITED COMMENT] A user edited a comment after your previous run in this session started. Focus on the comment below; earlier comments are context:"},
+		"new comment, coalesced":    {buildCommentPromptWithOptions(coalesced, "codex", promptOpts{}), "[NEW COMMENT] A user just left a new comment. " + coalescedFocus},
+		"new comment, ids only":     {buildCommentPromptWithOptions(coalescedIDs, "codex", promptOpts{}), "[NEW COMMENT] A user just left a new comment. " + coalescedFocus},
+		"edited comment, coalesced": {buildCommentPromptWithOptions(editedCoalesced, "codex", promptOpts{}), "[EDITED COMMENT] A user edited a comment after your previous run in this session started. " + coalescedFocus},
 		"doc discussion":            {buildDocCommentPrompt(Task{DocID: "doc-1", DocThreadID: "thread-1", DocCommentAuthorName: "Ada", DocCommentContent: "OK"}), "[NEW COMMENT] Ada just wrote this in the discussion. Focus on the comment below; earlier ones are context:"},
 	} {
 		t.Run(name, func(t *testing.T) {

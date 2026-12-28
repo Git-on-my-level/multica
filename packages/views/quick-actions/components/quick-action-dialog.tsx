@@ -5,7 +5,6 @@ import { Globe, Info, Lock } from "@multica/ui/icons";
 import { toast } from "sonner";
 import { useWorkspaceId } from "@multica/core/hooks";
 import { useCurrentMember } from "@multica/core/permissions";
-import { useCreateQuickAction } from "@multica/core/quick-actions";
 import type { QuickAction, QuickActionAssigneeType, QuickActionVisibility } from "@multica/core/types";
 import { findQuickActionTemplateToken } from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";
@@ -226,11 +225,4 @@ export function QuickActionDialog({
       </DialogContent>
     </Dialog>
   );
-}
-
-export function CreateQuickActionDialog({ onClose }: { onClose: () => void }) {
-  const create = useCreateQuickAction();
-  return <QuickActionDialog open action={null} onOpenChange={(open) => { if (!open) onClose(); }} onSubmit={async (form) => {
-    await create.mutateAsync({ name: form.name, description: form.description, assignee_type: form.assigneeId ? form.assigneeType : "", assignee_id: form.assigneeId, prompt: form.prompt, visibility: form.visibility });
-  }} />;
 }

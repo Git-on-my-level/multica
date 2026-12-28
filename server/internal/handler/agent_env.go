@@ -162,7 +162,7 @@ func (h *Handler) GetAgentEnv(w http.ResponseWriter, r *http.Request) {
 		WorkspaceID: agent.WorkspaceID,
 		IssueID:     pgtype.UUID{}, // env access is not tied to an issue
 		ActorType:   pgtype.Text{String: "member", Valid: true},
-		ActorID:     parseUUID(uuidToString(member.UserID)),
+		ActorID:     member.UserID,
 		Action:      agentEnvActivityRevealed,
 		Details:     details,
 	}); err != nil {
@@ -263,7 +263,7 @@ func (h *Handler) UpdateAgentEnv(w http.ResponseWriter, r *http.Request) {
 		WorkspaceID: agent.WorkspaceID,
 		IssueID:     pgtype.UUID{},
 		ActorType:   pgtype.Text{String: "member", Valid: true},
-		ActorID:     parseUUID(uuidToString(member.UserID)),
+		ActorID:     member.UserID,
 		Action:      agentEnvActivityUpdated,
 		Details:     details,
 	}); err != nil {

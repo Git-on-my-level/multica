@@ -255,33 +255,29 @@ func TestProviderNetworkRetrySchedule(t *testing.T) {
 func TestTaskFailureClassifiers(t *testing.T) {
 	cases := []struct {
 		reason       string
-		wantType     string
 		wantResumeOK bool
 		wantRetry    bool
 	}{
-		{reason: "timeout", wantType: "timeout", wantResumeOK: true, wantRetry: true},
-		{reason: "codex_semantic_inactivity", wantType: "timeout", wantResumeOK: false, wantRetry: true},
+		{reason: "timeout", wantResumeOK: true, wantRetry: true},
+		{reason: "codex_semantic_inactivity", wantResumeOK: false, wantRetry: true},
 		// Transient mid-stream provider disconnect (MUL-4910): retryable, and
 		// resume-safe so the retry continues the truncated conversation.
-		{reason: "agent_error.provider_network", wantType: "agent_error", wantResumeOK: true, wantRetry: true},
+		{reason: "agent_error.provider_network", wantResumeOK: true, wantRetry: true},
 		// Capacity is conditionally retryable: retryEligible also requires
 		// the explicit per-minute witness, first attempt, and resume safety.
-		{reason: "agent_error.provider_capacity_or_rate_limit", wantType: "agent_error", wantResumeOK: true, wantRetry: true},
-		{reason: "runtime_recovery", wantType: "runtime", wantResumeOK: true, wantRetry: true},
-		{reason: "iteration_limit", wantType: "agent_output", wantResumeOK: false, wantRetry: false},
-		{reason: "api_invalid_request", wantType: "agent_error", wantResumeOK: false, wantRetry: false},
-		{reason: "agent_error.context_overflow", wantType: "agent_error", wantResumeOK: false, wantRetry: false},
-		{reason: "agent_error", wantType: "agent_error", wantResumeOK: true, wantRetry: false},
+		{reason: "agent_error.provider_capacity_or_rate_limit", wantResumeOK: true, wantRetry: true},
+		{reason: "runtime_recovery", wantResumeOK: true, wantRetry: true},
+		{reason: "iteration_limit", wantResumeOK: false, wantRetry: false},
+		{reason: "api_invalid_request", wantResumeOK: false, wantRetry: false},
+		{reason: "agent_error.context_overflow", wantResumeOK: false, wantRetry: false},
+		{reason: "agent_error", wantResumeOK: true, wantRetry: false},
 		// Missing terminal result errors classify to agent_error.unknown. Keep
 		// that deterministic upstream failure outside the auto-retry allowlist.
-		{reason: "agent_error.unknown", wantType: "agent_error", wantResumeOK: true, wantRetry: false},
+		{reason: "agent_error.unknown", wantResumeOK: true, wantRetry: false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.reason, func(t *testing.T) {
-			if got := taskErrorType(tc.reason); got != tc.wantType {
-				t.Fatalf("taskErrorType(%q) = %q, want %q", tc.reason, got, tc.wantType)
-			}
 			if got := !resumeUnsafeFailureReason(tc.reason); got != tc.wantResumeOK {
 				t.Fatalf("resume-safe(%q) = %v, want %v", tc.reason, got, tc.wantResumeOK)
 			}

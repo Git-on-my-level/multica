@@ -58,15 +58,6 @@ type CreateProjectResourceRequest struct {
 	Position     *int32          `json:"position"`
 }
 
-// UpdateProjectResourceRequest is the body for PUT /api/projects/{id}/resources/{resourceId}.
-// resource_type cannot change after creation — pick a new type by deleting and
-// re-adding. Every field is optional; omitted fields keep their current value.
-type UpdateProjectResourceRequest struct {
-	ResourceRef json.RawMessage `json:"resource_ref"`
-	Label       *string         `json:"label"`
-	Position    *int32          `json:"position"`
-}
-
 // validateAndNormalizeResourceRef checks the payload for a known resource_type.
 // New types are added here without schema migration; unknown types are rejected
 // at the API boundary so a typo can't slip through and produce a resource the

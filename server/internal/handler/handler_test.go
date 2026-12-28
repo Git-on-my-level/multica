@@ -258,6 +258,11 @@ func handlerTestRuntimeID(t *testing.T) string {
 		`SELECT id FROM agent_runtime WHERE workspace_id = $1 ORDER BY created_at ASC LIMIT 1`,
 		testWorkspaceID,
 	).Scan(&runtimeID)
+	if runtimeID != "" {
+		// Keep the shared TestMain runtime fresh across long -race runs:
+		// ClaimAgentTask skips runtimes unseen for RuntimeClaimFreshnessSeconds (150s).
+		dbfx.Exec(t, `UPDATE agent_runtime SET last_seen_at = now() WHERE id = $1 AND status = 'online'`, runtimeID)
+	}
 
 	return runtimeID
 }

@@ -487,18 +487,6 @@ export function withoutAdvancedFilterConditions(
   return pruneAdvancedFilter(strip(group));
 }
 
-/** The pruned tree without conditions on these fields — the ones a surface's
- *  scope already fixes. */
-export function withoutAdvancedFilterFields(
-  group: AdvancedFilterGroup | null | undefined,
-  fields: readonly NegatableFilterDimension[],
-): AdvancedFilterGroup | null {
-  if (fields.length === 0) return pruneAdvancedFilter(group);
-  return withoutAdvancedFilterConditions(group, (condition) =>
-    (fields as readonly string[]).includes(condition.field),
-  );
-}
-
 /**
  * Flat property filters folded into a tree as conditions, ANDed like they
  * were. Returns null when the tree's shape can't take them: an "any" root

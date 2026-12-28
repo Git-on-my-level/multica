@@ -22,7 +22,6 @@ export {
   type PendingDraftUpload,
   type UploadedDraftUpload,
   type UploadStatus,
-  isUploaded,
   uploadedAttachments,
   hasUploadingDraft,
   attachmentToDraftUpload,

@@ -5,7 +5,6 @@ import {
   MAX_SKILL_FILE_COUNT,
   discoverSkillArchivesFromPickerFiles,
   isIgnoredArchiveEntry,
-  isSkillArchiveFilename,
   packStoreZip,
   prepareSkillArchiveFromEntries,
   prepareSkillArchiveFromPickerFiles,
@@ -140,14 +139,6 @@ describe("wrapExistingSkillArchive", () => {
     expect(prepared.preview.skillName).toBe("review-helper");
     expect(prepared.preview.source).toBe("archive");
     expect(prepared.preview.fileCount).toBeNull();
-  });
-});
-
-describe("isSkillArchiveFilename", () => {
-  it("accepts .skill and .zip", () => {
-    expect(isSkillArchiveFilename("foo.skill")).toBe(true);
-    expect(isSkillArchiveFilename("Foo.ZIP")).toBe(true);
-    expect(isSkillArchiveFilename("SKILL.md")).toBe(false);
   });
 });
 

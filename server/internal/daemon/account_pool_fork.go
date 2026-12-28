@@ -91,6 +91,9 @@ func newAccountPool(cfg *cli.AccountPoolsConfig, statePath string, log *slog.Log
 	if cfg == nil || len(cfg.Accounts) == 0 {
 		return nil
 	}
+	if log == nil {
+		log = slog.Default()
+	}
 	p := &accountPool{
 		threshold:       cli.DefaultAccountSwitchThreshold,
 		policy:          cfg.Policy,
@@ -182,13 +185,16 @@ func (p *accountPool) saveLocked() {
 		return
 	}
 	tmp := p.statePath + ".tmp"
-	if err := os.MkdirAll(filepath.Dir(p.statePath), 0o700); err == nil {
-		if err = os.WriteFile(tmp, raw, 0o600); err == nil {
-			err = os.Rename(tmp, p.statePath)
-		}
-		if err == nil {
-			return
-		}
+	if err := os.MkdirAll(filepath.Dir(p.statePath), 0o700); err != nil {
+		p.log.Warn("account pool: create state dir failed", "path", p.statePath, "error", err)
+		return
+	}
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		p.log.Warn("account pool: save state failed", "path", p.statePath, "error", err)
+		return
+	}
+	if err := os.Rename(tmp, p.statePath); err != nil {
+		_ = os.Remove(tmp)
 		p.log.Warn("account pool: save state failed", "path", p.statePath, "error", err)
 	}
 }

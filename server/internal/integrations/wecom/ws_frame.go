@@ -44,9 +44,6 @@ const (
 // Event types inside aibot_event_callback.body.event.eventtype.
 const (
 	eventDisconnected = "disconnected_event"
-	eventEnterChat    = "enter_chat"
-	eventTemplateCard = "template_card_event"
-	eventFeedback     = "feedback_event"
 )
 
 // aibot receiver kinds for aibot_send_msg. WeCom uses ints, not strings.

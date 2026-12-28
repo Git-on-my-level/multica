@@ -1212,7 +1212,7 @@ func TestParseMcpConfig(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseMcpConfig(tc.raw)
+			got, err := parseMcpJSONObject("--mcp-config", tc.raw, true)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("parseMcpConfig(%q): expected error, got nil (result=%s)", tc.raw, got)
@@ -1237,7 +1237,7 @@ func TestParseMcpConfig(t *testing.T) {
 // json.Unmarshal failure must never echo fragments of the input.
 func TestParseMcpConfigErrorSanitization(t *testing.T) {
 	secretish := `{"mcpServers":{"x":{"env":{"TOKEN":verySensitiveValue}}}}` // invalid JSON, unquoted value
-	_, err := parseMcpConfig(secretish)
+	_, err := parseMcpJSONObject("--mcp-config", secretish, true)
 	if err == nil {
 		t.Fatal("expected parse error for invalid JSON")
 	}
@@ -2309,6 +2309,31 @@ func TestParseConversationStarters(t *testing.T) {
 		_, err := parseConversationStarters(`{"label":"a","prompt":"a"}`)
 		if err == nil || !strings.Contains(err.Error(), "JSON array") {
 			t.Fatalf("expected array error, got %v", err)
+		}
+	})
+}
+
+func TestPrintAgentSkillsMutationResultJSON(t *testing.T) {
+	t.Run("returns decode error on invalid JSON", func(t *testing.T) {
+		cmd := &cobra.Command{Use: "add"}
+		cmd.Flags().String("output", "json", "")
+		err := printAgentSkillsMutationResult(cmd, "agent-1", json.RawMessage(`{invalid`))
+		if err == nil || !strings.Contains(err.Error(), "decode agent skills response") {
+			t.Fatalf("err = %v, want decode agent skills response error", err)
+		}
+	})
+
+	t.Run("prints formatted JSON on valid payload", func(t *testing.T) {
+		cmd := &cobra.Command{Use: "add"}
+		cmd.Flags().String("output", "json", "")
+		out, err := captureStdout(t, func() error {
+			return printAgentSkillsMutationResult(cmd, "agent-1", json.RawMessage(`[{"id":"s1","name":"review"}]`))
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, `"name": "review"`) {
+			t.Fatalf("stdout = %q, want formatted JSON with skill name", out)
 		}
 	})
 }

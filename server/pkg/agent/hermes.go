@@ -30,10 +30,7 @@ import (
 //
 // `-p`/`--profile` are NOT stripped unconditionally: a skill-less Hermes task
 // has no overlay, so its profile selection must pass through to Hermes
-// unchanged. The daemon strips the selected occurrence via StripHermesProfileArgs
-// only when it actually built the per-task overlay (see the daemon's launch-arg
-// handling), so the flag can't re-point HERMES_HOME past the overlay while
-// leaving no-overlay tasks' behavior untouched.
+// unchanged.
 var hermesBlockedArgs = map[string]blockedArgMode{
 	"acp": blockedStandalone,
 }
@@ -411,24 +408,6 @@ func StripHermesProfileSelectors(launchPrefix, customArgs []string, logger *slog
 		prefix = withoutIndices(prefix, fromPrefix)
 		custom = withoutIndices(custom, fromCustom)
 	}
-}
-
-// StripHermesProfileArgs removes exactly the argv occurrence ParseHermesProfileArgs
-// selected. The daemon calls this only when it built the per-task overlay, so
-// Hermes uses the overlay's HERMES_HOME instead of re-resolving the profile —
-// while a skill-less task keeps its flags untouched.
-func StripHermesProfileArgs(args []string, sel HermesProfileSelection) []string {
-	if !sel.Found || sel.ArgFrom < 0 || sel.ArgLen <= 0 {
-		return args
-	}
-	end := sel.ArgFrom + sel.ArgLen
-	if end > len(args) {
-		end = len(args)
-	}
-	out := make([]string, 0, len(args)-(end-sel.ArgFrom))
-	out = append(out, args[:sel.ArgFrom]...)
-	out = append(out, args[end:]...)
-	return out
 }
 
 // hermesBackend implements Backend by spawning `hermes acp` and communicating

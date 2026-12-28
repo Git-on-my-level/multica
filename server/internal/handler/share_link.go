@@ -188,9 +188,6 @@ func (h *Handler) ListShareLinks(w http.ResponseWriter, r *http.Request) {
 	for i, row := range rows {
 		resp[i] = shareLinkListToResponse(row)
 	}
-	if resp == nil {
-		resp = []ShareLinkResponse{}
-	}
 
 	writeJSON(w, http.StatusOK, resp)
 }

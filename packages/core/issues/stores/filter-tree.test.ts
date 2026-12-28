@@ -14,7 +14,6 @@ import {
   sanitizeAdvancedFilter,
   simpleFromAdvancedFilter,
   statusColumnFilter,
-  withoutAdvancedFilterFields,
   type SimpleFilterFields,
 } from "./filter-tree";
 
@@ -134,15 +133,6 @@ describe("tree helpers", () => {
     const one = createFilterGroup("all", [createFilterCondition("status", ["b", "a"])]);
     const two = createFilterGroup("all", [createFilterCondition("status", ["a", "b"])]);
     expect(advancedFilterSignature(one)).toBe(advancedFilterSignature(two));
-  });
-
-  it("strips the fields a scope fixes", () => {
-    const tree = createFilterGroup("all", [
-      createFilterCondition("relation", ["assigned"]),
-      createFilterGroup("any", [createFilterCondition("project", ["p1"])]),
-    ]);
-    expect(withoutAdvancedFilterFields(tree, ["relation", "project"])).toBeNull();
-    expect(countAdvancedConditions(withoutAdvancedFilterFields(tree, ["project"]))).toBe(1);
   });
 
   it("folds flat property filters into a tree, ANDed like they were", () => {

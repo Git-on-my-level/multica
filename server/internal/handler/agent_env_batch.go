@@ -353,7 +353,7 @@ func (h *Handler) batchUpdateOneAgentEnv(r *http.Request, wsUUID pgtype.UUID, me
 		WorkspaceID: locked.WorkspaceID,
 		IssueID:     pgtype.UUID{},
 		ActorType:   pgtype.Text{String: "member", Valid: true},
-		ActorID:     parseUUID(uuidToString(member.UserID)),
+		ActorID:     member.UserID,
 		Action:      agentEnvActivityUpdated,
 		Details:     details,
 	}); err != nil {

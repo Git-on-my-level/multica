@@ -438,13 +438,7 @@ func prepareCursorMcpLoginWorkDir(envRoot, workDir string) (string, error) {
 // Only a project inside the task's env root is touched. Any other project (an
 // in-place local directory, or a git repository enclosing the workdir) is one
 // the user works in too, and its mcp-auth.json is the user's own login.
-func linkCursorUserMcpAuth(userDataDir, envRoot, workDir, mcpAuthSource, mcpAuthStore string, logger *slog.Logger) string {
-	dir, _ := linkCursorUserMcpAuthMirror(userDataDir, envRoot, workDir, mcpAuthSource, mcpAuthStore, logger)
-	return dir
-}
-
-// linkCursorUserMcpAuthMirror is linkCursorUserMcpAuth that also returns the
-// mirror keeping the task's login copy in step.
+// It also returns the mirror keeping the task's login copy in step.
 func linkCursorUserMcpAuthMirror(userDataDir, envRoot, workDir, mcpAuthSource, mcpAuthStore string, logger *slog.Logger) (string, *CursorMcpAuthMirror) {
 	if userDataDir == "" || envRoot == "" || workDir == "" || (strings.TrimSpace(mcpAuthSource) == "" && mcpAuthStore == "") {
 		return "", nil

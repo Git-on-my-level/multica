@@ -396,3 +396,18 @@ start = "%s"
 		})
 	}
 }
+
+func TestManagerPersistLockedCleansUpTmpOnRenameFailure(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	envID := "env-rename-fail"
+	statePath := filepath.Join(dir, envID, stateFile)
+	// Place a directory at state.json so os.Rename fails cleanly.
+	if err := os.MkdirAll(statePath, 0o700); err != nil {
+		t.Fatalf("seed blocking dir: %v", err)
+	}
+	m.persistLocked(&entry{rec: record{ID: envID, Name: "api", State: StateStarting}})
+	if _, err := os.Stat(statePath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("expected temp file %s to be removed after rename failure, stat err = %v", statePath+".tmp", err)
+	}
+}

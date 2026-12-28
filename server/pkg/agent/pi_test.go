@@ -1054,7 +1054,8 @@ func TestStripPiToolCallMarkup(t *testing.T) {
 		`before <|turn>model after`: "before  after",
 	}
 	for in, want := range tests {
-		got := stripPiToolCallMarkup(in)
+		var buf strings.Builder
+		got := drainPiTextBuffer(&buf, in) + flushPiTextBuffer(&buf)
 		if got != want {
 			t.Fatalf("unexpected stripped text: %q, want %q", got, want)
 		}

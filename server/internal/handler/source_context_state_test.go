@@ -36,10 +36,10 @@ func TestSourceContextChangeReasonsSeparateContentFromLiveIdentityMetadata(t *te
 	current.CommentThread[0].Attachments[0].SourceAttachmentID = ""
 	current.CommentThread[0].Author.Name = "Alice Renamed"
 
-	if got := sourceContextIssueChangeReasons(captured.SourceIssue, current.SourceIssue); len(got) != 0 {
+	if got := sourceContextIssueChangeDetails(captured.SourceIssue, current.SourceIssue).Reasons; len(got) != 0 {
 		t.Fatalf("identity-only issue reasons = %v, want none", got)
 	}
-	if got := sourceContextThreadChangeReasons(captured, current); len(got) != 0 {
+	if got := sourceContextThreadChangeDetails(captured, current).Reasons; len(got) != 0 {
 		t.Fatalf("author-rename path reasons = %v, want none", got)
 	}
 
@@ -70,8 +70,8 @@ func TestSourceContextChangeReasonsSeparateContentFromLiveIdentityMetadata(t *te
 		t.Run(test.name, func(t *testing.T) {
 			value := sourceContextStateFixture()
 			test.mutate(&value)
-			got := sourceContextIssueChangeReasons(captured.SourceIssue, value.SourceIssue)
-			got = append(got, sourceContextThreadChangeReasons(captured, value)...)
+			got := sourceContextIssueChangeDetails(captured.SourceIssue, value.SourceIssue).Reasons
+			got = append(got, sourceContextThreadChangeDetails(captured, value).Reasons...)
 			if !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("reasons = %v, want %v", got, test.want)
 			}
@@ -111,15 +111,15 @@ func TestSourceContextAttachmentReferencesCompareBySourceIdentity(t *testing.T) 
 	captured.CommentThread[0].Content = "See ![image](" + stableURL(cloneID) + ")"
 	current.CommentThread[0].Content = "See ![image](https://cdn.test/workspaces/ws/" + sourceID + ".png)"
 
-	if got := sourceContextIssueChangeReasons(captured.SourceIssue, current.SourceIssue); len(got) != 0 {
+	if got := sourceContextIssueChangeDetails(captured.SourceIssue, current.SourceIssue).Reasons; len(got) != 0 {
 		t.Fatalf("equivalent issue attachment references reasons = %v, want none", got)
 	}
-	if got := sourceContextThreadChangeReasons(captured, current); len(got) != 0 {
+	if got := sourceContextThreadChangeDetails(captured, current).Reasons; len(got) != 0 {
 		t.Fatalf("equivalent comment attachment references reasons = %v, want none", got)
 	}
 
 	current.CommentThread[0].Content = "See ![renamed](https://cdn.test/workspaces/ws/" + sourceID + ".png)"
-	if got := sourceContextThreadChangeReasons(captured, current); !reflect.DeepEqual(got, []string{sourceContextChangeCommentThread}) {
+	if got := sourceContextThreadChangeDetails(captured, current).Reasons; !reflect.DeepEqual(got, []string{sourceContextChangeCommentThread}) {
 		t.Fatalf("attachment label edit reasons = %v, want comment thread", got)
 	}
 }
@@ -183,7 +183,7 @@ func TestSourceContextChangeReasonsTreatEveryCommentAsPartOfTheThread(t *testing
 		t.Run(test.name, func(t *testing.T) {
 			captured, current := fixture()
 			test.mutate(&current)
-			if got := sourceContextThreadChangeReasons(captured, current); !reflect.DeepEqual(got, test.want) {
+			if got := sourceContextThreadChangeDetails(captured, current).Reasons; !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("reasons = %v, want %v", got, test.want)
 			}
 		})

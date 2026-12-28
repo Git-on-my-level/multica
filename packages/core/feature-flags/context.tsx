@@ -96,13 +96,3 @@ export function useVariant(key: string, defaultValue: string): string {
   if (!value) return defaultValue;
   return value.service.variant(key, value.ctx, defaultValue);
 }
-
-/**
- * Escape hatch for diagnostic overlays that need direct Service access.
- * Returns `null` outside a provider so callers must guard explicitly —
- * this is intentional: random component code should use {@link useFlag},
- * not the raw Service.
- */
-export function useFeatureFlagService(): FeatureFlagService | null {
-  return useContext(FeatureFlagContext)?.service ?? null;
-}

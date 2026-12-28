@@ -5,32 +5,6 @@ import (
 	"strings"
 )
 
-// repoNameFromURL extracts a short directory name from a git remote URL.
-// e.g. "https://github.com/org/my-repo.git" → "my-repo"
-func repoNameFromURL(url string) string {
-	// Strip trailing slashes and .git suffix.
-	url = strings.TrimRight(url, "/")
-	url = strings.TrimSuffix(url, ".git")
-
-	// Take the last path segment.
-	if i := strings.LastIndex(url, "/"); i >= 0 {
-		url = url[i+1:]
-	}
-	// Also handle SSH-style "host:org/repo".
-	if i := strings.LastIndex(url, ":"); i >= 0 {
-		url = url[i+1:]
-		if j := strings.LastIndex(url, "/"); j >= 0 {
-			url = url[j+1:]
-		}
-	}
-
-	name := strings.TrimSpace(url)
-	if name == "" {
-		return "repo"
-	}
-	return name
-}
-
 // taskKeyLen is how many hex chars of the task id identify a task in a path or
 // a branch name. Every char here is spent twice — the env root prefixes the
 // agent's whole workdir, and the branch name becomes a path under

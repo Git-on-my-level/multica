@@ -51,10 +51,6 @@ export interface UploadedDraftUpload extends DraftUploadBase {
 export type DraftUpload = PendingDraftUpload | UploadedDraftUpload;
 
 /** True for a completed upload (narrows to {@link UploadedDraftUpload}). */
-export function isUploaded(u: DraftUpload): u is UploadedDraftUpload {
-  return u.status === "uploaded";
-}
-
 /** The completed attachment rows, in order. The submit-bindable set. */
 export function uploadedAttachments(uploads: readonly DraftUpload[]): Attachment[] {
   const out: Attachment[] = [];
