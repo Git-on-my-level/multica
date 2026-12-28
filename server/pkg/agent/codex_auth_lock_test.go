@@ -17,9 +17,11 @@ func TestCodexExecuteSerializesOnlySharedOAuthTurns(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		shared     bool
+		copied     bool
 		wantActive int64
 	}{
 		{name: "shared grant", shared: true, wantActive: 1},
+		{name: "copied shared grant", shared: true, copied: true, wantActive: 1},
 		{name: "independent grants", wantActive: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -44,7 +46,15 @@ func TestCodexExecuteSerializesOnlySharedOAuthTurns(t *testing.T) {
 				}
 				auth := filepath.Join(home, "auth.json")
 				if tc.shared {
-					if err := os.Symlink(sharedAuth, auth); err != nil {
+					if tc.copied {
+						raw, err := os.ReadFile(sharedAuth)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(auth, raw, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					} else if err := os.Symlink(sharedAuth, auth); err != nil {
 						t.Fatal(err)
 					}
 				} else {
@@ -55,10 +65,14 @@ func TestCodexExecuteSerializesOnlySharedOAuthTurns(t *testing.T) {
 			maxActiveCodexLaunchesObserved.Store(0)
 			results := make(chan Result, len(homes))
 			for _, home := range homes {
+				env := map[string]string{"CODEX_HOME": home}
+				if tc.shared {
+					env["MULTICA_CODEX_AUTH_SOURCE"] = sharedAuth
+				}
 				go func() {
 					backend, err := New("codex", Config{
 						ExecutablePath: fakePath,
-						Env:            map[string]string{"CODEX_HOME": home},
+						Env:            env,
 						Logger:         slog.Default(),
 					})
 					if err != nil {
@@ -99,7 +113,7 @@ func TestCodexAuthLockSkipsNonRotatingCredentials(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"OPENAI_API_KEY":"test-only"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	lockPath, err := codexAuthLockPath(home)
+	lockPath, err := codexAuthLockPath(home, "")
 	if err != nil {
 		t.Fatal(err)
 	}

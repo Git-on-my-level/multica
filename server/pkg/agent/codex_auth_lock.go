@@ -22,8 +22,8 @@ const codexAuthLockRetryInterval = 20 * time.Millisecond
 // The lock is a sidecar beside the resolved shared auth.json, never Codex's
 // own auth.lock. It is held only for the active turn, so an idle warm process
 // does not starve other threads. The kernel releases it if the daemon dies.
-func acquireCodexAuthLock(ctx context.Context, codexHome string) (func(), error) {
-	lockPath, err := codexAuthLockPath(codexHome)
+func acquireCodexAuthLock(ctx context.Context, codexHome, authSource string) (func(), error) {
+	lockPath, err := codexAuthLockPath(codexHome, authSource)
 	if err != nil || lockPath == "" {
 		return func() {}, err
 	}
@@ -49,11 +49,14 @@ func acquireCodexAuthLock(ctx context.Context, codexHome string) (func(), error)
 
 // codexAuthLockPath returns the lock for a refreshable ChatGPT grant. Other
 // credential types do not rotate a shared refresh token and stay concurrent.
-func codexAuthLockPath(codexHome string) (string, error) {
+func codexAuthLockPath(codexHome, authSource string) (string, error) {
 	if strings.TrimSpace(codexHome) == "" {
 		return "", nil
 	}
 	authPath := filepath.Join(codexHome, "auth.json")
+	if strings.TrimSpace(authSource) != "" {
+		authPath = authSource
+	}
 	resolved, err := filepath.EvalSymlinks(authPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil
