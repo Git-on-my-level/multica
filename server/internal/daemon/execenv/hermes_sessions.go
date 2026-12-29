@@ -412,3 +412,67 @@ func PruneHermesSessionStores(daemonProfile string, retention time.Duration, now
 	}
 	return removed, bytesFreed
 }
+
+// RotateOversizedHermesSessionDB removes a conversation's state.db SQLite
+// family when its combined size (state.db plus -wal/-shm journals) exceeds
+// maxBytes, so long-lived standing issues start a fresh Hermes session instead
+// of replaying multi-week transcripts cold after provider KV-cache expiry.
+//
+// Fails safe when a live Hermes gateway holds gateway.lock in hermesHome:
+// returns (false, total, nil) without touching the database.
+func RotateOversizedHermesSessionDB(hermesHome string, maxBytes int64, logger *slog.Logger) (rotated bool, sizeBytes int64, err error) {
+	if hermesHome == "" || maxBytes <= 0 {
+		return false, 0, nil
+	}
+	entries, err := os.ReadDir(hermesHome)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, 0, nil
+		}
+		return false, 0, fmt.Errorf("read hermes home %s: %w", hermesHome, err)
+	}
+	var total int64
+	for _, entry := range entries {
+		if !isHermesSessionDBFamilyEntry(entry.Name()) || !entry.Type().IsRegular() {
+			continue
+		}
+		info, statErr := entry.Info()
+		if statErr != nil {
+			continue
+		}
+		total += info.Size()
+	}
+	if total <= maxBytes {
+		return false, total, nil
+	}
+
+	root, err := os.OpenRoot(hermesHome)
+	if err != nil {
+		return false, total, fmt.Errorf("open hermes home root %s: %w", hermesHome, err)
+	}
+	defer root.Close()
+
+	lockFile, lockErr := openHermesGatewayLock(root)
+	if lockErr == nil {
+		defer lockFile.Close()
+		held, tryErr := tryLockHermesGateway(lockFile)
+		if tryErr != nil {
+			return false, total, fmt.Errorf("probe hermes gateway lock in %s: %w", hermesHome, tryErr)
+		}
+		if held {
+			if logger != nil {
+				logger.Warn("execenv: skipping hermes session rotation because gateway.lock is held",
+					"hermes_home", hermesHome, "size_bytes", total, "max_bytes", maxBytes)
+			}
+			return false, total, nil
+		}
+		defer func() { _ = unlockHermesGateway(lockFile) }()
+	} else if !os.IsNotExist(lockErr) {
+		return false, total, fmt.Errorf("open hermes gateway lock in %s: %w", hermesHome, lockErr)
+	}
+
+	if err := removeHermesSessionDBFamily(hermesHome); err != nil {
+		return false, total, fmt.Errorf("remove oversized hermes session db in %s: %w", hermesHome, err)
+	}
+	return true, total, nil
+}
