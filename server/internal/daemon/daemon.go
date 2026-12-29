@@ -7882,6 +7882,31 @@ func gateCodexResumeToRolloutPresence(task *Task, taskCtx *execenv.TaskContextFo
 	task.PriorSessionResumeUnavailable = true
 }
 
+// gateHermesResumeToSessionBudget rotates an oversized persistent Hermes
+// state.db before launch so standing issues do not replay multi-week
+// transcripts cold after provider KV-cache expiry. Skipped when disabled
+// (maxBytes <= 0) or when RequireSameSession demands the exact prior session.
+func gateHermesResumeToSessionBudget(task *Task, taskCtx *execenv.TaskContextForEnv, provider, hermesHome string, maxBytes int64, taskLog *slog.Logger) {
+	if provider != "hermes" || task.PriorSessionID == "" || hermesHome == "" || maxBytes <= 0 || task.RequireSameSession {
+		return
+	}
+	rotated, sizeBytes, err := execenv.RotateOversizedHermesSessionDB(hermesHome, maxBytes, taskLog)
+	if err != nil {
+		taskLog.Warn("hermes session budget check failed; keeping prior session",
+			"session_id", task.PriorSessionID, "hermes_home", hermesHome, "error", err)
+		return
+	}
+	if !rotated {
+		return
+	}
+	taskLog.Info("dropping prior hermes session: state.db exceeded resume budget; starting a fresh session",
+		"session_id", task.PriorSessionID, "hermes_home", hermesHome, "size_bytes", sizeBytes, "max_bytes", maxBytes)
+	task.PriorSessionID = ""
+	taskCtx.PriorSessionResumed = false
+	taskCtx.PriorSessionResumeUnavailable = true
+	task.PriorSessionResumeUnavailable = true
+}
+
 const (
 	// codexRolloutFlushWait bounds how long the daemon waits for Codex to finish
 	// writing a session's rollout into the per-task store before treating that
@@ -9593,6 +9618,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		// conversation Codex will silently restart from scratch.
 		if reachable {
 			gateCodexResumeToRolloutPresence(&task, &taskCtx, provider, env.CodexHome, taskLog)
+			gateHermesResumeToSessionBudget(&task, &taskCtx, provider, env.HermesHome, d.cfg.HermesResumeMaxBytes, taskLog)
 		}
 		return reachable
 	}
