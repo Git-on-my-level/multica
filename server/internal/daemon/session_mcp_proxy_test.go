@@ -1259,10 +1259,6 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      if [ "$a" -eq 1 ]; then
-        sleep 5
-        exit 0
-      fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"userAgent":"codex-retry-test"}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
@@ -1271,6 +1267,13 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr-retry"}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
+      if [ "$a" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"t-1"}}}\n' "$id"
+        printf '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-retry","turn":{"id":"t-1"}}}\n'
+        echo 'failed to refresh available models: timeout waiting for child process to exit' >&2
+        sleep 5
+        exit 0
+      fi
       code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$apps_url" || echo 000)
       echo "$code" > "`+captureDir+`/attempt2_mcp_status.txt"
       old_url=$(head -n 1 "`+captureDir+`/urls.log")
@@ -1313,11 +1316,12 @@ done
 				activeStores:    make(map[string]int),
 				agentVersions:   map[string]string{"codex": "0.118.0"},
 				cfg: Config{
-					WorkspacesRoot:        workspacesRoot,
-					AgentTimeout:          15 * time.Second,
-					CodexHandshakeTimeout: 1 * time.Second,
-					ServerBaseURL:         appsSrv.URL,
-					Agents:                map[string]AgentEntry{"codex": {Path: fakeCodex}},
+					WorkspacesRoot:                  workspacesRoot,
+					AgentTimeout:                    15 * time.Second,
+					CodexHandshakeTimeout:           1 * time.Second,
+					CodexFirstTurnNoProgressTimeout: 300 * time.Millisecond,
+					ServerBaseURL:                   appsSrv.URL,
+					Agents:                          map[string]AgentEntry{"codex": {Path: fakeCodex}},
 				},
 			}
 			defer d.closeSessionMCPProxy()

@@ -5363,12 +5363,12 @@ func (s *TaskService) ClaimTasksForRuntimesWithAdmissionAndRecovery(ctx context.
 	// schedule or bounded DB backstop is due. Ordinary runtimes are checked as
 	// a group to keep their backstops aligned. An admitted agent contributes
 	// at most one exact stale dispatch to the same priority-ordered UPDATE.
-	runtimeKeys := make([]string, 0, len(reclaimIDs))
+	reclaimKeys := make([]string, 0, len(reclaimIDs))
 	for _, rid := range reclaimIDs {
-		runtimeKeys = append(runtimeKeys, util.UUIDToString(rid))
+		reclaimKeys = append(reclaimKeys, util.UUIDToString(rid))
 	}
 	checkStarted := time.Now()
-	dueKeys := s.ReclaimCheck.DueRuntimeIDs(ctx, runtimeKeys, checkStarted)
+	dueKeys := s.ReclaimCheck.DueRuntimeIDs(ctx, reclaimKeys, checkStarted)
 	var reclaimed []db.AgentTaskQueue
 	var reclaimCheckAfter time.Time
 	if len(dueKeys) > 0 {
@@ -5398,7 +5398,7 @@ func (s *TaskService) ClaimTasksForRuntimesWithAdmissionAndRecovery(ctx context.
 		// The UPDATE's fixed setup/locking cost dominates array width. Query and
 		// advance the complete machine-level set together so per-runtime backstops
 		// cannot drift into one UPDATE on almost every daemon poll.
-		checkedKeys := runtimeKeys
+		checkedKeys := reclaimKeys
 		if len(admission) > 0 {
 			// An exact recovery permit cannot settle a runtime-wide hint.
 			checkedKeys = make([]string, 0, len(ordinaryIDs))
@@ -5440,11 +5440,15 @@ func (s *TaskService) ClaimTasksForRuntimesWithAdmissionAndRecovery(ctx context.
 	// forceRechecked acknowledges the forced runtimes that step 5 confirms idle,
 	// so every other forced runtime stays forced (see the doc comment).
 	forceRechecked := make([]string, 0, len(forceRecheck))
-	// One pipelined round trip probes every runtime in the batch (runtimeKeys
+	// One pipelined round trip probes every runtime in the batch (uniqueKeys
 	// is index-aligned with uniqueIDs), instead of one or more per runtime.
-	emptyProbes := s.EmptyClaim.Probe(ctx, runtimeKeys)
+	uniqueKeys := make([]string, 0, len(uniqueIDs))
+	for _, rid := range uniqueIDs {
+		uniqueKeys = append(uniqueKeys, util.UUIDToString(rid))
+	}
+	emptyProbes := s.EmptyClaim.Probe(ctx, uniqueKeys)
 	for i, rid := range uniqueIDs {
-		key := runtimeKeys[i]
+		key := uniqueKeys[i]
 		_, forced := forceRecheck[key]
 		if _, restricted := admission[rid]; !restricted && !forced && emptyProbes[i].Empty {
 			continue
@@ -5517,10 +5521,14 @@ func (s *TaskService) ClaimTasksForRuntimesWithAdmissionAndRecovery(ctx context.
 
 	// 6. Claim once per agent through the runtime-scoped helper, preserving
 	// per-(issue, agent) serialization, capacity caps, and dispatch side effects.
-	triedAgents := make(map[string]struct{}, len(candidates))
+	// Exclude admission-restricted agents whose single permit was already
+	// consumed by a step-2 reclaim, and mark an agent consumed once a claim
+	// succeeds (while leaving unallowed/unclaimed candidate runtimes free to
+	// fall through to another eligible pooled runtime in the same batch).
+	consumedAgents := make(map[string]struct{}, len(candidates))
 	for _, task := range reclaimed {
 		if _, restricted := admission[task.RuntimeID]; restricted {
-			triedAgents[util.UUIDToString(task.AgentID)] = struct{}{}
+			consumedAgents[util.UUIDToString(task.AgentID)] = struct{}{}
 		}
 	}
 	// Candidate rows per agent for the claim-decision scope; see the singular
@@ -5539,6 +5547,9 @@ func (s *TaskService) ClaimTasksForRuntimesWithAdmissionAndRecovery(ctx context.
 		}
 
 		agentKey := util.UUIDToString(candidates[i].AgentID)
+		if _, done := consumedAgents[agentKey]; done {
+			continue
+		}
 		scope := claimScope{claimPath: claimPathBatch, candidates: candidatesByAgent[agentKey]}
 		if permits, restricted := admission[candidates[i].RuntimeID]; restricted {
 			permit, allowed := permits[candidates[i].AgentID]
@@ -5566,6 +5577,7 @@ func (s *TaskService) ClaimTasksForRuntimesWithAdmissionAndRecovery(ctx context.
 		if task == nil {
 			continue
 		}
+		consumedAgents[agentKey] = struct{}{}
 		// The SQL claim is scoped to the candidate runtime. Retain this guard as
 		// a defensive contract check so a future query change cannot route work
 		// to a runtime this daemon does not host.

@@ -1548,9 +1548,12 @@ func TestPiBackendReportsSessionIDWhileTheTurnIsInFlight(t *testing.T) {
 		script := piEventStreamScript([]string{`{"type":"agent_start"}`}) + "exec sleep 300\n"
 		writeTestExecutable(t, fakePath, []byte(script))
 
-		backend, err := ResolveBackend("omp", Config{ExecutablePath: fakePath, Logger: slog.Default()})
-		if err != nil {
-			t.Fatalf("ResolveBackend(omp): %v", err)
+		// Fork uses native ACP ompBackend for ResolveBackend("omp", ...);
+		// construct piBackend directly to exercise Pi's omp-label session path.
+		backend := &piBackend{
+			cfg:               Config{ExecutablePath: fakePath, Logger: slog.Default()},
+			defaultExecutable: "omp",
+			providerLabel:     "omp",
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())

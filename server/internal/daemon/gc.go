@@ -305,10 +305,12 @@ func (d *Daemon) gcWorkspaceWithContext(ctx context.Context, wsDir string, stats
 		if metaErr == nil && meta.LocalDirectory {
 			stats.localDirectoriesRetained++
 		}
-		if metaErr == nil && meta.Kind == execenv.GCKindIssue && strings.TrimSpace(meta.IssueID) != "" {
-			if removal, expired := d.issueWorkspaceLifetime(taskDir, meta); expired {
-				cleanedHere += d.applyGCActionWithChatMeta(ctx, taskDir, gcActionClean, stats, meta, removal)
-				continue
+		if metaErr == nil {
+			if meta.Kind == execenv.GCKindIssue && strings.TrimSpace(meta.IssueID) != "" {
+				if removal, expired := d.issueWorkspaceLifetime(taskDir, meta); expired {
+					cleanedHere += d.applyGCActionWithChatMeta(ctx, taskDir, gcActionClean, stats, meta, removal)
+					continue
+				}
 			}
 			if workspaceID := strings.TrimSpace(meta.WorkspaceID); workspaceID != "" {
 				candidate := gcCandidate{taskDir: taskDir, meta: meta}
@@ -636,7 +638,7 @@ func (d *Daemon) applyGCActionWithContext(ctx context.Context, taskDir string, a
 				return 0
 			}
 		}
-		bytes, removed := d.cleanTaskDir(taskDir)
+		bytes, removed := d.cleanTaskDirWithClaim(taskDir, claim, checkedMeta)
 		if !removed {
 			stats.skipped++
 			return 0

@@ -89,12 +89,10 @@ func TestMuseAppInfrastructureRecoveryPolicies(t *testing.T) {
 					dbfx.Exec(t, `UPDATE agent_runtime SET provider='codex' WHERE id=$1`, runtimeID)
 				}
 				if path != "restart" {
-					dbfx.Exec(t, `UPDATE agent_runtime SET last_seen_at=now()-interval '4 hours' WHERE id=$1`, runtimeID)
-					if path == "offline" {
-						// Fork contract (SCA-483): the offline grace is measured from
-						// updated_at, the offline-transition stamp, not last_seen_at.
-						dbfx.Exec(t, `UPDATE agent_runtime SET status='offline', updated_at=now()-interval '4 hours' WHERE id=$1`, runtimeID)
-					}
+					// Upstream MUL-10946: FailStaleTasks only times out running tasks on
+					// non-online runtimes. Fork contract (SCA-483): offline grace is
+					// measured from updated_at, the offline-transition stamp.
+					dbfx.Exec(t, `UPDATE agent_runtime SET status='offline', last_seen_at=now()-interval '4 hours', updated_at=now()-interval '4 hours' WHERE id=$1`, runtimeID)
 				}
 				var rows []db.AgentTaskQueue
 				var err error

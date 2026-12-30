@@ -1203,11 +1203,6 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				resCh <- Result{Status: "failed", Error: "codex attempt closed without result"}
 				return
 			}
-			if opts.RequireSameSession || !result.codexStartupRefreshRetrySafe || attempt == 2 {
-				flushHeldPins()
-				resCh <- result
-				return
-			}
 			retryReason := ""
 			switch {
 			case result.codexInitializeRetrySafe:
@@ -1215,7 +1210,7 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			case result.codexStartupRefreshRetrySafe:
 				retryReason = "model_catalog_refresh"
 			}
-			if retryReason == "" || attempt == 2 {
+			if retryReason == "" || attempt == 2 || (opts.RequireSameSession && retryReason == "model_catalog_refresh") {
 				flushHeldPins()
 				resCh <- result
 				return

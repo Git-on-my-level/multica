@@ -451,6 +451,7 @@ func TestMissedSteerWaitsForAnActiveSuccessor(t *testing.T) {
 	testutil.Call(t, testHandler.CreateComment, withURLParam(
 		newRequest(http.MethodPost, "/api/issues/"+f.issueID+"/comments", map[string]any{
 			"content": agentMention("Supplement", f.agentID) + " next round", "parent_id": c.ID,
+			"steer_task_ids": []string{},
 		}), "id", f.issueID)).Want(http.StatusCreated).JSON(&next)
 	var successor string
 	dbfx.QueryRow(t, `UPDATE agent_task_queue SET status = 'dispatched', dispatched_at = now(), delivered_comment_ids = ARRAY[trigger_comment_id]

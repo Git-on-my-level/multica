@@ -7227,6 +7227,9 @@ type TaskFailRequest struct {
 	RetiredSessionID string `json:"retired_session_id,omitempty"`
 	// NoToolCallsStarted: older daemons and incomplete transcripts leave this proof unset.
 	NoToolCallsStarted bool `json:"no_tool_calls_started,omitempty"`
+	// ProcessCleanupCheck: the daemon keeps checking an unconfirmed cleanup;
+	// later work waits in the queue until ConfirmTaskProcessCleanup or expiry.
+	ProcessCleanupCheck bool `json:"process_cleanup_check,omitempty"`
 }
 
 func (r TaskFailRequest) protocolRequest() protocol.TaskFailRequest {
@@ -7241,6 +7244,7 @@ func (r TaskFailRequest) protocolRequest() protocol.TaskFailRequest {
 		RetiredSessionID:               r.RetiredSessionID,
 		NoToolCallsStarted:             r.NoToolCallsStarted,
 		AutopilotOverloadWithoutOutput: r.AutopilotOverloadWithoutOutput,
+		ProcessCleanupCheck:            r.ProcessCleanupCheck,
 	}
 }
 

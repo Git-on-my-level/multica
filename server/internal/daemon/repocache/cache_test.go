@@ -3002,8 +3002,9 @@ func TestReconcileCoAuthoredByHookInCheckoutMigratesReleasedHook(t *testing.T) {
 	if _, err := os.Stat(hookPath); err != nil {
 		t.Fatalf("precondition: isolated checkout should carry its own hook: %v", err)
 	}
-	// Roll it back to what the previous release installed.
-	if err := os.WriteFile(hookPath, []byte(releasedUngatedHook), 0o755); err != nil {
+	// Roll it back to what the previous release installed (atomic rename avoids
+	// Linux ETXTBSY when concurrent parallel tests fork while writing an executable).
+	if err := writeHookFile(hookPath, releasedUngatedHook); err != nil {
 		t.Fatalf("seed previous-release hook: %v", err)
 	}
 	if msg := commitInWorktree(t, result.Path, "a.txt", "before the toggle"); !strings.Contains(msg, "Co-authored-by: multica-agent") {

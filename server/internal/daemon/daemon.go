@@ -2347,8 +2347,10 @@ func (d *Daemon) recordWSHeartbeatAck(runtimeID string) {
 	if runtimeID == "" {
 		return
 	}
+	now := time.Now()
 	d.wsHBMu.Lock()
-	d.wsHBLastAck[runtimeID] = time.Now()
+	d.wsHBLastAck[runtimeID] = now
+	d.wsLastReceive = now
 	d.wsHBMu.Unlock()
 }
 
@@ -11865,6 +11867,15 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		defer close(initialReceiptDone)
 		d.reportContextReceipt(receiptCtx, task.ID, initialReceipt, taskLog)
 	})
+	reportFreshReceipt := func(in contextReceiptInput) {
+		in.ResumedSession = false
+		in.FreshRetry = true
+		receipt := buildContextReceipt(in)
+		preLaunchWG.Go(func() {
+			<-initialReceiptDone
+			d.reportContextReceipt(receiptCtx, task.ID, receipt, taskLog)
+		})
+	}
 
 	// A task without a prior session renders the full request and every
 	// context baseline. The backend calls this only when the live resume
@@ -12016,14 +12027,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		receiptInput.TaskCtx = taskCtx
 		receiptInput.Skills = env.SkillReceipts(provider, taskCtx.AgentSkills)
 		receiptInput.ExistingInstructions = execenv.ExistingRuntimeConfigContent(env.WorkDir, provider)
-		retryReceipt := buildContextReceipt(receiptInput)
-		preLaunchWG.Add(1)
-		go func(reqCtx context.Context) {
-			defer preLaunchWG.Done()
-			receiptCtx, receiptCancel := context.WithTimeout(reqCtx, 5*time.Second)
-			defer receiptCancel()
-			d.reportContextReceipt(receiptCtx, task.ID, retryReceipt, taskLog)
-		}(ctx)
+		reportFreshReceipt(receiptInput)
 		return freshPrompt, nil
 	}
 
@@ -12088,6 +12092,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			// poisoned first result is the one kept.
 			lastAttempt = retryResult
 		}
+	} else if fresh := fallbackPrompt.Load(); fresh != nil {
+		receiptInput.Prompt = execOpts.ResumeContinuityNotice + *fresh
+		reportFreshReceipt(receiptInput)
 	}
 
 	// Fork: a run that failed on a spent plan window re-runs on the next pool

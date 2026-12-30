@@ -88,9 +88,21 @@ func TestPiExecuteOutputTokenLimit(t *testing.T) {
 			if err := os.WriteFile(sessionPath, []byte("{}\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			backend, err := ResolveBackend(tc.runtimeID, Config{ExecutablePath: fake, Logger: slog.Default()})
-			if err != nil {
-				t.Fatal(err)
+			var backend Backend
+			if tc.runtimeID == "omp" {
+				// Fork uses native ACP ompBackend for ResolveBackend("omp", ...);
+				// construct piBackend directly to exercise Pi's omp print path.
+				backend = &piBackend{
+					cfg:               Config{ExecutablePath: fake, Logger: slog.Default()},
+					defaultExecutable: "omp",
+					providerLabel:     "omp",
+				}
+			} else {
+				var err error
+				backend, err = ResolveBackend(tc.runtimeID, Config{ExecutablePath: fake, Logger: slog.Default()})
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
