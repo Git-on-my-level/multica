@@ -38,6 +38,12 @@ PROTECTED_GATE_FILES = frozenset((
 ))
 PROTECTED_GATE_PREFIXES = (".github/workflows/",)
 MIGRATION_RE = re.compile(r"^(\d+)_.*\.(up|down)\.sql$")
+DESTRUCTIVE_SQL_RE = re.compile(r"\bDROP\s+(?:TABLE|COLUMN)\b", re.IGNORECASE)
+AGGREGATOR_CI_JOBS = frozenset(("backend", "frontend"))
+CODEX_STATE_RE = re.compile(r"<!--\s*codex-review-state:v1\s*(\{.*?\})\s*-->", re.DOTALL)
+CI_ERROR_LINE_RE = re.compile(
+    r"(--- FAIL:|FAIL\s+github\.com/|error TS\d+|Error:|panic:|undefined:|_test\.go:\d+:|##\[error\])"
+)
 
 
 class SyncError(RuntimeError):
@@ -116,6 +122,8 @@ class Config:
     notify_cmd: Path | None = None
     keep_worktrees: int = 2
     local_fork_tests: tuple[str, ...] = LOCAL_FORK_TESTS
+    auto_merge: bool = False
+    codex_review_timeout_seconds: int = 5 * 60
 
 
 @dataclass
@@ -132,6 +140,7 @@ class Receipt:
     pr_url: str | None = None
     ci_run_url: str | None = None
     error: str | None = None
+    auto_merge_skipped_reason: str | None = None
 
 
 def write_report(state_root: Path, receipt: Receipt) -> None:
@@ -211,6 +220,20 @@ def format_notification(state_root: Path, receipt: Receipt) -> str | None:
             lines.append(f"CI: {receipt.ci_run_url}")
         lines.append(f"Report: {state_root / 'reports' / f'{receipt.run_id}.md'}")
         return "\n".join(lines)
+    if receipt.status == "merged":
+        lines = [
+            f"Multica upstream sync MERGED ({receipt.run_id})",
+            f"PR: {receipt.pr_url or 'unknown'}",
+            f"Upstream main: {(receipt.upstream_sha or 'unresolved')[:10]} ({receipt.behind_count} commits merged)",
+            "Merged with a merge commit; multica-01 auto-deploys main within 1h.",
+        ]
+        if receipt.new_migrations:
+            preview = ", ".join(Path(p).name for p in receipt.new_migrations[:6])
+            extra = f" (+{len(receipt.new_migrations) - 6} more)" if len(receipt.new_migrations) > 6 else ""
+            lines.append(f"New SQL migrations ({len(receipt.new_migrations)}): {preview}{extra}")
+        if receipt.ci_run_url:
+            lines.append(f"CI (green): {receipt.ci_run_url}")
+        return "\n".join(lines)
     if receipt.status == "pr_ready":
         lines = [
             f"Multica upstream sync PR READY ({receipt.run_id})",
@@ -218,6 +241,8 @@ def format_notification(state_root: Path, receipt: Receipt) -> str | None:
             f"Upstream main: {(receipt.upstream_sha or 'unresolved')[:10]} ({receipt.behind_count} commits merged)",
             "Merge with a merge commit (do NOT squash); multica-01 auto-deploys main within 1h.",
         ]
+        if receipt.auto_merge_skipped_reason:
+            lines.append(f"Auto-merge skipped: {receipt.auto_merge_skipped_reason}")
         if receipt.new_migrations:
             preview = ", ".join(Path(p).name for p in receipt.new_migrations[:6])
             extra = f" (+{len(receipt.new_migrations) - 6} more)" if len(receipt.new_migrations) > 6 else ""
@@ -325,7 +350,7 @@ def check_install(
                 failures.append("last sync failed; see the latest report")
             elif status == "running" and (time.time() if now is None else now) - latest.stat().st_mtime > 8 * 60 * 60:
                 failures.append("last sync receipt is stale")
-            elif status not in {"pr_ready", "running", "unchanged"}:
+            elif status not in {"pr_ready", "merged", "running", "unchanged"}:
                 failures.append("last sync receipt has an invalid status")
         except (OSError, ValueError, TypeError):
             failures.append("last sync receipt is unreadable")
@@ -446,7 +471,10 @@ class MulticaUpstreamSync:
         self.merge_upstream()
         self.publish_and_verify_pr()
         if self.receipt.status == "running":
-            self.receipt.status = "pr_ready"
+            if self.config.auto_merge and self._maybe_auto_merge():
+                self.receipt.status = "merged"
+            else:
+                self.receipt.status = "pr_ready"
 
     def prepare(self) -> None:
         self.config.state_root.mkdir(parents=True, exist_ok=True)
@@ -790,16 +818,147 @@ Follow FORK.md strictly:
             lines.append("### New SQL migrations\nNone.")
         return "\n".join(lines) + "\n"
 
+    def _collect_failed_ci_excerpt(self, run_id: int, *, budget: int = 12000) -> str:
+        """Collect per-job error excerpts so aggregator footers don't hide real failures."""
+        jobs_res = self.runner(
+            ["gh", "run", "view", str(run_id), "--repo", self.config.fork_repo, "--json", "jobs"],
+            self.candidate, False,
+        )
+        failed_jobs: list[dict[str, Any]] = []
+        if jobs_res.returncode == 0 and jobs_res.stdout.strip():
+            try:
+                all_jobs = json.loads(jobs_res.stdout).get("jobs") or []
+                failed_jobs = [
+                    j for j in all_jobs
+                    if j.get("conclusion") in {"failure", "timed_out"} and j.get("databaseId")
+                ]
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                failed_jobs = []
+        leaf_jobs = [j for j in failed_jobs if j.get("name") not in AGGREGATOR_CI_JOBS]
+        target_jobs = leaf_jobs or failed_jobs
+        if target_jobs:
+            per_job = max(800, budget // min(len(target_jobs), 8))
+            sections: list[str] = [
+                "Failed jobs: " + ", ".join(str(j.get("name") or j.get("databaseId")) for j in target_jobs)
+            ]
+            for job in target_jobs[:8]:
+                jid = job["databaseId"]
+                jname = str(job.get("name") or jid)
+                jlog = self.runner(
+                    ["gh", "api", f"repos/{self.config.fork_repo}/actions/jobs/{jid}/logs"],
+                    self.candidate, False,
+                )
+                raw = jlog.stdout or jlog.stderr or ""
+                if not raw:
+                    continue
+                lines = raw.splitlines()
+                matched = [ln for ln in lines if CI_ERROR_LINE_RE.search(ln)]
+                snippet_lines = (matched[-30:] if matched else lines[-30:])
+                snippet = "\n".join(snippet_lines)[-per_job:].strip()
+                sections.append(f"=== {jname} ===\n{snippet}")
+            combined = "\n\n".join(sections)
+            append_run_log(
+                self.config.state_root, self.receipt.run_id,
+                f"ci failed summary {run_id}", Result(0, combined, ""),
+                tail_chars=budget,
+            )
+            if len(sections) > 1:
+                return combined[:budget].strip()
+
+        logs = self.runner(
+            ["gh", "run", "view", str(run_id), "--repo", self.config.fork_repo, "--log-failed"],
+            self.candidate, False,
+        )
+        append_run_log(self.config.state_root, self.receipt.run_id, f"ci failed log {run_id}", logs)
+        return (logs.stdout or logs.stderr)[-budget:].strip()
+
+    def _find_destructive_migrations(self) -> list[str]:
+        flagged: list[str] = []
+        for rel in self.receipt.new_migrations:
+            if not rel.endswith(".up.sql"):
+                continue
+            path = self.candidate / rel
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if DESTRUCTIVE_SQL_RE.search(text):
+                flagged.append(Path(rel).name)
+        return flagged
+
+    def _codex_review_clean(self, candidate_sha: str) -> tuple[bool, str]:
+        if not self.receipt.pr_url:
+            return False, "no PR URL"
+        pr_num = self.receipt.pr_url.rstrip("/").split("/")[-1]
+        if not pr_num.isdigit():
+            return False, f"unparseable PR number in {self.receipt.pr_url}"
+        deadline = self.monotonic() + min(self.config.codex_review_timeout_seconds, self.remaining_seconds())
+        while True:
+            res = self.runner(
+                ["gh", "api", f"repos/{self.config.fork_repo}/issues/{pr_num}/comments?per_page=100"],
+                self.candidate, False,
+            )
+            if res.returncode != 0:
+                return False, "could not read PR comments for Codex review"
+            try:
+                comments = json.loads(res.stdout or "[]")
+            except json.JSONDecodeError:
+                return False, "unreadable PR comments JSON"
+            latest_state: dict[str, Any] | None = None
+            for comment in comments:
+                body = str(comment.get("body") or "")
+                match = CODEX_STATE_RE.search(body)
+                if match:
+                    try:
+                        parsed = json.loads(match.group(1))
+                        cr = parsed.get("code_review") if isinstance(parsed, dict) else None
+                        if isinstance(cr, dict):
+                            latest_state = cr
+                    except json.JSONDecodeError:
+                        continue
+            if latest_state and latest_state.get("commit_sha") == candidate_sha:
+                status = latest_state.get("status")
+                if status == "completed":
+                    if latest_state.get("has_unresolved_findings") is False:
+                        return True, "clean"
+                    return False, "Codex review reported unresolved findings"
+                if status != "running":
+                    return False, f"Codex review status={status}"
+            if self.monotonic() >= deadline:
+                return False, "Codex review did not complete cleanly for candidate SHA"
+            self.sleeper(min(self.config.ci_poll_seconds, max(0, deadline - self.monotonic())))
+
+    def _maybe_auto_merge(self) -> bool:
+        assert self.receipt.candidate_sha
+        if not self.receipt.pr_url:
+            self.receipt.auto_merge_skipped_reason = "missing PR URL"
+            return False
+        destructive = self._find_destructive_migrations()
+        if destructive:
+            self.receipt.auto_merge_skipped_reason = (
+                "destructive SQL migration requires review: " + ", ".join(destructive[:4])
+            )
+            return False
+        ok, reason = self._codex_review_clean(self.receipt.candidate_sha)
+        if not ok:
+            self.receipt.auto_merge_skipped_reason = reason
+            return False
+        merge_res = self.runner([
+            "gh", "pr", "merge", self.receipt.pr_url,
+            "--repo", self.config.fork_repo, "--merge", "--delete-branch",
+        ], self.candidate, False)
+        if merge_res.returncode != 0:
+            detail = (merge_res.stderr or merge_res.stdout).strip().splitlines()
+            self.receipt.auto_merge_skipped_reason = (
+                "gh pr merge failed: " + (detail[-1] if detail else f"exit {merge_res.returncode}")
+            )
+            return False
+        return True
+
     def _delegate_ci_fix(self, failed_sha: str, run: dict[str, Any]) -> bool:
         run_id = run.get("databaseId")
         excerpt = ""
         if run_id is not None:
-            logs = self.runner(
-                ["gh", "run", "view", str(run_id), "--repo", self.config.fork_repo, "--log-failed"],
-                self.candidate, False,
-            )
-            append_run_log(self.config.state_root, self.receipt.run_id, f"ci failed log {run_id}", logs)
-            excerpt = (logs.stdout or logs.stderr)[-6000:].strip()
+            excerpt = self._collect_failed_ci_excerpt(int(run_id))
         prompt = f"""CI failed for Multica upstream sync candidate {failed_sha} ({run.get("url") or "no url"}).
 Work only in: {self.candidate}. Do not modify any other checkout or worktree.
 Do not push to any remote, do not merge PRs, and do not modify .github/workflows/*, .github/ci-paths.json, scripts/ci-scope.mjs, or fork contract tests (scripts/install-fork.test.sh, scripts/selfhost-fork-env.test.sh).
@@ -855,6 +1014,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     run.add_argument("--max-turns", type=int, default=None)
     run.add_argument("--max-delegation-attempts", type=int, default=3)
     run.add_argument("--notify-cmd", type=Path, default=None)
+    run.add_argument("--auto-merge", action="store_true",
+                     help="Merge with a merge commit when CI is green, Codex review is clean, and no destructive SQL migrations were added")
     install = commands.add_parser("install", help="Copy units and script without enabling anything")
     install.add_argument("--unit-dir", type=Path, default=DEFAULT_UNIT_DIR)
     install.add_argument("--lib-dir", type=Path, default=DEFAULT_LIB_DIR)
@@ -879,6 +1040,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ci_timeout_seconds=args.ci_timeout_seconds, ci_poll_seconds=args.ci_poll_seconds,
         model=args.model, provider=args.provider, max_turns=args.max_turns,
         max_delegation_attempts=args.max_delegation_attempts, notify_cmd=args.notify_cmd,
+        auto_merge=args.auto_merge,
     )
     now = datetime.now(UTC)
     run_id = now.strftime("%Y%m%d-%H%M%S")
