@@ -1059,7 +1059,7 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 			}
 			if errors.Is(err, repocache.ErrCheckoutPathTaken) {
 				d.logger.Warn("repo checkout rejected", "reason", "path_taken", "url", redact.URLUserinfo(req.URL), "error", redact.URLUserinfo(err.Error()))
-				http.Error(w, redact.URLUserinfo(err.Error()), http.StatusConflict)
+				http.Error(w, redact.URLUserinfo(err.Error())+"; run the checkout from a different directory", http.StatusConflict)
 				return
 			}
 			if errors.Is(err, repocache.ErrInvalidSparsePath) {
