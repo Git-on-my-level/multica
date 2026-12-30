@@ -376,21 +376,41 @@ class MulticaUpstreamSyncTest(unittest.TestCase):
             (mig / "480_safe.up.sql").write_text("CREATE INDEX CONCURRENTLY idx_x ON t(a);\n", encoding="utf-8")
             (mig / "481_drop.up.sql").write_text("ALTER TABLE foo DROP COLUMN bar;\n", encoding="utf-8")
 
+            codex_bot = {"login": "chatgpt-codex-connector[bot]", "type": "Bot"}
             codex_clean = json.dumps([{
+                "user": codex_bot,
+                "body": f'<!-- codex-review-state:v1 {{"code_review":{{"commit_sha":"{CANDIDATE}","has_unresolved_findings":false,"status":"completed"}}}} -->'
+            }])
+            codex_spoofed = json.dumps([{
+                "user": {"login": "random-user", "type": "User"},
                 "body": f'<!-- codex-review-state:v1 {{"code_review":{{"commit_sha":"{CANDIDATE}","has_unresolved_findings":false,"status":"completed"}}}} -->'
             }])
             codex_dirty = json.dumps([{
+                "user": codex_bot,
                 "body": f'<!-- codex-review-state:v1 {{"code_review":{{"commit_sha":"{CANDIDATE}","has_unresolved_findings":true,"status":"completed"}}}} -->'
             }])
 
-            # 1. Clean safe migration + clean Codex -> merges with --merge
+            # 1. Clean safe migration + trusted Codex bot -> merges pinned to exact SHA
             runner = FakeRunner(lambda args, cwd: sync_module.Result(0, codex_clean if args[:2] == ["gh", "api"] else ""))
             engine = make_sync(tmp, runner, auto_merge=True, codex_review_timeout_seconds=0)
             engine.receipt.pr_url = PR_URL
             engine.receipt.candidate_sha = CANDIDATE
             engine.receipt.new_migrations = ["server/migrations/480_safe.up.sql"]
             self.assertTrue(engine._maybe_auto_merge())
-            self.assertTrue(any(c[:3] == ["gh", "pr", "merge"] and "--merge" in c for c in runner.calls))
+            merge_calls = [c for c in runner.calls if c[:3] == ["gh", "pr", "merge"]]
+            self.assertEqual(len(merge_calls), 1)
+            self.assertIn("--merge", merge_calls[0])
+            self.assertIn("--match-head-commit", merge_calls[0])
+            self.assertIn(CANDIDATE, merge_calls[0])
+
+            # 2. Spoofed Codex marker from non-bot user -> ignored and skips merge
+            runner_spoof = FakeRunner(lambda args, cwd: sync_module.Result(0, codex_spoofed if args[:2] == ["gh", "api"] else ""))
+            engine_spoof = make_sync(tmp, runner_spoof, auto_merge=True, codex_review_timeout_seconds=0)
+            engine_spoof.receipt.pr_url = PR_URL
+            engine_spoof.receipt.candidate_sha = CANDIDATE
+            engine_spoof.receipt.new_migrations = ["server/migrations/480_safe.up.sql"]
+            self.assertFalse(engine_spoof._maybe_auto_merge())
+            self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in runner_spoof.calls))
 
             # 2. Destructive migration -> skips merge
             runner2 = FakeRunner(lambda args, cwd: sync_module.Result(0, codex_clean if args[:2] == ["gh", "api"] else ""))

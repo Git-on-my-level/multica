@@ -41,6 +41,7 @@ MIGRATION_RE = re.compile(r"^(\d+)_.*\.(up|down)\.sql$")
 DESTRUCTIVE_SQL_RE = re.compile(r"\bDROP\s+(?:TABLE|COLUMN)\b", re.IGNORECASE)
 AGGREGATOR_CI_JOBS = frozenset(("backend", "frontend"))
 CODEX_STATE_RE = re.compile(r"<!--\s*codex-review-state:v1\s*(\{.*?\})\s*-->", re.DOTALL)
+CODEX_REVIEW_BOT_LOGINS = frozenset(("chatgpt-codex-connector[bot]",))
 CI_ERROR_LINE_RE = re.compile(
     r"(--- FAIL:|FAIL\s+github\.com/|error TS\d+|Error:|panic:|undefined:|_test\.go:\d+:|##\[error\])"
 )
@@ -905,6 +906,13 @@ Follow FORK.md strictly:
                 return False, "unreadable PR comments JSON"
             latest_state: dict[str, Any] | None = None
             for comment in comments:
+                if not isinstance(comment, dict):
+                    continue
+                user = comment.get("user")
+                if not isinstance(user, dict):
+                    continue
+                if user.get("type") != "Bot" or user.get("login") not in CODEX_REVIEW_BOT_LOGINS:
+                    continue
                 body = str(comment.get("body") or "")
                 match = CODEX_STATE_RE.search(body)
                 if match:
@@ -944,7 +952,9 @@ Follow FORK.md strictly:
             return False
         merge_res = self.runner([
             "gh", "pr", "merge", self.receipt.pr_url,
-            "--repo", self.config.fork_repo, "--merge", "--delete-branch",
+            "--repo", self.config.fork_repo,
+            "--merge", "--delete-branch",
+            "--match-head-commit", self.receipt.candidate_sha,
         ], self.candidate, False)
         if merge_res.returncode != 0:
             detail = (merge_res.stderr or merge_res.stdout).strip().splitlines()
