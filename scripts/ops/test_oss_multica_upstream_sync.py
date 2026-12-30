@@ -348,6 +348,90 @@ class MulticaUpstreamSyncTest(unittest.TestCase):
             self.assertEqual(calls["n"], 3)
             self.assertEqual(sleeps, [20, 20])
 
+    def test_collect_failed_ci_excerpt_uses_leaf_job_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            def handle(args, cwd):
+                if args[:4] == ["gh", "run", "view", "500"] and "--json" in args:
+                    return sync_module.Result(0, json.dumps({
+                        "jobs": [
+                            {"databaseId": 1, "name": "backend", "conclusion": "failure"},
+                            {"databaseId": 2, "name": "backend-tests", "conclusion": "failure"},
+                        ]
+                    }))
+                if args[:2] == ["gh", "api"] and "jobs/2/logs" in args[2]:
+                    return sync_module.Result(0, "ok pkg/a\n--- FAIL: TestFoo (0.01s)\n    foo_test.go:12: boom\n")
+                return sync_module.Result(0)
+
+            engine = make_sync(Path(td), FakeRunner(handle))
+            excerpt = engine._collect_failed_ci_excerpt(500)
+            self.assertIn("=== backend-tests ===", excerpt)
+            self.assertIn("--- FAIL: TestFoo", excerpt)
+            self.assertNotIn("=== backend ===", excerpt)
+
+    def test_auto_merge_merges_clean_pr_and_blocks_destructive_or_codex_findings(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mig = tmp / "state" / "worktrees" / "20261209-020000" / "server" / "migrations"
+            mig.mkdir(parents=True)
+            (mig / "480_safe.up.sql").write_text("CREATE INDEX CONCURRENTLY idx_x ON t(a);\n", encoding="utf-8")
+            (mig / "481_drop.up.sql").write_text("ALTER TABLE foo DROP COLUMN bar;\n", encoding="utf-8")
+
+            codex_bot = {"login": "chatgpt-codex-connector[bot]", "type": "Bot"}
+            codex_clean = json.dumps([{
+                "user": codex_bot,
+                "body": f'<!-- codex-review-state:v1 {{"code_review":{{"commit_sha":"{CANDIDATE}","has_unresolved_findings":false,"status":"completed"}}}} -->'
+            }])
+            codex_spoofed = json.dumps([{
+                "user": {"login": "random-user", "type": "User"},
+                "body": f'<!-- codex-review-state:v1 {{"code_review":{{"commit_sha":"{CANDIDATE}","has_unresolved_findings":false,"status":"completed"}}}} -->'
+            }])
+            codex_dirty = json.dumps([{
+                "user": codex_bot,
+                "body": f'<!-- codex-review-state:v1 {{"code_review":{{"commit_sha":"{CANDIDATE}","has_unresolved_findings":true,"status":"completed"}}}} -->'
+            }])
+
+            # 1. Clean safe migration + trusted Codex bot -> merges pinned to exact SHA
+            runner = FakeRunner(lambda args, cwd: sync_module.Result(0, codex_clean if args[:2] == ["gh", "api"] else ""))
+            engine = make_sync(tmp, runner, auto_merge=True, codex_review_timeout_seconds=0)
+            engine.receipt.pr_url = PR_URL
+            engine.receipt.candidate_sha = CANDIDATE
+            engine.receipt.new_migrations = ["server/migrations/480_safe.up.sql"]
+            self.assertTrue(engine._maybe_auto_merge())
+            merge_calls = [c for c in runner.calls if c[:3] == ["gh", "pr", "merge"]]
+            self.assertEqual(len(merge_calls), 1)
+            self.assertIn("--merge", merge_calls[0])
+            self.assertIn("--match-head-commit", merge_calls[0])
+            self.assertIn(CANDIDATE, merge_calls[0])
+
+            # 2. Spoofed Codex marker from non-bot user -> ignored and skips merge
+            runner_spoof = FakeRunner(lambda args, cwd: sync_module.Result(0, codex_spoofed if args[:2] == ["gh", "api"] else ""))
+            engine_spoof = make_sync(tmp, runner_spoof, auto_merge=True, codex_review_timeout_seconds=0)
+            engine_spoof.receipt.pr_url = PR_URL
+            engine_spoof.receipt.candidate_sha = CANDIDATE
+            engine_spoof.receipt.new_migrations = ["server/migrations/480_safe.up.sql"]
+            self.assertFalse(engine_spoof._maybe_auto_merge())
+            self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in runner_spoof.calls))
+
+            # 2. Destructive migration -> skips merge
+            runner2 = FakeRunner(lambda args, cwd: sync_module.Result(0, codex_clean if args[:2] == ["gh", "api"] else ""))
+            engine2 = make_sync(tmp, runner2, auto_merge=True, codex_review_timeout_seconds=0)
+            engine2.receipt.pr_url = PR_URL
+            engine2.receipt.candidate_sha = CANDIDATE
+            engine2.receipt.new_migrations = ["server/migrations/481_drop.up.sql"]
+            self.assertFalse(engine2._maybe_auto_merge())
+            self.assertIn("481_drop.up.sql", engine2.receipt.auto_merge_skipped_reason or "")
+            self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in runner2.calls))
+
+            # 3. Unresolved Codex findings -> skips merge
+            runner3 = FakeRunner(lambda args, cwd: sync_module.Result(0, codex_dirty if args[:2] == ["gh", "api"] else ""))
+            engine3 = make_sync(tmp, runner3, auto_merge=True, codex_review_timeout_seconds=0)
+            engine3.receipt.pr_url = PR_URL
+            engine3.receipt.candidate_sha = CANDIDATE
+            engine3.receipt.new_migrations = ["server/migrations/480_safe.up.sql"]
+            self.assertFalse(engine3._maybe_auto_merge())
+            self.assertIn("unresolved findings", engine3.receipt.auto_merge_skipped_reason or "")
+            self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in runner3.calls))
+
 
 if __name__ == "__main__":
     unittest.main()

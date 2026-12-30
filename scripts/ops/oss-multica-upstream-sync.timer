@@ -1,8 +1,8 @@
 [Unit]
-Description=Weekly multica-ai/multica to fork PR-gated sync
+Description=Twice-weekly multica-ai/multica to fork PR-gated sync
 
 [Timer]
-OnCalendar=Wed *-*-* 02:00:00 UTC
+OnCalendar=Wed,Sat *-*-* 02:00:00 UTC
 Persistent=true
 Unit=oss-multica-upstream-sync.service
 
