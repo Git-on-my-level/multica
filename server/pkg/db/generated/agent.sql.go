@@ -11567,7 +11567,6 @@ WHERE ($1::uuid IS NULL OR EXISTS (
               AND $15::text = 'released'
               AND t.context->>'two_factor_release' IS NOT NULL)
       )
-      AND t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id($1::uuid)
       AND (
           COALESCE($16::text, '') = ''
           OR t.context->>'head_sha' = $16::text

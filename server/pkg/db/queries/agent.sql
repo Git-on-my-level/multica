@@ -5040,7 +5040,6 @@ WHERE (sqlc.narg('new_trigger_comment_id')::uuid IS NULL OR EXISTS (
               AND sqlc.narg('verification')::text = 'released'
               AND t.context->>'two_factor_release' IS NOT NULL)
       )
-      AND t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(sqlc.narg('new_trigger_comment_id')::uuid)
       AND (
           COALESCE(sqlc.narg('head_sha')::text, '') = ''
           OR t.context->>'head_sha' = sqlc.narg('head_sha')::text
