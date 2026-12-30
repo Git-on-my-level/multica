@@ -286,7 +286,8 @@ func TestDeskReopenClearsOutcome(t *testing.T) {
 	f.count(0, "runs", "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1", f.issue)
 	// The first decision's retry now reads the reopened thread.
 	f.send("decide", "d-1", 2, http.StatusNoContent)
-	f.count(0, "outcomes", "SELECT count(*) FROM anx_issue_outcome WHERE ask_id=$1", f.ask)
+	f.count(1, "open outcomes", `SELECT count(*) FROM anx_issue_outcome
+		WHERE ask_id=$1 AND outcome::jsonb @> '{"version":3,"closed":false}'`, f.ask)
 
 	f.detail = answeredThread(f.ask, 4, "opt_b", "option_b", "", "2026-12-30T21:10:00Z")
 	f.send("decide", "d-2", 4, http.StatusNoContent)
