@@ -25,6 +25,7 @@ var anxBlockedIssueKey = regexp.MustCompile(`^issue:[A-Z][A-Z0-9]{1,15}-[1-9][0-
 type anxWaitWebhook struct {
 	workspace pgtype.UUID
 	secret    []byte
+	desk      anxDesk
 }
 
 func (h *Handler) ConfigureANXWaitWebhook(workspaceID, secret string) error {
@@ -35,7 +36,7 @@ func (h *Handler) ConfigureANXWaitWebhook(workspaceID, secret string) error {
 	if err != nil || !workspace.Valid || len(secret) < 32 {
 		return errors.New("ANX wait webhook requires a workspace UUID and secret of at least 32 bytes")
 	}
-	h.anxWaitWebhook = anxWaitWebhook{workspace: workspace, secret: []byte(secret)}
+	h.anxWaitWebhook.workspace, h.anxWaitWebhook.secret = workspace, []byte(secret)
 	return nil
 }
 
@@ -69,8 +70,12 @@ func (h *Handler) HandleANXWaitWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid ANX webhook body")
 		return
 	}
-	if !verifyANXWaitWebhook(time.Now(), r.Header.Get("X-ANX-Timestamp"), r.Header.Get("X-ANX-Signature"), body, binding.secret) {
+	if !verifyANXWaitWebhook(time.Now(), r.Header.Get("X-ANX-Timestamp"), r.Header.Get("X-ANX-Signature"), body, binding.signingSecret(body)) {
 		writeError(w, http.StatusUnauthorized, "invalid ANX webhook signature")
+		return
+	}
+	if isDeskWake(body) {
+		h.handleDeskWake(w, r, body)
 		return
 	}
 	var event struct {
@@ -80,7 +85,7 @@ func (h *Handler) HandleANXWaitWebhook(w http.ResponseWriter, r *http.Request) {
 		Outcome      string   `json:"outcome"`
 		BlockedIssue []string `json:"blocked_issues"`
 	}
-	if err = json.Unmarshal(body, &event); err != nil || !service.ValidANXAskID(event.AskID) || len(event.BlockedIssue) > 20 {
+	if err = json.Unmarshal(body, &event); err != nil || !service.ValidANXEventAskID(event.AskID) || len(event.BlockedIssue) > 20 {
 		writeError(w, http.StatusBadRequest, "invalid ANX outcome")
 		return
 	}
