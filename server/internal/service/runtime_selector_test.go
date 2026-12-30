@@ -6,8 +6,11 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/dispatch"
+	"github.com/multica-ai/multica/server/internal/events"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -151,5 +154,119 @@ func TestAgentReadinessPooledVsUnbound(t *testing.T) {
 	}
 	if verdict.Blocked() {
 		t.Fatalf("pooled agent should not be blocked, got %+v", verdict)
+	}
+}
+
+func TestPooledAgentClaimSelectionViaListClaimCandidates(t *testing.T) {
+	ctx := context.Background()
+	pool := sharedTestPool(t)
+	q := db.New(pool)
+	bootstrap := testutil.New(pool, "", "")
+	user := bootstrap.User(t, "Pool Owner", "pool-owner-"+uuid.NewString()+"@example.com")
+	otherUser := bootstrap.User(t, "Other Owner", "pool-other-"+uuid.NewString()+"@example.com")
+	workspace := bootstrap.Workspace(t, "Pool WS", "pool-ws-"+uuid.NewString())
+	fx := testutil.New(pool, workspace, user)
+	fx.Member(t, workspace, user, "owner")
+	fx.Member(t, workspace, otherUser, "member")
+
+	// Matching public runtime with preferred capability tag.
+	preferredRT := fx.Runtime(t, "preferred-rt", testutil.Cols{
+		"provider":     "codex",
+		"status":       "online",
+		"visibility":   "public",
+		"capabilities": `["linux","worker_vm","codex"]`,
+		"headroom":     `{"cpu_pct":20,"ram_pct":30,"admitting":true}`,
+	})
+	// Matching public runtime with lower-priority capability tag.
+	fallbackRT := fx.Runtime(t, "fallback-rt", testutil.Cols{
+		"provider":     "codex",
+		"status":       "online",
+		"visibility":   "public",
+		"capabilities": `["linux","idle_mac","codex"]`,
+		"headroom":     `{"cpu_pct":10,"ram_pct":20,"admitting":true}`,
+	})
+	// Saturated runtime (admitting=false) must be skipped.
+	saturatedRT := fx.Runtime(t, "saturated-rt", testutil.Cols{
+		"provider":     "codex",
+		"status":       "online",
+		"visibility":   "public",
+		"capabilities": `["linux","worker_vm","codex"]`,
+		"headroom":     `{"cpu_pct":98,"ram_pct":95,"admitting":false}`,
+	})
+	// Wrong-capability runtime must be skipped.
+	missingCapRT := fx.Runtime(t, "missing-cap-rt", testutil.Cols{
+		"provider":     "codex",
+		"status":       "online",
+		"visibility":   "public",
+		"capabilities": `["macos","codex"]`,
+		"headroom":     `{"admitting":true}`,
+	})
+	// Private runtime owned by another user must be skipped.
+	foreignPrivateRT := fx.Runtime(t, "foreign-private-rt", testutil.Cols{
+		"provider":     "codex",
+		"status":       "online",
+		"visibility":   "private",
+		"owner_id":     otherUser,
+		"capabilities": `["linux","worker_vm","codex"]`,
+		"headroom":     `{"admitting":true}`,
+	})
+
+	pooledAgentID := fx.Insert(t, "agent", testutil.Cols{
+		"workspace_id":     workspace,
+		"name":             "pooled-codex",
+		"runtime_mode":     "local",
+		"runtime_id":       nil,
+		"runtime_selector": `{"provider":"codex","requires":["linux"],"priority_order":["worker_vm","idle_mac"]}`,
+		"owner_id":         user,
+		"visibility":       "workspace",
+	})
+	issueID := fx.Issue(t, "pooled claim issue")
+	taskID := fx.Task(t, pooledAgentID, testutil.Cols{
+		"runtime_id": nil,
+		"issue_id":   issueID,
+		"status":     "queued",
+	})
+
+	svc := NewTaskService(q, pool, nil, events.New())
+
+	// Non-matching runtimes must see zero candidates and claim nothing.
+	for _, rt := range []string{saturatedRT, missingCapRT, foreignPrivateRT} {
+		claimed, err := svc.ClaimTaskForRuntime(ctx, util.MustParseUUID(rt))
+		if err != nil {
+			t.Fatalf("ClaimTaskForRuntime(%s): %v", rt, err)
+		}
+		if claimed != nil {
+			t.Fatalf("expected nil claim for ineligible runtime %s, got task %s", rt, util.UUIDToString(claimed.ID))
+		}
+	}
+
+	// Batch claim across fallbackRT + preferredRT must pick preferredRT via priority_order.
+	batch, _, err := svc.ClaimTasksForRuntimesWithAdmissionAndRecovery(ctx, []pgtype.UUID{
+		util.MustParseUUID(fallbackRT),
+		util.MustParseUUID(preferredRT),
+	}, 1, nil, nil)
+	if err != nil {
+		t.Fatalf("ClaimTasksForRuntimesWithAdmissionAndRecovery: %v", err)
+	}
+	if len(batch) != 1 || util.UUIDToString(batch[0].ID) != taskID {
+		t.Fatalf("batch claimed = %+v, want task %s", batch, taskID)
+	}
+	if util.UUIDToString(batch[0].RuntimeID) != preferredRT {
+		t.Fatalf("claimed runtime_id = %s, want preferred %s", util.UUIDToString(batch[0].RuntimeID), preferredRT)
+	}
+
+	// Second pooled task claimed via singular ClaimTaskForRuntime on fallbackRT.
+	issue2 := fx.Issue(t, "pooled claim issue 2")
+	task2ID := fx.Task(t, pooledAgentID, testutil.Cols{
+		"runtime_id": nil,
+		"issue_id":   issue2,
+		"status":     "queued",
+	})
+	claimed, err := svc.ClaimTaskForRuntime(ctx, util.MustParseUUID(fallbackRT))
+	if err != nil {
+		t.Fatalf("ClaimTaskForRuntime(fallbackRT): %v", err)
+	}
+	if claimed == nil || util.UUIDToString(claimed.ID) != task2ID || util.UUIDToString(claimed.RuntimeID) != fallbackRT {
+		t.Fatalf("singular claim = %+v, want task %s on %s", claimed, task2ID, fallbackRT)
 	}
 }

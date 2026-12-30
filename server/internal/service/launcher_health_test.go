@@ -62,7 +62,7 @@ func TestLauncherHealthHeartbeatCannotRestoreClaims(t *testing.T) {
 			t.Fatalf("heartbeat revived launcher: status=%s error=%v", rt.Status, err)
 		}
 		_, err := q.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{
-			AgentID: util.MustParseUUID(agentID), RuntimeID: rid, PrepareLeaseSecs: 60, RuntimeStaleSecs: RuntimeClaimFreshnessSeconds,
+			AgentID: util.MustParseUUID(agentID), RuntimeID: rid, PrepareLeaseSecs: 60,
 		})
 		if !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("broken launcher claim: %v", err)
@@ -88,7 +88,7 @@ func TestLauncherHealthHeartbeatCannotRestoreClaims(t *testing.T) {
 		t.Fatalf("health registration: id=%v error=%v", registered.ID, err)
 	}
 	claimed, err := q.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{
-		AgentID: util.MustParseUUID(agentID), RuntimeID: rid, PrepareLeaseSecs: 60, RuntimeStaleSecs: RuntimeClaimFreshnessSeconds,
+		AgentID: util.MustParseUUID(agentID), RuntimeID: rid, PrepareLeaseSecs: 60,
 	})
 	if err != nil || util.UUIDToString(claimed.ID) != taskID {
 		t.Fatalf("healthy registration did not restore original outcome: %v", err)

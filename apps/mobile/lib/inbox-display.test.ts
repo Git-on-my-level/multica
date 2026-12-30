@@ -102,6 +102,18 @@ describe("getInboxDisplayTitle", () => {
     expect(getInboxDisplayTitle(item(quickCreate))).toBe("Old");
   });
 
+  it("caps a long quick-create prompt title like web", () => {
+    const title = getInboxDisplayTitle(
+      item({ type: "quick_create_failed", issue_id: null, details: { original_prompt: "a".repeat(200) } }),
+    );
+    expect(title).toBe(`${"a".repeat(80)}…`);
+    expect(
+      getInboxDisplayTitle(
+        item({ type: "quick_create_failed", issue_id: null, details: { original_prompt: "Fix login" } }),
+      ),
+    ).toBe("Fix login");
+  });
+
   it("uses the same stable quota title as web instead of backend fallback copy", () => {
     expect(
       getInboxDisplayTitle(
@@ -196,6 +208,25 @@ describe("getAutopilotQuotaBody", () => {
 });
 
 describe("getInboxNoticeBody", () => {
+  it("writes the storage limit notice from its figures, else keeps the server's copy", () => {
+    const notice = (details: InboxItem["details"]) =>
+      item({
+        issue_id: null,
+        type: "storage_quota_exceeded",
+        title: "Server title",
+        body: "Server body",
+        details,
+      });
+    const full = notice({ used_bytes: "9600000000", limit_bytes: "10000000000" });
+
+    expect(getInboxDisplayTitle(full)).toBe("Attachment storage limit reached");
+    expect(getInboxNoticeBody(full)).toContain("9.6 GB of its 10 GB");
+    expect(getInboxNoticeBody(notice({ limit_bytes: "1000" }))).toBe("Server body");
+    expect(getInboxNavigationTarget(full, "acme", "history-1")).toMatchObject({
+      pathname: "/[workspace]/inbox/[id]",
+    });
+  });
+
   const joined = (details: InboxItem["details"]) =>
     item({
       issue_id: null,

@@ -149,6 +149,7 @@ func (c *hermesClient) acpTerminalCreate(params json.RawMessage) (map[string]any
 		}
 		env = append(env, item.Name+"="+item.Value)
 	}
+	env = withOwnerRunScope(c.terminalOwner, env)
 
 	termCtx := c.terminalContext()
 	var cmd *exec.Cmd
@@ -174,6 +175,7 @@ func (c *hermesClient) acpTerminalCreate(params json.RawMessage) (map[string]any
 	if err := startOwnedProcessTree(cmd, c.cfg.Logger); err != nil {
 		return nil, fmt.Errorf("terminal/create start: %w", err)
 	}
+	joinRunScope(c.terminalOwner, cmd)
 
 	id := c.nextACPTerminalID()
 	c.terminalMu.Lock()
@@ -265,9 +267,7 @@ func (c *hermesClient) acpTerminalRelease(id string) error {
 	if err := t.kill(); err != nil {
 		return fmt.Errorf("release terminal %q: %w", id, err)
 	}
-	if err := releaseProcessGroup(t.cmd); err != nil {
-		return fmt.Errorf("release terminal %q: %w", id, err)
-	}
+	releaseProcessGroup(t.cmd)
 	t.released = true
 
 	// Delete only after cleanup is confirmed so a failed release can be retried.

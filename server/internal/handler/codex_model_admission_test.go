@@ -40,7 +40,7 @@ func TestCodexModelAdmissionFailureAndAgentUpdate(t *testing.T) {
 	}), "taskId", firstID)
 	var failed AgentTaskResponse
 	testutil.Call(t, testHandler.FailTask, req).Want(http.StatusOK).JSON(&failed)
-	if failed.Status != "failed" || failed.FailureReason != taskfailure.ReasonAgentUnknown.String() {
+	if failed.Status != "failed" || failed.FailureReason != taskfailure.ReasonAgentModelNotFoundOrUnavailable.String() {
 		t.Fatalf("terminal response changed the daemon classification: %+v", failed)
 	}
 

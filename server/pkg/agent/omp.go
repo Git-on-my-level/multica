@@ -101,7 +101,7 @@ func (b *ompBackend) Execute(ctx context.Context, prompt string, opts ExecOption
 		return nil, fmt.Errorf("omp stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err := startOwnedProcessTree(cmd, b.cfg.Logger); err != nil {
 		cancel()
 		return nil, fmt.Errorf("start omp: %w", err)
 	}
@@ -184,7 +184,7 @@ func (b *ompBackend) Execute(ctx context.Context, prompt string, opts ExecOption
 		defer close(resCh)
 		defer func() {
 			stdin.Close()
-			_ = cmd.Wait()
+			_ = waitOwnedProcessTree(cmd)
 		}()
 
 		startTime := time.Now()

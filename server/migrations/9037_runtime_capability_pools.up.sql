@@ -34,10 +34,3 @@ ALTER TABLE agent_task_queue
     ADD CONSTRAINT agent_task_queue_active_requires_runtime
     CHECK (runtime_id IS NOT NULL OR completed_at IS NOT NULL OR status IN ('queued', 'deferred'))
     NOT VALID;
-
-CREATE INDEX IF NOT EXISTS idx_agent_task_queue_pooled_queued
-    ON agent_task_queue (priority DESC, created_at ASC, id ASC)
-    WHERE runtime_id IS NULL AND status = 'queued';
-
-CREATE INDEX IF NOT EXISTS idx_agent_runtime_capabilities_gin
-    ON agent_runtime USING GIN (capabilities);

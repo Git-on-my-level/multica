@@ -363,9 +363,8 @@ func (b *opencodeBackend) Execute(ctx context.Context, prompt string, opts ExecO
 		scanResult := run.processEventsWithAttempts(stdout, msgCh, opts.OpenCodeAttempt)
 
 		// Wait for process exit, then release the cancellation handler.
-		exitErr := cmd.Wait()
+		exitErr := waitOwnedProcessTree(cmd)
 		close(procDone)
-		releaseProcessGroup(cmd)
 		processDone()
 		duration := time.Since(startTime)
 

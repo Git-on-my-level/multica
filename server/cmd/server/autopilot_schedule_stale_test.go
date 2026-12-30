@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/scheduler"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -130,7 +131,7 @@ func TestAutopilotScheduleJobRetriesStaleCursorWriteFailure(t *testing.T) {
 	`, functionName)); err != nil {
 		t.Fatalf("create stale cursor failure function: %v", err)
 	}
-	if _, err := testPool.Exec(ctx, fmt.Sprintf(`
+	if err := testutil.ExecDDL(ctx, testPool, fmt.Sprintf(`
 		CREATE TRIGGER %s
 		BEFORE UPDATE OF next_run_at ON autopilot_trigger
 		FOR EACH ROW
@@ -141,7 +142,7 @@ func TestAutopilotScheduleJobRetriesStaleCursorWriteFailure(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		bg := context.Background()
-		_, _ = testPool.Exec(bg, fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON autopilot_trigger", triggerName))
+		_ = testutil.ExecDDL(bg, testPool, fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON autopilot_trigger", triggerName))
 		_, _ = testPool.Exec(bg, fmt.Sprintf("DROP FUNCTION IF EXISTS %s()", functionName))
 	})
 

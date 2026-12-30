@@ -111,6 +111,10 @@ func startOwnedProcessTreeWithOwner(cmd *exec.Cmd, logger *slog.Logger, own func
 		return wrapArgvLimitError(err)
 	}
 
+	reapSuspended := func() {
+		_ = cmd.Wait()
+	}
+
 	if err := own(cmd); err != nil {
 		if logger != nil {
 			logger.Warn("could not take ownership of the agent process tree; failing launch before child resumes",
@@ -125,7 +129,7 @@ func startOwnedProcessTreeWithOwner(cmd *exec.Cmd, logger *slog.Logger, own func
 		if cmd.WaitDelay == 0 {
 			cmd.WaitDelay = runProcessStartFailureWaitDelay
 		}
-		_ = cmd.Wait()
+		reapSuspended()
 		finishRunProcessCleanup(cmd)
 		return fmt.Errorf("take ownership of runtime process tree: %w", err)
 	}
@@ -136,7 +140,7 @@ func startOwnedProcessTreeWithOwner(cmd *exec.Cmd, logger *slog.Logger, own func
 		// Kill covers the case where ownership was never taken.
 		releaseProcessGroup(cmd)
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		reapSuspended()
 		return fmt.Errorf("resume suspended child: %w", err)
 	}
 	return nil
@@ -257,6 +261,12 @@ func (t ownedProcessTree) activeProcesses() (uint32, error) {
 	}
 	return info.ActiveProcesses, nil
 }
+
+// codexInitializeRetrySupported reports whether descendant termination can be
+// positively confirmed. Owning the tree in a Job Object is what makes that
+// possible; when ownership was not taken, waitProcessGroupGone returns false and
+// the caller's cleanup_confirmed gate suppresses the retry anyway.
+func codexInitializeRetrySupported() bool { return true }
 
 // signalProcessGroup terminates the whole owned process tree. Windows has no
 // SIGTERM/SIGKILL distinction and no process-group signalling, so the signal is

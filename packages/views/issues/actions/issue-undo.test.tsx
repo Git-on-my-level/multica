@@ -104,6 +104,22 @@ describe("issue-undo", () => {
     });
   });
 
+  // Boards grouped by project send `project_id` with every reorder. Undoing one
+  // must not write the status back: someone may have changed it since.
+  it("leaves the status out of a reorder that names the issue's own project", () => {
+    const issue = makeIssue({ project_id: "proj-1", status: "todo", position: 1 });
+    qc.setQueryData(issueKeys.detail(WS, issue.id), issue);
+
+    const moveSnap = captureSingleIssueUndoSnapshot(
+      qc,
+      WS,
+      issue.id,
+      { project_id: "proj-1", position: 2 },
+      { isMove: true },
+    );
+    expect(moveSnap?.previousPatch).toEqual({ position: 1 });
+  });
+
   it("survives caller unmount and reverts single issue update with suppress_run: true", async () => {
     const issue = makeIssue({ status: "todo", priority: "low" });
     qc.setQueryData(issueKeys.detail(WS, issue.id), issue);
@@ -140,7 +156,7 @@ describe("issue-undo", () => {
       controller.actions.updateIssue(issue.id, { status: "in_progress" });
     });
 
-    // Unmount caller BEFORE the forward write settles (AGENTS.md State Rules)
+    // Unmount caller BEFORE the forward write settles.
     await waitFor(() => expect(updateIssue).toHaveBeenCalledTimes(1));
     view.unmount();
 

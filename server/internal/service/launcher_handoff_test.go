@@ -174,7 +174,7 @@ func TestLauncherHandoffPreservesUnstartedOutcome(t *testing.T) {
 				if util.UUIDToString(child.AgentID) != peerAgent || util.UUIDToString(child.RuntimeID) != peerRuntime || child.Status != "queued" || !child.ForceFreshSession {
 					t.Fatalf("not routed to healthy same-model host: %+v", child)
 				}
-				claimed, err := q.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{AgentID: child.AgentID, RuntimeID: child.RuntimeID, PrepareLeaseSecs: 60, RuntimeStaleSecs: RuntimeClaimFreshnessSeconds})
+				claimed, err := q.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{AgentID: child.AgentID, RuntimeID: child.RuntimeID, PrepareLeaseSecs: 60})
 				if err != nil || claimed.ID != child.ID {
 					t.Fatalf("peer cannot claim preserved outcome: %v", err)
 				}
@@ -185,7 +185,7 @@ func TestLauncherHandoffPreservesUnstartedOutcome(t *testing.T) {
 				if _, err := pool.Exec(ctx, `UPDATE agent_task_queue SET fire_at=now()-interval '1 second' WHERE id=$1`, childID); err != nil {
 					t.Fatal(err)
 				}
-				promoted, err := q.PromoteDueDeferredTasksForRuntimes(ctx, db.PromoteDueDeferredTasksForRuntimesParams{RuntimeIds: []pgtype.UUID{parent.RuntimeID}, RuntimeStaleSecs: RuntimeClaimFreshnessSeconds})
+				promoted, err := q.PromoteDueDeferredTasksForRuntimes(ctx, []pgtype.UUID{parent.RuntimeID})
 				if err != nil || len(promoted) != 0 {
 					t.Fatalf("elapsed time restored unhealthy launcher: rows=%d err=%v", len(promoted), err)
 				}
@@ -196,7 +196,7 @@ func TestLauncherHandoffPreservesUnstartedOutcome(t *testing.T) {
 			if _, err := q.MarkAgentRuntimeOnline(ctx, parent.RuntimeID); err != nil {
 				t.Fatal(err)
 			}
-			_, err = q.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{AgentID: parent.AgentID, RuntimeID: parent.RuntimeID, PrepareLeaseSecs: 60, RuntimeStaleSecs: RuntimeClaimFreshnessSeconds})
+			_, err = q.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{AgentID: parent.AgentID, RuntimeID: parent.RuntimeID, PrepareLeaseSecs: 60})
 			if !errors.Is(err, pgx.ErrNoRows) {
 				t.Fatalf("source launcher re-entered dispatch: %v", err)
 			}
@@ -216,7 +216,7 @@ func TestLauncherHandoffPreservesUnstartedOutcome(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				rows, err := q.PromoteDueDeferredTasksForRuntimes(ctx, db.PromoteDueDeferredTasksForRuntimesParams{RuntimeIds: []pgtype.UUID{parent.RuntimeID}, RuntimeStaleSecs: RuntimeClaimFreshnessSeconds})
+				rows, err := q.PromoteDueDeferredTasksForRuntimes(ctx, []pgtype.UUID{parent.RuntimeID})
 				if err != nil || len(rows) != 1 || rows[0].ID != child.ID {
 					t.Fatalf("positive health did not restore preserved deferred outcome: rows=%d err=%v", len(rows), err)
 				}

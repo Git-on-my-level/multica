@@ -21,7 +21,8 @@ func TestPrepareCodexHome_SyncsHooksJSON(t *testing.T) {
 		t.Fatalf("write shared hooks.json: %v", err)
 	}
 
-	if err := prepareCodexHome(taskHome, logger); err != nil {
+	opts := CodexHomeOptions{InheritUserHooks: true}
+	if err := prepareCodexHomeWithOpts(taskHome, opts, logger); err != nil {
 		t.Fatalf("prepareCodexHome (seed): %v", err)
 	}
 
@@ -46,7 +47,7 @@ func TestPrepareCodexHome_SyncsHooksJSON(t *testing.T) {
 	if err := os.WriteFile(srcHooks, []byte(v2), 0o600); err != nil {
 		t.Fatalf("update shared hooks.json: %v", err)
 	}
-	if err := prepareCodexHome(taskHome, logger); err != nil {
+	if err := prepareCodexHomeWithOpts(taskHome, opts, logger); err != nil {
 		t.Fatalf("prepareCodexHome (refresh): %v", err)
 	}
 	got, err = os.ReadFile(dstHooks)
@@ -61,7 +62,7 @@ func TestPrepareCodexHome_SyncsHooksJSON(t *testing.T) {
 	if err := os.Remove(srcHooks); err != nil {
 		t.Fatalf("remove shared hooks.json: %v", err)
 	}
-	if err := prepareCodexHome(taskHome, logger); err != nil {
+	if err := prepareCodexHomeWithOpts(taskHome, opts, logger); err != nil {
 		t.Fatalf("prepareCodexHome (remove): %v", err)
 	}
 	if _, err := os.Lstat(dstHooks); !os.IsNotExist(err) {
