@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/dbstartup"
+	"github.com/multica-ai/multica/server/internal/querycancel"
 )
 
 const (
@@ -94,6 +95,35 @@ var (
 //
 // pgx's own built-in default (max(4, NumCPU)) is intentionally NOT used as a
 // fallback — it is the value that caused the prod incident.
+func newDBPool(ctx context.Context, dbURL string, connectTimeout time.Duration) (*pgxpool.Pool, error) {
+	return newSizedDBPool(ctx, dbURL, connectTimeout, primaryPoolSizing, "")
+}
+
+func newReplicaDBPool(ctx context.Context, dbURL string, connectTimeout time.Duration) (*pgxpool.Pool, error) {
+	return newSizedDBPool(ctx, dbURL, connectTimeout, replicaPoolSizing, "")
+}
+
+// newDataKeyDBPool builds the pool that only reads the data key table.
+//
+// Opening a value sealed with a key this process has not loaded yet reads the
+// key table, and the caller may be inside a transaction. On the request pool
+// that read needs a second connection, so enough such transactions at once hold
+// every connection while all of them wait for the read. Key reloads are
+// serialised, so one connection is enough; it is opened on demand and closed
+// again soon after, because reloads are rare.
+func newDataKeyDBPool(ctx context.Context, dbURL string, connectTimeout time.Duration) (*pgxpool.Pool, error) {
+	cfg, err := dbstartup.ParsePoolConfig(dbURL, connectTimeout)
+	if err != nil {
+		return nil, err
+	}
+	// Fixed: pool_* URL parameters size the request pool, not this one.
+	cfg.MaxConns = 1
+	cfg.MinConns = 0
+	cfg.MinIdleConns = 0
+	cfg.MaxConnIdleTime = time.Minute
+	return pgxpool.NewWithConfig(ctx, cfg)
+}
+
 func newSizedDBPool(ctx context.Context, dbURL string, connectTimeout time.Duration, sizing dbPoolSizing, privateRuntimePeers string) (*pgxpool.Pool, error) {
 	cfg, err := dbstartup.ParsePoolConfig(dbURL, connectTimeout)
 	if err != nil {
@@ -103,6 +133,9 @@ func newSizedDBPool(ctx context.Context, dbURL string, connectTimeout time.Durat
 	if privateRuntimePeers != "" {
 		cfg.ConnConfig.RuntimeParams[privateRuntimePeersSetting] = privateRuntimePeers
 	}
+	// Lets the request logger and HTTP metrics record a request as 499 when
+	// its query failed because the client disconnected.
+	cfg.ConnConfig.Tracer = querycancel.Tracer{}
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
 

@@ -97,11 +97,10 @@ const (
 	claimPathBatch   = "batch"   // ClaimTasksForRuntimes (machine-level batch)
 )
 
-// claimScope is informational context the caller already holds. candidates is
-// how many rows in the caller's candidate list belong to the agent being
-// claimed; the agent path has no list, so it reports zero and its no_tasks
-// outcome maps to unknown_candidates rather than a definitive
-// no_visible_candidates.
+// claimScope is informational context the caller already holds. hasCandidate
+// reports that the caller's candidate query saw queued work for the agent being
+// claimed; the agent path runs no such query, so its no_tasks outcome maps to
+// unknown_candidates rather than a definitive no_visible_candidates.
 type claimScope struct {
 	claimPath     string
 	candidates    int
@@ -188,7 +187,7 @@ func (s *TaskService) recordClaimDecision(agentID, runtimeID pgtype.UUID, outcom
 		"claim_path", scope.claimPath,
 		"agent_id", util.UUIDToString(agentID),
 		"runtime_id", util.UUIDToString(runtimeID),
-		"candidates", scope.candidates,
+		"has_candidate", scope.candidates > 0,
 	}
 	if outcome == claimOutcomeNoCapacity || outcome == claimOutcomeRuntimeNoCapacity {
 		attrs = append(attrs, "running", detail.running, "max", detail.maxConcurrent)

@@ -153,7 +153,7 @@ func testTransientCapacityLifecycle(t *testing.T, raw, legacyReason string) {
 	}
 	newerID := fx.Task(t, agentID, dbfx.Cols{"runtime_id": runtimeID, "chat_session_id": chatID, "status": "queued"})
 	fx.Exec(t, `UPDATE agent_task_queue SET chat_input_task_id=id WHERE id=$1`, newerID)
-	claimed, err := q.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{AgentID: util.MustParseUUID(agentID), RuntimeID: util.MustParseUUID(runtimeID), PrepareLeaseSecs: 60, RuntimeStaleSecs: RuntimeClaimFreshnessSeconds})
+	claimed, err := q.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{AgentID: util.MustParseUUID(agentID), RuntimeID: util.MustParseUUID(runtimeID), PrepareLeaseSecs: 60})
 	if err != nil {
 		t.Fatal(err)
 	}

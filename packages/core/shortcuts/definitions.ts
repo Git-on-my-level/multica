@@ -10,11 +10,13 @@ export type ShortcutActionId =
   | "createIssue"
   | "toggleSidebar"
   | "toggleRightSidebar"
+  | "cyclePageWidth"
   | "toggleChat"
   | "newChat"
   | "findInIssue"
   | "openThreadNav"
   | "archiveInboxItem"
+  | "markDoneArchiveInboxItem"
   | "unsubscribeArchiveInboxItem"
   | "snoozeInboxItem"
   | "markInboxUnread"
@@ -120,6 +122,16 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
     id: "toggleRightSidebar",
     category: "general",
     defaultShortcut: primary("/"),
+    // `useRightSidebarShortcut` runs Command/Control chords inside editors too.
+    // This stays false so saved plain-key bindings remain valid outside them.
+    allowInEditable: false,
+  },
+  // Shift+W cycles page reading width (Standard -> Wide -> Full) across
+  // reading surfaces without colliding with Cmd+W / Ctrl+W tab closing.
+  {
+    id: "cyclePageWidth",
+    category: "general",
+    defaultShortcut: createShortcutChord("W", { shift: true }),
     allowInEditable: false,
   },
   // Mod+J follows the "toggle a docked panel" convention, and is one of the few
@@ -151,6 +163,12 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
     id: "archiveInboxItem",
     category: "general",
     defaultShortcut: createShortcutChord("E"),
+    allowInEditable: false,
+  },
+  {
+    id: "markDoneArchiveInboxItem",
+    category: "general",
+    defaultShortcut: createShortcutChord("D"),
     allowInEditable: false,
   },
   // Shift on archive: "archive, and stop telling me about this issue".
@@ -384,16 +402,15 @@ export function isShortcutModifierKey(key: unknown): boolean {
   return typeof key === "string" && MODIFIER_KEYS.has(key);
 }
 
-function chordFromEvent(
+function chordWithEventModifiers(
+  key: string | null,
   event: KeyboardEvent,
   platform: ShortcutPlatform,
-  physicalOption: boolean,
 ): ShortcutChord | null {
   const mac = platform === "macos";
   // Firefox on macOS reports Option as AltGraph; elsewhere AltGraph means the
   // key is typing a character, not forming a chord.
   if (!mac && event.getModifierState?.("AltGraph")) return null;
-  const key = eventKey(event, platform, physicalOption);
   if (!key) return null;
   return createShortcutChord(key, {
     primary: mac ? event.metaKey : event.ctrlKey,
@@ -404,12 +421,21 @@ function chordFromEvent(
   });
 }
 
+/** Match the held modifiers before the action key is pressed. */
+export function shortcutModifiersMatchEvent(
+  shortcut: ShortcutChord,
+  event: KeyboardEvent,
+  platform: ShortcutPlatform = getShortcutPlatform(),
+): boolean {
+  return shortcutChordEquals(shortcut, chordWithEventModifiers(shortcut.key, event, platform));
+}
+
 /** Convert a key event into a platform-aware, structured chord. */
 export function shortcutFromEvent(
   event: KeyboardEvent,
   platform: ShortcutPlatform = getShortcutPlatform(),
 ): ShortcutChord | null {
-  return chordFromEvent(event, platform, true);
+  return chordWithEventModifiers(eventKey(event, platform, true), event, platform);
 }
 
 export function shortcutChordEquals(
@@ -455,7 +481,7 @@ export function shortcutMatchesEvent(
   }
   // Option chords recorded before they were named by physical key persisted
   // the composed symbol (⌘⌥G as "©") and must keep firing.
-  const composedShortcut = chordFromEvent(event, platform, false);
+  const composedShortcut = chordWithEventModifiers(eventKey(event, platform, false), event, platform);
   return composedShortcut !== null && shortcutChordEquals(shortcut, composedShortcut);
 }
 
@@ -681,6 +707,14 @@ function hasShortcutModifier(shortcut: ShortcutChord): boolean {
 function hasCommandModifier(shortcut: ShortcutChord): boolean {
   const { modifiers } = shortcut;
   return modifiers.primary || modifiers.control || modifiers.meta;
+}
+
+/**
+ * Whether a chord can run while the caret is in a field: Command/Control chords
+ * never type a character, while plain, Shift and Option/Alt ones may.
+ */
+export function isShortcutSafeInEditable(shortcut: ShortcutChord | null): boolean {
+  return shortcut !== null && !shortcut.then && hasCommandModifier(shortcut);
 }
 
 /**

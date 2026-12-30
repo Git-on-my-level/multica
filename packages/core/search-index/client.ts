@@ -1,13 +1,26 @@
-import { ApiError } from "../api/client";
+import { ApiError, errorCode } from "../api/errors";
 import type {
   SearchIndexChanges,
+  SearchIndexIssue,
   SearchIndexManifest,
   SearchIndexSnapshotPage,
   SearchIssuesResponse,
   SearchProjectsResponse,
 } from "../types";
-import type { IssueSearchParams } from "./engine";
-import { indexTargetKey, type IndexTarget, type TabMessage, type WorkerMessage } from "./protocol";
+import type {
+  IssueSearchParams,
+  SearchIssuesLiteResponse,
+  SearchProjectsLiteResponse,
+} from "./engine";
+import {
+  indexTargetKey,
+  type IndexTarget,
+  type PageState,
+  type SearchKind,
+  type SearchResultPayload,
+  type TabMessage,
+  type WorkerMessage,
+} from "./protocol";
 import { deleteAllSearchIndexDatabases, deleteSearchIndexDatabases } from "./store";
 
 /**
@@ -40,10 +53,12 @@ export class LocalSearchIndexClient {
   private failed = false;
   private helloReceived = false;
   private target: IndexTarget | null = null;
+  private page: PageState | null = null;
   private serving = false;
   private nextId = 1;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
-  private readonly searches = new Map<number, (result: SearchIssuesResponse | SearchProjectsResponse | null) => void>();
+  private readonly searches = new Map<number, (result: SearchResultPayload) => void>();
+  private readonly issueLookups = new Map<number, (issue: SearchIndexIssue | null) => void>();
   private readonly wipes = new Map<number, () => void>();
 
   constructor(
@@ -57,7 +72,8 @@ export class LocalSearchIndexClient {
     if (
       current &&
       indexTargetKey(current) === indexTargetKey(target) &&
-      current.workspaceSlug === target.workspaceSlug
+      current.workspaceSlug === target.workspaceSlug &&
+      current.issuePrefix === target.issuePrefix
     ) {
       return;
     }
@@ -65,6 +81,7 @@ export class LocalSearchIndexClient {
     this.target = target;
     const channel = this.ensureChannel();
     channel?.post({ type: "attach", target });
+    if (this.page) channel?.post({ type: "page-state", state: this.page });
     requestPersistentStorage();
   }
 
@@ -75,9 +92,18 @@ export class LocalSearchIndexClient {
     this.channel?.post({ type: "detach" });
   }
 
-  /** Something changed on the server; catch up soon. */
-  poke(): void {
-    if (this.target) this.channel?.post({ type: "poke" });
+  /** Tells the worker how closely it has to follow the server for this tab. */
+  setPageState(state: PageState): void {
+    this.page = state;
+    this.channel?.post({ type: "page-state", state });
+  }
+
+  /**
+   * Something changed on the server; catch up soon, or once a tab is visible
+   * again. `now` catches up at once either way.
+   */
+  poke(options?: { now: boolean }): void {
+    if (this.target) this.channel?.post({ type: "poke", ...options });
   }
 
   /** Whether the attached workspace can currently be searched locally. */
@@ -91,6 +117,32 @@ export class LocalSearchIndexClient {
 
   searchProjects(params: IssueSearchParams): Promise<SearchProjectsResponse | null> {
     return this.search("projects", params) as Promise<SearchProjectsResponse | null>;
+  }
+
+  searchIssuesLite(params: IssueSearchParams): Promise<SearchIssuesLiteResponse | null> {
+    return this.search("issues-lite", params) as Promise<SearchIssuesLiteResponse | null>;
+  }
+
+  searchProjectsLite(params: IssueSearchParams): Promise<SearchProjectsLiteResponse | null> {
+    return this.search("projects-lite", params) as Promise<SearchProjectsLiteResponse | null>;
+  }
+
+  /** Targeted single-issue lookup from the local index store on selection. */
+  getIssue(issueId: string): Promise<SearchIndexIssue | null> {
+    const channel = this.channel;
+    if (!channel || !this.target || !this.isServing()) return Promise.resolve(null);
+    const id = this.nextId++;
+    return new Promise<SearchIndexIssue | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.issueLookups.delete(id);
+        resolve(null);
+      }, SEARCH_TIMEOUT_MS);
+      this.issueLookups.set(id, (issue) => {
+        clearTimeout(timer);
+        resolve(issue);
+      });
+      channel.post({ type: "get-issue", id, issueId });
+    });
   }
 
   /**
@@ -157,11 +209,11 @@ export class LocalSearchIndexClient {
     return this.helloReceived && !this.failed ? this.channel : null;
   }
 
-  private search(kind: "issues" | "projects", params: IssueSearchParams) {
+  private search(kind: SearchKind, params: IssueSearchParams) {
     const channel = this.channel;
     if (!channel || !this.target || !this.isServing()) return Promise.resolve(null);
     const id = this.nextId++;
-    return new Promise<SearchIssuesResponse | SearchProjectsResponse | null>((resolve) => {
+    return new Promise<SearchResultPayload>((resolve) => {
       const timer = setTimeout(() => {
         this.searches.delete(id);
         resolve(null);
@@ -174,8 +226,20 @@ export class LocalSearchIndexClient {
         if (result === null) this.serving = false;
         resolve(result);
       });
-      const { q, limit, offset, include_closed, include_archived } = params;
-      channel.post({ type: "search", id, kind, params: { q, limit, offset, include_closed, include_archived } });
+      const { q, limit, offset, include_closed, include_archived, scope } = params;
+      channel.post({
+        type: "search",
+        id,
+        kind,
+        params: {
+          q,
+          limit,
+          offset,
+          include_closed,
+          include_archived,
+          ...(scope ? { scope } : {}),
+        },
+      });
     });
   }
 
@@ -202,6 +266,8 @@ export class LocalSearchIndexClient {
       }
       for (const resolve of this.searches.values()) resolve(null);
       this.searches.clear();
+      for (const resolve of this.issueLookups.values()) resolve(null);
+      this.issueLookups.clear();
       for (const resolve of [...this.wipes.values()]) resolve();
       this.wipes.clear();
     });
@@ -231,6 +297,10 @@ export class LocalSearchIndexClient {
       case "search-result":
         this.searches.get(message.id)?.(message.result);
         this.searches.delete(message.id);
+        return;
+      case "issue-result":
+        this.issueLookups.get(message.id)?.(message.issue);
+        this.issueLookups.delete(message.id);
         return;
       case "wiped":
         this.wipes.get(message.id)?.();
@@ -264,6 +334,7 @@ export class LocalSearchIndexClient {
         id: message.id,
         ok: false,
         status: err instanceof ApiError ? err.status : undefined,
+        code: errorCode(err),
         message: err instanceof Error ? err.message : String(err),
       });
     }

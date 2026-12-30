@@ -8,6 +8,7 @@ export * from "./types";
 export * from "./derive-health";
 export * from "./display";
 export * from "./cli-version";
+export * from "./cli-tools";
 export * from "./custom-pricing-store";
 export * from "./commands";
 export * from "./use-daemon-setup-commands";

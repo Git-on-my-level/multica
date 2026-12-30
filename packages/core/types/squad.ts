@@ -1,5 +1,7 @@
 export type SquadMemberType = "agent" | "member";
 
+export type SquadActivityOutcome = "action" | "no_action" | "failed";
+
 /**
  * How work moves between squad members. "leader" (the default) routes every
  * member reply back through the leader; "direct" lets a member hand the issue
@@ -42,6 +44,60 @@ export interface SquadMember {
   member_id: string;
   role: string;
   created_at: string;
+}
+
+export interface SquadActivityLog {
+  id: string;
+  squad_id: string;
+  issue_id: string;
+  trigger_comment_id: string | null;
+  leader_id: string;
+  outcome: SquadActivityOutcome;
+  details: unknown;
+  created_at: string;
+}
+
+export interface CreateSquadRequest {
+  name: string;
+  description?: string;
+  instructions?: string;
+  handoff_mode?: SquadHandoffMode;
+  leader_id: string;
+  avatar_url?: string;
+}
+
+export interface UpdateSquadRequest {
+  name?: string;
+  description?: string;
+  instructions?: string;
+  leader_id?: string;
+  avatar_url?: string;
+  handoff_mode?: SquadHandoffMode;
+}
+
+export interface AddSquadMemberRequest {
+  member_type: SquadMemberType;
+  member_id: string;
+  role?: string;
+}
+
+export interface RemoveSquadMemberRequest {
+  member_type: SquadMemberType;
+  member_id: string;
+}
+
+export interface UpdateSquadMemberRoleRequest {
+  member_type: SquadMemberType;
+  member_id: string;
+  role: string;
+}
+
+export interface CreateSquadActivityLogRequest {
+  squad_id: string;
+  issue_id: string;
+  trigger_comment_id?: string;
+  outcome: SquadActivityOutcome;
+  details?: unknown;
 }
 
 // SquadMemberStatus mirrors the five-way bucket the back-end derives in
@@ -89,4 +145,48 @@ export interface SquadBrief {
 export interface SquadBriefsResponse {
   handoff_mode: SquadHandoffMode;
   briefs: SquadBrief[];
+}
+
+export interface SquadExportSummary {
+  id: string;
+  name: string;
+  description: string;
+  handoff_mode: SquadHandoffMode;
+}
+
+export interface SquadExportMember {
+  key: string;
+  member_type: SquadMemberType;
+  member_id: string;
+  name: string;
+  role: string;
+  is_leader: boolean;
+  is_archived: boolean;
+  accessible: boolean;
+  skill_ids: string[];
+}
+
+export interface SquadExportSkill {
+  id: string;
+  name: string;
+  description: string;
+  origin_type: string;
+  source_url: string;
+  agent_ids: string[];
+}
+
+export interface SquadExportPreview {
+  squad: SquadExportSummary;
+  members: SquadExportMember[];
+  skills: SquadExportSkill[];
+}
+
+export interface ExportSquadRequest {
+  include_member_keys?: string[];
+  include_skill_ids?: string[];
+}
+
+export interface ExportSquadResult {
+  blob: Blob;
+  filename: string;
 }

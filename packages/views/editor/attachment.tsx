@@ -30,6 +30,7 @@
 import {
   Download,
   Eye,
+  Image as ImageIcon,
   Loader2,
   Link as LinkIcon,
   Maximize2,
@@ -46,11 +47,13 @@ import {
 } from "react";
 import { autoUpdate, computePosition, flip, hide, offset, shift } from "@floating-ui/dom";
 import { toast } from "sonner";
+import { Spinner } from "@multica/ui/components/ui/spinner";
 import { cn } from "@multica/ui/lib/utils";
 import { copyText } from "@multica/ui/lib/clipboard";
 import { api } from "@multica/core/api";
 import { useConfigStore } from "@multica/core/config";
 import type { Attachment as AttachmentRecord } from "@multica/core/types";
+import { isImeComposing } from "@multica/core/utils";
 import {
   attachmentDownloadPath,
   attachmentIdFromDownloadURL,
@@ -338,7 +341,7 @@ export function Attachment({
 }: AttachmentProps) {
   const { t } = useT("editor");
   const copyLink = useCopyAttachmentLink();
-  const { resolveAttachment, openByUrl } = useAttachmentDownloadResolver();
+  const { resolveAttachment, openByUrl, isLoading: attachmentsLoading } = useAttachmentDownloadResolver();
   const cdnDomain = useConfigStore((s) => s.cdnDomain);
   const cdnSigned = useConfigStore((s) => s.cdnSigned);
   const download = useDownloadAttachment();
@@ -373,24 +376,64 @@ export function Attachment({
     wantsThumbnail,
   );
   const showThumbnail = wantsThumbnail && !thumbnail.failed;
+  // When the surrounding issue's attachment list is still loading, hold managed
+  // inline image URLs briefly until the batch metadata arrives with signed
+  // download_urls and intrinsic dimensions — prevents premature N+1 re-sign
+  // requests and double downloads (MUL-10893).
+  const awaitingRecord =
+    kind === "image" &&
+    attachment.kind === "url" &&
+    !state.uploading &&
+    !state.record &&
+    attachmentsLoading &&
+    (attachmentIdFromDownloadURL(attachment.url) !== undefined ||
+      attachmentIdFromLocalUploadURL(attachment.url) !== undefined ||
+      attachmentIdFromStorageURL(attachment.url, cdnDomain) !== undefined);
+  // An image that reaches the reader without a pixel size keeps one box for as
+  // long as it is mounted: loading, failing, or a record that arrives later (a
+  // streamed reply gets its attachments when it settles) must not move the text
+  // around it. A chosen display width alone does not give the height, so it
+  // only sets the width of that box. An editor lets the image find its own
+  // shape, to resize it.
+  const imageKey = attachment.kind === "url" ? attachment.url : attachment.attachment.id;
+  const [boxedKey, setBoxedKey] = useState<string | null>(null);
+  const lacksSize = !(state.width && state.height);
+  if (
+    kind === "image" && lacksSize && !editable && !state.uploading && !awaitingRecord &&
+    boxedKey !== imageKey
+  ) {
+    setBoxedKey(imageKey);
+  }
+  const boxed = !editable && boxedKey === imageKey;
   // The picked URL may still be the auth-gated API endpoint (reopened drafts
   // whose persisted record has no signed download_url). Upgrade it to a
   // freshly signed URL on clients that can't load the endpoint natively, or —
   // on deployments that have no signed URL to give — to an object URL built
   // from the authenticated byte fetch. Only the image branch renders a native
   // resource load, so only it opts into that byte fetch.
-  const { url: mediaUrl } = useResignedInlineMedia(
+  const { url: mediaUrl, pending: mediaPending } = useResignedInlineMedia(
     state.attachmentId,
     state.url,
     kind === "image",
-    { enabled: !showThumbnail },
+    { enabled: !showThumbnail && !awaitingRecord },
   );
+  // Never hand an unauthenticated /api/attachments/<id>/download URL to <img>
+  // while the upgrade is still in flight: on token-mode / cross-origin clients
+  // it immediately 401s, marks `data-loaded`, and flashes a broken-image icon
+  // before the signed/blob URL arrives (MUL-10893).
+  const imageSrc = awaitingRecord
+    ? ""
+    : showThumbnail
+      ? thumbnail.url
+      : mediaPending
+        ? ""
+        : mediaUrl;
   const [imageMenu, setImageMenu] = useState<RowMenuState>(CLOSED_ROW_MENU);
   const [outerScope, setOuterScope] = useState<ResolvedContextMenuScope["submenu"]>(null);
   const outerScopeFocus = useScopeSubmenuFocus(outerScope);
   // Object URLs are session-local, so anything that hands a URL to the user or
   // to another surface keeps the durable pick instead.
-  const shareUrl = isObjectURL(mediaUrl) ? state.url : mediaUrl;
+  const shareUrl = !mediaUrl || isObjectURL(mediaUrl) ? state.url : mediaUrl;
 
   // Identity this attachment has in the surrounding surface's sequence: the
   // attachment id once the URL resolves to a record, otherwise the URL as the
@@ -398,12 +441,18 @@ export function Attachment({
   const sequenceKey =
     state.attachmentId ?? (attachment.kind === "url" ? attachment.url : "");
 
+  const previewed = sequence.activeKey === sequenceKey;
   const openPreview = () => {
     // Inside an issue / chat, a file opens the surface's shared viewer at its
     // real position so the reader can page through the rest. Anything the
     // sequence doesn't know — a composer's in-flight upload, a surface with no
     // provider — falls through to the single-file preview below.
-    if (kind && sequence.openAt(sequenceKey)) return;
+    if (kind) {
+      const opened = editable
+        ? sequence.openAt(sequenceKey, { editing: true })
+        : sequence.openAt(sequenceKey);
+      if (opened) return;
+    }
     if (state.record) {
       preview.tryOpen({
         kind: "full",
@@ -447,7 +496,7 @@ export function Attachment({
 
   const canPreview =
     kind === "image"
-      ? !!mediaUrl
+      ? !!(mediaUrl || state.url)
       : !!shareUrl && canOpenPreview(kind, !!state.attachmentId);
   const canDownload = !!shareUrl || !!state.attachmentId;
   // Read-only content offers these on right-click too; an editor keeps its
@@ -488,12 +537,13 @@ export function Attachment({
     return (
       <>
         <ImageAttachmentView
-          src={showThumbnail ? thumbnail.url : mediaUrl}
+          src={imageSrc}
           linkUrl={shareUrl}
           alt={state.filename}
           uploading={state.uploading}
-          width={state.width}
-          height={state.height}
+          width={boxed ? undefined : state.width}
+          height={boxed ? undefined : state.height}
+          boxed={boxed}
           displayWidth={state.displayWidth}
           caption={state.caption}
           editable={editable}
@@ -535,6 +585,7 @@ export function Attachment({
     return (
       <>
         <AttachmentFileCard
+          previewed={previewed}
           filename={state.filename}
           contentType={state.contentType}
           sizeBytes={state.record?.size_bytes}
@@ -556,6 +607,7 @@ export function Attachment({
   return (
     <>
       <AttachmentCard
+        previewed={previewed}
         filename={state.filename}
         contentType={state.contentType}
         attachmentId={state.attachmentId}
@@ -602,6 +654,8 @@ interface ImageAttachmentViewProps {
   uploading: boolean;
   width?: number;
   height?: number;
+  /** Pixel size unknown: hold the fixed box, whatever loads into it. */
+  boxed?: boolean;
   displayWidth?: number;
   caption?: string;
   editable?: boolean;
@@ -630,6 +684,7 @@ function ImageAttachmentView({
   uploading,
   width,
   height,
+  boxed,
   displayWidth,
   caption,
   editable,
@@ -729,10 +784,12 @@ function ImageAttachmentView({
 
   // An image that has not loaded has no size of its own (the figure shrinks
   // to it), so its box is reserved up front: from its pixel size when known,
-  // otherwise as a fixed-ratio placeholder. Once anything has painted the box
-  // follows the image.
+  // otherwise as a fixed-ratio placeholder. Once anything has painted, the
+  // placeholder follows the image, unless the box is fixed (`boxed`).
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
   const loaded = !!src && loadedSrc === src;
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const failed = !!src && failedSrc === src;
   const imgRef = useCallback((img: HTMLImageElement | null) => {
     if (img?.complete && img.naturalWidth > 0) setLoadedSrc(src);
   }, [src]);
@@ -816,7 +873,7 @@ function ImageAttachmentView({
 
   const activeWidth = dragState?.width ?? displayWidth;
   const sized = !!width && !!height;
-  const pending = !loaded && !sized && !uploading && !activeWidth;
+  const pending = boxed || ((!loaded || failed) && !sized && !activeWidth);
   const sizeStyle: CSSProperties | undefined = (() => {
     const vars: Record<string, string> = {};
     if (sized) {
@@ -850,6 +907,9 @@ function ImageAttachmentView({
         data-sized={sized || undefined}
         data-display-sized={activeWidth ? "" : undefined}
         data-pending={pending || undefined}
+        data-boxed={boxed || undefined}
+        data-failed={failed || undefined}
+        data-loading={!loaded || undefined}
         style={sizeStyle}
         contentEditable={false}
         onClick={clickable ? onView : undefined}
@@ -868,7 +928,8 @@ function ImageAttachmentView({
         <img
           ref={imgRef}
           src={src || undefined}
-          alt={alt}
+          alt={src ? alt : ""}
+          aria-label={!src && alt ? alt : undefined}
           width={width}
           height={height}
           loading="lazy"
@@ -876,12 +937,33 @@ function ImageAttachmentView({
           data-loaded={loaded || undefined}
           className={cn("image-content", uploading && "image-uploading")}
           draggable={false}
-          onLoad={() => setLoadedSrc(src)}
+          onLoad={() => {
+            setLoadedSrc(src);
+            setFailedSrc(null);
+          }}
           onError={() => {
             setLoadedSrc(src);
+            setFailedSrc(src);
             onError?.();
           }}
         />
+        {failed && (
+          <span className="image-failed">
+            <ImageIcon className="size-4 shrink-0" aria-hidden="true" />
+            <span className="image-failed-label">{t(($) => $.image.load_failed)}</span>
+          </span>
+        )}
+        {uploading && (
+          <>
+            <span className="image-upload-pill" aria-live="polite">
+              <Spinner className="size-3 text-muted-foreground" />
+              <span>{t(($) => $.upload.in_progress)}</span>
+            </span>
+            <span className="upload-progress-bar" aria-hidden="true">
+              <span className="upload-progress-bar-fill" />
+            </span>
+          </>
+        )}
         {canResize && (
           <>
             <span
@@ -934,7 +1016,7 @@ function ImageAttachmentView({
                   aria-label={t(($) => $.image.download)}
                 >
                   {downloading ? (
-                    <Loader2 className="size-3.5 animate-spin" />
+                    <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" />
                   ) : (
                     <Download className="size-3.5" />
                   )}
@@ -987,6 +1069,7 @@ function ImageAttachmentView({
             }}
             onKeyDown={(event) => {
               event.stopPropagation();
+              if (isImeComposing(event)) return;
               if (event.key === "Enter") {
                 event.preventDefault();
                 const trimmed = captionDraft.trim();

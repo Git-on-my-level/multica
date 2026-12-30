@@ -24,7 +24,7 @@ func TestMuseAppRecoveryBlocksAutomaticSuccessor(t *testing.T) {
 		"status": "dispatched", "dispatched_at": time.Now().UTC(),
 		"attempt": 1, "max_attempts": 2,
 	})
-	dbfx.Cleanup(t, `DELETE FROM agent_task_queue WHERE retry_of_task_id=$1`, taskID)
+	dbfx.Cleanup(t, testutil.DeleteTasksWhere(`retry_of_task_id=$1`), taskID)
 	start := withURLParam(newOwnerDaemonRequest("POST", "/api/daemon/tasks/"+taskID+"/start", map[string]any{
 		"capabilities": []string{"museapp-process-cleanup-v1"},
 	}), "taskId", taskID)
@@ -84,7 +84,7 @@ func TestMuseAppInfrastructureRecoveryPolicies(t *testing.T) {
 					cols["result"] = `{"process_cleanup_capability":"` + tc.capability + `"}`
 				}
 				taskID := dbfx.Task(t, agentID, cols)
-				dbfx.Cleanup(t, `DELETE FROM agent_task_queue WHERE retry_of_task_id=$1`, taskID)
+				dbfx.Cleanup(t, testutil.DeleteTasksWhere(`retry_of_task_id=$1`), taskID)
 				if tc.rebound {
 					dbfx.Exec(t, `UPDATE agent_runtime SET provider='codex' WHERE id=$1`, runtimeID)
 				}
@@ -107,7 +107,7 @@ func TestMuseAppInfrastructureRecoveryPolicies(t *testing.T) {
 					rows, err = testHandler.TaskService.FailTasksForOfflineRuntimes(t.Context(), db.FailTasksForOfflineRuntimesParams{ReconnectGraceSecs: 60, MaxPerTick: 10000})
 				case "timeout":
 					wantReason = "timeout"
-					rows, err = testHandler.TaskService.FailStaleTasks(t.Context(), db.FailStaleTasksParams{DispatchTimeoutSecs: 60, RunningTimeoutSecs: 60, RuntimeStaleSecs: 60, RuntimeReconnectGraceSecs: 60})
+					rows, err = testHandler.TaskService.FailStaleTasks(t.Context(), db.FailStaleTasksParams{DispatchTimeoutSecs: 60, RunningTimeoutSecs: 60, RuntimeReconnectGraceSecs: 60})
 				}
 				if err != nil {
 					t.Fatal(err)

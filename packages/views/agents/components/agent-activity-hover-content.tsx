@@ -11,6 +11,7 @@ import { agentListOptions } from "@multica/core/workspace/queries";
 import { deriveAgentPresenceDetail } from "@multica/core/agents/derive-presence";
 import type { AgentTask } from "@multica/core/types";
 import { groupExecutionTasksByActor } from "../../issues/surface/execution-actors";
+import { useHeldRun } from "../../run-verification/held-run";
 import { workloadConfig } from "../presence";
 import { useT } from "../../i18n";
 
@@ -82,7 +83,14 @@ function AgentActivityTaskRow({
   const isRunning = task.status === "running";
   // queued/dispatched both read as "queued" in the user-facing copy —
   // `dispatched` is the daemon-acked sub-state of queued and not
-  // user-meaningful here.
+  // user-meaningful here. A directory wait is meaningful (another run holds
+  // the folder), so it gets its own line, which leaves the name its width.
+  // So is waiting for somebody's two-step verification.
+  const held = useHeldRun(task);
+  const waitingLabel =
+    task.status === "waiting_local_directory"
+      ? t(($) => $.execution_log.status_waiting_local_directory)
+      : held?.label;
   const wl = isRunning ? workloadConfig.working : workloadConfig.queued;
   // queued + online → muted gray (transient race, no warning);
   // queued + offline/unstable → keep warning amber from workloadConfig.
@@ -110,17 +118,22 @@ function AgentActivityTaskRow({
         isAgent
         size="sm"
       />
-      <span className="flex-1 truncate font-medium">
-        {getActorName("agent", task.agent_id)}
-      </span>
+      <div className="min-w-0 flex-1">
+        <div className="truncate font-medium">
+          {getActorName("agent", task.agent_id)}
+        </div>
+        {waitingLabel && <div className={`text-micro ${labelClass}`}>{waitingLabel}</div>}
+      </div>
       {task.wakeup_id && <Bell className="size-3 shrink-0 text-muted-foreground" aria-label={t(($) => $.wakeups.triggered_by_wakeup)} />}
       <span className="flex shrink-0 items-center gap-1.5">
         <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
-        <span className={labelClass}>
-          {isRunning
-            ? t(($) => $.agent_activity.status_running)
-            : t(($) => $.agent_activity.status_queued)}
-        </span>
+        {!waitingLabel && (
+          <span className={labelClass}>
+            {isRunning
+              ? t(($) => $.agent_activity.status_running)
+              : t(($) => $.agent_activity.status_queued)}
+          </span>
+        )}
         <span className="tabular-nums text-muted-foreground">
           {formatDuration(startedFrom, now)}
         </span>
@@ -221,6 +234,83 @@ export function AgentActivityHoverContent({
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+interface WorkspaceAgentActivityHoverContentProps {
+  /** Issues the working filter leaves on screen, in list order. Each has at
+   *  least one running task. */
+  issues: readonly Issue[];
+  /** Running tasks for those issues, keyed by issue id. */
+  tasksByIssueId: ReadonlyMap<string, readonly AgentTask[]>;
+  /** Total running tasks across `issues` — the second header figure. */
+  taskCount: number;
+}
+
+/**
+ * Hover-card body for the workspace working chip (MUL-4884).
+ *
+ * The chip says WHO is working ("N agents working"); this card says WHERE.
+ * The header carries the two figures the chip does not — how many issues
+ * that work lands on, and how many tasks it takes — and the rows group by
+ * issue, mirroring what clicking the chip does to the list.
+ *
+ * It says nothing about work it excludes. Chat/autopilot runs have no
+ * linked issue and leave no trace anywhere on this page: no row, no head,
+ * no indicator. A footnote about them would explain an absence the user
+ * never perceived — inventing a discrepancy rather than resolving one.
+ * Same for tasks on issues the current filters or the loaded page exclude.
+ *
+ * Deliberately not a dashboard: two figures and grouped rows.
+ */
+export function WorkspaceAgentActivityHoverContent({
+  issues,
+  tasksByIssueId,
+  taskCount,
+}: WorkspaceAgentActivityHoverContentProps) {
+  const { t } = useT("issues");
+  const now = useActivityNow();
+  const { agentById, runtimeById } = useActivityLookups();
+
+  if (issues.length === 0) {
+    return (
+      <p className="text-caption text-muted-foreground">
+        {t(($) => $.agent_activity.empty_hover)}
+      </p>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="text-caption font-medium text-muted-foreground">
+        {`${t(($) => $.agent_activity.issues_count, {
+          count: issues.length,
+        })} · ${t(($) => $.agent_activity.tasks_count, { count: taskCount })}`}
+      </div>
+      <div className="flex flex-col gap-2">
+        {issues.map((issue) => (
+          <div key={issue.id} className="flex flex-col gap-1.5">
+            <div className="flex items-baseline gap-1.5 text-caption">
+              <span className="shrink-0 font-mono text-micro text-muted-foreground">
+                {issue.identifier}
+              </span>
+              <span className="truncate">{issue.title}</span>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              {(tasksByIssueId.get(issue.id) ?? []).map((task) => (
+                <AgentActivityTaskRow
+                  key={task.id}
+                  task={task}
+                  now={now}
+                  agentById={agentById}
+                  runtimeById={runtimeById}
+                />
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

@@ -407,9 +407,15 @@ func (d *Daemon) handleWSHeartbeatAckForConnection(ctx context.Context, ack *Hea
 		return
 	}
 	for _, capability := range ack.ServerCapabilities {
-		if capability == protocol.DaemonCapabilityRPCV1 {
+		switch capability {
+		case protocol.DaemonCapabilityRPCV1:
 			d.wsRPC.markRPCV1Supported(wsRPCGeneration)
-			break
+		case protocol.DaemonCapabilityTaskTerminalHintV1:
+			d.wsRPC.markTaskTerminalHintsSupported(wsRPCGeneration)
+		case protocol.DaemonCapabilityTaskCheckV1:
+			d.wsRPC.markTaskCheckSupported(wsRPCGeneration)
+		case protocol.DaemonCapabilityLocalPRHintV1:
+			d.wsRPC.markLocalPRHintsSupported(wsRPCGeneration)
 		}
 	}
 	d.recordWSHeartbeatAck(ack.RuntimeID)
@@ -463,6 +469,17 @@ func (d *Daemon) readTaskWakeupMessagesForConnection(conn *websocket.Conn, taskW
 				continue
 			}
 			d.taskSupplementSignals.notify(payload.TaskID)
+		case protocol.EventDaemonTaskTerminal:
+			var payload protocol.TaskAvailablePayload
+			if err := json.Unmarshal(msg.Payload, &payload); err != nil {
+				d.logger.Debug("task terminal websocket invalid payload", "error", err)
+				continue
+			}
+			if payload.TaskID == "" {
+				d.logger.Debug("task terminal websocket missing task_id")
+				continue
+			}
+			d.taskTerminalSignals.notify(payload.TaskID)
 		case protocol.EventDaemonRuntimeProfilesChanged:
 			var payload protocol.RuntimeProfilesChangedPayload
 			if err := json.Unmarshal(msg.Payload, &payload); err != nil {
@@ -478,6 +495,13 @@ func (d *Daemon) readTaskWakeupMessagesForConnection(conn *websocket.Conn, taskW
 			if d.workspaceChanges != nil {
 				d.workspaceChanges.broadcast()
 			}
+		case protocol.EventDaemonLocalPRsChanged:
+			var payload protocol.LocalPRsChangedPayload
+			if err := json.Unmarshal(msg.Payload, &payload); err != nil {
+				d.logger.Debug("local PRs hint websocket invalid payload", "error", err)
+				continue
+			}
+			d.resetLocalPRBackoff(payload.WorkspaceID)
 		case protocol.EventDaemonPendingWork:
 			var payload protocol.PendingWorkPayload
 			if err := json.Unmarshal(msg.Payload, &payload); err != nil {

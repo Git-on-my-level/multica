@@ -15,6 +15,7 @@ export {
   statusFilterColumns,
   visibleStatusKeys,
   statusColumnKeys,
+  orderStatusesForList,
   type StatusFilterColumnsResult,
   normalizeStatusPatch,
 } from "./status-category";

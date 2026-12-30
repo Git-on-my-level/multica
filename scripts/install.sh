@@ -26,11 +26,20 @@ DEFAULT_BRANCH="${MULTICA_GITHUB_BRANCH:-main}"
 # the summary so the health check and the printed URLs cannot diverge.
 SELFHOST_BACKEND_PORT=""
 SELFHOST_FRONTEND_PORT=""
+UPDATE_PERMISSION_DOCS="https://multica.ai/docs/troubleshooting#cli-update-fails-with-permission-denied"
 
 # Host ports Compose reported after `up -d`; set by setup_server and reused by
 # the summary so the health check and the printed URLs cannot diverge.
 SELFHOST_BACKEND_PORT=""
 SELFHOST_FRONTEND_PORT=""
+
+# Result of setup_server's health check; the summary reports backend readiness
+# from it instead of assuming the stack answered.
+SELFHOST_BACKEND_READY=false
+
+# Set when the CLI went to a directory the calling shell does not have on PATH.
+# This script cannot change its parent shell, so the summary prints the step.
+PATH_STEP_DIR=""
 
 # Colors (disabled when not a terminal)
 if [ -t 1 ] || [ -t 2 ]; then
@@ -448,39 +457,49 @@ install_cli_binary() {
     return 1
   fi
 
-  if ! tar -xzf "$tmp_dir/multica.tar.gz" -C "$tmp_dir" multica; then
-    rm -rf "$tmp_dir"
-    warn "Failed to extract CLI binary from archive."
-    return 1
-  fi
-  install_cli_to_bin_dir "$tmp_dir/multica"
-  rm -rf "$tmp_dir"
-  return 0
-}
+  tar -xzf "$tmp_dir/multica.tar.gz" -C "$tmp_dir" multica
+  chmod +x "$tmp_dir/multica"
 
-install_cli_to_bin_dir() {
-  local binary="$1"
-  local bin_dir dest
-  bin_dir="$(default_cli_bin_dir)"
-  dest="$bin_dir/multica"
-
-  if [ -w "$bin_dir" ] 2>/dev/null || { [ ! -e "$bin_dir" ] && [ -w "$(dirname "$bin_dir")" ] 2>/dev/null; }; then
-    mkdir -p "$bin_dir" || fail "Failed to create $bin_dir"
-    mv "$binary" "$dest" || fail "Failed to install CLI to $dest"
-    chmod +x "$dest" || fail "Failed to make CLI executable at $dest"
-    ensure_bin_dir_on_path "$bin_dir"
-  elif command_exists sudo; then
-    sudo mkdir -p "$bin_dir" || fail "Failed to create $bin_dir (sudo)"
-    sudo mv "$binary" "$dest" || fail "Failed to install CLI to $dest (sudo)"
-    sudo chmod +x "$dest" || fail "Failed to make CLI executable at $dest (sudo)"
+  # `multica update` and the daemon's auto-update replace the binary in its own
+  # directory, as the user running them. So a new install only goes to the
+  # system directory when this user can write there, and never needs sudo
+  # (#8110, #11417). An upgrade stays where the CLI already is, so the machine
+  # does not end up with two copies.
+  local bin_dir existing
+  if [ -n "${MULTICA_BIN_DIR:-}" ]; then
+    bin_dir="$MULTICA_BIN_DIR"
+  elif existing="$(command -v multica)"; then
+    bin_dir="$(dirname "$existing")"
+  elif [ -w /usr/local/bin ]; then
+    bin_dir="/usr/local/bin"
   else
     bin_dir="$HOME/.local/bin"
-    dest="$bin_dir/multica"
-    mkdir -p "$bin_dir" || fail "Failed to create $bin_dir"
-    mv "$binary" "$dest" || fail "Failed to install CLI to $dest"
-    chmod +x "$dest" || fail "Failed to make CLI executable at $dest"
-    ensure_bin_dir_on_path "$bin_dir"
   fi
+
+  mkdir -p "$bin_dir" 2>/dev/null || true
+  if [ -w "$bin_dir" ]; then
+    mv "$tmp_dir/multica" "$bin_dir/multica"
+  elif command_exists sudo; then
+    info "$bin_dir is not writable by your user; installing with sudo..."
+    if ! sudo mv "$tmp_dir/multica" "$bin_dir/multica"; then
+      rm -rf "$tmp_dir"
+      fail "Could not write to $bin_dir. To install for your user only, run the installer with MULTICA_BIN_DIR=\"\$HOME/.local/bin\" set."
+    fi
+    warn "Automatic updates cannot replace the CLI in $bin_dir, because your user cannot write there. To fix this, see $UPDATE_PERMISSION_DOCS"
+  else
+    bin_dir="$HOME/.local/bin"
+    mkdir -p "$bin_dir"
+    mv "$tmp_dir/multica" "$bin_dir/multica"
+  fi
+
+  case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *)
+      export PATH="$bin_dir:$PATH"
+      add_to_path "$bin_dir"
+      PATH_STEP_DIR="$bin_dir"
+      ;;
+  esac
 
   if [ ! -x "$dest" ]; then
     fail "CLI binary missing or not executable at $dest"
@@ -536,10 +555,22 @@ add_to_path() {
   local dir="$1"
   local line="export PATH=\"$dir:\$PATH\""
   for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+    # A new macOS account has no .zshrc yet, so create the login shell's file.
+    if [ "${rc##*/}" = ".${SHELL##*/}rc" ]; then
+      touch "$rc" 2>/dev/null || true
+    fi
     if [ -f "$rc" ] && ! grep -qF "$dir" "$rc"; then
-      printf '\n# Added by Multica installer\n%s\n' "$line" >> "$rc"
+      # A read-only file must not fail the install; the summary prints the step.
+      { printf '\n# Added by Multica installer\n%s\n' "$line" >> "$rc"; } 2>/dev/null || true
     fi
   done
+}
+
+# First "Next" step when the calling shell cannot find multica yet.
+print_path_step() {
+  if [ -n "$PATH_STEP_DIR" ]; then
+    printf "     ${CYAN}export PATH=\"%s:\$PATH\"${RESET}   # This terminal cannot find multica yet\n" "$PATH_STEP_DIR"
+  fi
 }
 
 get_latest_version() {
@@ -780,19 +811,19 @@ setup_server() {
 
   # Wait for health check
   info "Waiting for backend to be ready..."
-  local ready=false
+  SELFHOST_BACKEND_READY=false
   for i in $(seq 1 45); do
     if curl -sf "http://localhost:${SELFHOST_BACKEND_PORT}/health" >/dev/null 2>&1; then
-      ready=true
+      SELFHOST_BACKEND_READY=true
       break
     fi
     sleep 2
   done
 
-  if [ "$ready" = true ]; then
+  if [ "$SELFHOST_BACKEND_READY" = true ]; then
     ok "Multica server is running"
   else
-    warn "Server is still starting. You can check logs with:"
+    warn "Backend readiness was not confirmed. Check logs with:"
     echo "  cd $INSTALL_DIR && docker compose -f docker-compose.selfhost.yml logs"
     echo ""
   fi
@@ -817,6 +848,7 @@ run_default() {
   printf "\n"
   printf "  ${BOLD}Next: configure your environment${RESET}\n"
   printf "\n"
+  print_path_step
   printf "     ${CYAN}multica setup${RESET}                # Connect to Multica Cloud (multica.ai)\n"
   printf "     ${CYAN}multica setup self-host${RESET}       # Connect to a self-hosted server\n"
   printf "\n"
@@ -841,9 +873,17 @@ run_with_server() {
   install_cli
 
   printf "\n"
-  printf "${BOLD}${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
-  printf "${BOLD}${GREEN}  ✓ Multica server is running and CLI is ready!${RESET}\n"
-  printf "${BOLD}${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
+  if [ "$SELFHOST_BACKEND_READY" = true ]; then
+    printf "${BOLD}${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
+    printf "${BOLD}${GREEN}  ✓ Multica server is running and CLI is ready!${RESET}\n"
+    printf "${BOLD}${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
+  else
+    printf "${BOLD}${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
+    printf "${BOLD}${YELLOW}  ⚠ Multica CLI is ready, but the backend did not pass its health check.${RESET}\n"
+    printf "${BOLD}${YELLOW}    Check the logs before connecting:${RESET}\n"
+    printf "${BOLD}${YELLOW}    cd %s && docker compose -f docker-compose.selfhost.yml logs${RESET}\n" "$INSTALL_DIR"
+    printf "${BOLD}${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
+  fi
   printf "\n"
   printf "  ${BOLD}Frontend:${RESET}  http://localhost:%s\n" "$SELFHOST_FRONTEND_PORT"
   printf "  ${BOLD}Backend:${RESET}   http://localhost:%s\n" "$SELFHOST_BACKEND_PORT"
@@ -851,6 +891,7 @@ run_with_server() {
   printf "\n"
   printf "  ${BOLD}Next: configure your CLI to connect${RESET}\n"
   printf "\n"
+  print_path_step
   printf "     ${CYAN}multica setup self-host${RESET}   # Configure + authenticate + start daemon\n"
   printf "\n"
   printf "  ${BOLD}Login:${RESET} configure ${CYAN}RESEND_API_KEY${RESET} in .env for email codes,\n"
@@ -915,9 +956,9 @@ main() {
         echo "  MULTICA_INSTALL_DIR   Self-host server install directory"
         echo "                        (default: \$HOME/.multica/server)"
         echo "  MULTICA_BIN_DIR       Target directory for the CLI binary when"
-        echo "                        installing from GitHub Releases or source"
-        echo "                        (default: /opt/homebrew/bin on Apple Silicon,"
-        echo "                         /usr/local/bin otherwise, then \$HOME/.local/bin)"
+        echo "                        installing from GitHub Releases (default: where"
+        echo "                        multica is already installed, else /usr/local/bin"
+        echo "                        if you can write to it, else \$HOME/.local/bin)"
         echo "  MULTICA_SELFHOST_REF  Git ref to check out for self-host assets"
         echo "                        (default: latest release tag, falling back to main)"
         echo ""

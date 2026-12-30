@@ -198,7 +198,7 @@ func (d *Daemon) refreshHeldProfilesForWorkspace(ctx context.Context, workspaceI
 		return nil
 	}
 	var runtimes, failures []map[string]string
-	d.appendProfileRuntimeEntries(ctx, workspaceID, selected, &runtimes, &failures)
+	d.appendProfileRuntimeEntries(ctx, workspaceID, selected, &runtimes, &failures, nil)
 	// Keep an established launch diagnostic sanitized while resolution is
 	// unavailable; only a successful probe may replace it with recovery.
 	for _, failure := range failures {

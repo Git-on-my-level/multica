@@ -17,6 +17,14 @@ type unixProcessInfo struct {
 	zombie bool
 }
 
+// Upstream's run_scope_unix.go still names the generalized type by its
+// Cursor origin; keep both names.
+type cursorUnixProcessInfo = unixProcessInfo
+
+func readCursorUnixProcessInfo(pid int) (cursorUnixProcessInfo, error) {
+	return readUnixProcessInfo(pid)
+}
+
 type cursorUnixBackgroundProcess struct {
 	pgid        int
 	leaderStart uint64

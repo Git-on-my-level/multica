@@ -6,14 +6,14 @@ import {
   dingtalkKeys,
 } from "./queries";
 
-describe("dingtalk query options", () => {
-  it("separates each Agent detail cache and polls only while discovery is healthy", () => {
+describe("dingtalkAgentGroupsOptions", () => {
+  it("separates each Agent detail cache from the admin workspace inventory and polls only while discovery is healthy", () => {
     const options = dingtalkAgentGroupsOptions("ws-1", "agent-1");
     expect(options.queryKey).toEqual(dingtalkKeys.agentGroups("ws-1", "agent-1"));
     expect(options.queryKey).not.toEqual(dingtalkKeys.groups("ws-1"));
     expect(options.enabled).toBe(true);
-    expect(dingtalkAgentGroupsOptions("ws-1", "").enabled).toBe(false);
     expect(dingtalkAgentGroupsOptions("", "agent-1").enabled).toBe(false);
+    expect(dingtalkAgentGroupsOptions("ws-1", "").enabled).toBe(false);
 
     const interval = options.refetchInterval;
     expect(typeof interval).toBe("function");

@@ -353,7 +353,7 @@ func (b *opencodeBackend) Execute(ctx context.Context, prompt string, opts ExecO
 		_ = stdout.Close()
 	}()
 
-	processDone := openCodeRecordProcessStart(opts)
+	defer openCodeRecordProcessStart(opts)()
 	go func() {
 		defer cancel()
 		defer close(msgCh)
@@ -363,10 +363,8 @@ func (b *opencodeBackend) Execute(ctx context.Context, prompt string, opts ExecO
 		scanResult := run.processEventsWithAttempts(stdout, msgCh, opts.OpenCodeAttempt)
 
 		// Wait for process exit, then release the cancellation handler.
-		exitErr := cmd.Wait()
+		exitErr := waitOwnedProcessTree(cmd)
 		close(procDone)
-		releaseProcessGroup(cmd)
-		processDone()
 		duration := time.Since(startTime)
 
 		// Wait closes the process pipes, so a prompt write still blocked when
