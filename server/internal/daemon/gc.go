@@ -308,7 +308,7 @@ func (d *Daemon) gcWorkspaceWithContext(ctx context.Context, wsDir string, stats
 		if metaErr == nil {
 			if meta.Kind == execenv.GCKindIssue && strings.TrimSpace(meta.IssueID) != "" {
 				if removal, expired := d.issueWorkspaceLifetime(taskDir, meta); expired {
-					cleanedHere += d.applyGCActionWithChatMeta(ctx, taskDir, gcActionClean, stats, meta, removal)
+					cleanedHere += d.applyGCActionWithContext(ctx, taskDir, gcActionClean, stats, meta, removal, rc)
 					continue
 				}
 			}
