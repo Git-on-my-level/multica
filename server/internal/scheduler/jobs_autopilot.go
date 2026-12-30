@@ -123,7 +123,7 @@ func AutopilotScheduleDispatchJob(
 		prefilterIdleScopes: true,
 		Scopes:              autopilotScopes(pool, queries, cache),
 		PlansForScope:       autopilotPlansForScope(cache, jitter),
-		Handler:             autopilotHandler(queries, dispatcher),
+		Handler:             autopilotHandler(queries, dispatcher, jitter),
 	}
 }
 
@@ -321,6 +321,25 @@ func autopilotPlansForScope(cache *autopilotScheduleCache, jitter time.Duration)
 			after = cfg.ScheduleChangedAt
 		}
 		dueBy := now.Add(-autopilotScheduleOffset(cfg.TriggerID, cfg.CronExpression, jitter))
+		var latestDue time.Time
+		if !cfg.QuietHours.Enabled {
+			var found bool
+			var err error
+			latestDue, found, err = latestAutopilotScheduleOccurrence(
+				cfg.CronExpression, cfg.Timezone, after, dueBy,
+			)
+			if err != nil {
+				return nil, fmt.Errorf("autopilot plans: cron eval for trigger %s: %w", scope.ID, err)
+			}
+			if !found {
+				return nil, nil
+			}
+			// Return a stale occurrence once as well. The handler records an explicit
+			// skipped result and advances only the display cursor; the audit row then
+			// becomes the anchor that prevents repeated skip writes.
+			return []time.Time{latestDue}, nil
+		}
+
 		// Enumerate only dispatchable history so the 1024-entry cap cannot
 		// hide recent occurrences after a long pause. Subtract 1ns because
 		// enumeration excludes `after`, but the lateness bound is inclusive.
@@ -335,7 +354,6 @@ func autopilotPlansForScope(cache *autopilotScheduleCache, jitter time.Duration)
 			return nil, fmt.Errorf("autopilot plans: cron eval for trigger %s: %w", scope.ID, err)
 		}
 
-		var latestDue time.Time
 		// CatchUpLatestOnly: pick the newest occurrence whose effective run
 		// time (after quiet-hours deferral) is due and strictly after `after`.
 		for i := len(occs) - 1; i >= 0; i-- {
@@ -351,31 +369,76 @@ func autopilotPlansForScope(cache *autopilotScheduleCache, jitter time.Duration)
 		// window [windowFloor, dueBy] and at least one raw cron occurrence fell
 		// inside that quiet window strictly after `after`, defer that backlog to
 		// a single catch-up run at the quiet window's end timestamp.
-		if cfg.QuietHours.Enabled {
-			if qStart, qEnd, ok := cfg.QuietHours.WindowEndingIn(windowFloor, dueBy); ok {
-				if qEnd.After(after) && !isAutopilotSchedulePlanStale(dueBy, qEnd) && (latestDue.IsZero() || qEnd.After(latestDue)) {
-					searchAfter := qStart.Add(-time.Nanosecond)
-					if after.After(searchAfter) {
-						searchAfter = after
-					}
-					firstOcc, err := service.NextOccurrenceAfterUTC(cfg.CronExpression, cfg.Timezone, searchAfter)
-					if err != nil {
-						return nil, fmt.Errorf("autopilot plans: quiet deferral eval for trigger %s: %w", scope.ID, err)
-					}
-					if !firstOcc.IsZero() && firstOcc.Before(qEnd) {
-						latestDue = qEnd
-					}
+		if qStart, qEnd, ok := cfg.QuietHours.WindowEndingIn(windowFloor, dueBy); ok {
+			if qEnd.After(after) && !isAutopilotSchedulePlanStale(dueBy, qEnd) && (latestDue.IsZero() || qEnd.After(latestDue)) {
+				searchAfter := qStart.Add(-time.Nanosecond)
+				if after.After(searchAfter) {
+					searchAfter = after
+				}
+				firstOcc, err := service.NextOccurrenceAfterUTC(cfg.CronExpression, cfg.Timezone, searchAfter)
+				if err != nil {
+					return nil, fmt.Errorf("autopilot plans: quiet deferral eval for trigger %s: %w", scope.ID, err)
+				}
+				if !firstOcc.IsZero() && firstOcc.Before(qEnd) {
+					latestDue = qEnd
 				}
 			}
 		}
 
 		if latestDue.IsZero() {
-			return nil, nil
+			stale, found, err := latestAutopilotScheduleOccurrence(
+				cfg.CronExpression, cfg.Timezone, after, dueBy,
+			)
+			if err != nil {
+				return nil, fmt.Errorf("autopilot plans: cron eval for trigger %s: %w", scope.ID, err)
+			}
+			if !found {
+				return nil, nil
+			}
+			eff := cfg.QuietHours.Next(stale)
+			if eff.After(dueBy) || !eff.After(after) {
+				return nil, nil
+			}
+			latestDue = eff
 		}
 		// Return a stale occurrence once as well. The handler records an explicit
 		// skipped result and advances only the display cursor; the audit row then
 		// becomes the anchor that prevents repeated skip writes.
 		return []time.Time{latestDue}, nil
+	}
+}
+
+// latestAutopilotScheduleOccurrence finds the latest occurrence after the
+// stored anchor without replaying older misses. The search starts at the
+// dispatch-lateness boundary and expands backwards only until it finds the
+// nearest occurrence. This preserves the 1024-entry enumerator cap for dense
+// crons while still making a lateness skip visible instead of silently
+// dropping it.
+func latestAutopilotScheduleOccurrence(
+	cronExpr, timezone string, after, now time.Time,
+) (time.Time, bool, error) {
+	window := maxAutopilotScheduleLateness
+	for {
+		start := after
+		// Cap the expansion before time.Duration can overflow. A final
+		// whole-anchor scan is cheaper than manufacturing a false occurrence.
+		if window < 100*365*24*time.Hour {
+			start = now.Add(-window).Add(-time.Nanosecond)
+			if after.After(start) {
+				start = after
+			}
+		}
+		occs, err := service.NextOccurrencesUTC(cronExpr, timezone, start, now)
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		if len(occs) > 0 {
+			return occs[len(occs)-1], true, nil
+		}
+		if !start.After(after) {
+			return time.Time{}, false, nil
+		}
+		window *= 2
 	}
 }
 
@@ -408,6 +471,7 @@ func isAutopilotSchedulePlanStale(now, planTime time.Time) bool {
 func autopilotHandler(
 	queries *db.Queries,
 	dispatcher AutopilotScheduleDispatcher,
+	jitter time.Duration,
 ) Handler {
 	return func(ctx context.Context, in HandlerInput) (HandlerResult, error) {
 		triggerID, err := parseScopeUUID(in.Scope.ID)
@@ -462,6 +526,31 @@ func autopilotHandler(
 		if trigger.Timezone.Valid && trigger.Timezone.String != "" {
 			tz = trigger.Timezone.String
 		}
+		now := in.Now
+		if now.IsZero() {
+			now = time.Now()
+		}
+		dueBy := now.Add(-autopilotScheduleOffset(in.Scope.ID, trigger.CronExpression.String, jitter))
+		if isAutopilotSchedulePlanStale(dueBy, in.PlanTime) {
+			next, ok := advancedNextRunWithQuietHours(trigger.CronExpression.String, tz, in.PlanTime, now, effQuiet)
+			if !ok {
+				return HandlerResult{}, fmt.Errorf("advance stale plan: invalid cron or timezone")
+			}
+			// A stale occurrence is an intentional skip, not a fire. Record the
+			// planned time in the scheduler audit and move only next_run_at;
+			// last_fired_at and autopilot_run remain truthful.
+			if err := queries.SetTriggerNextRunOnly(ctx, db.SetTriggerNextRunOnlyParams{
+				ID:        trigger.ID,
+				NextRunAt: pgtype.Timestamptz{Time: next, Valid: !next.IsZero()},
+			}); err != nil {
+				return HandlerResult{}, fmt.Errorf("advance stale cursor: %w", err)
+			}
+			return HandlerResult{RowsAffected: 0, Result: map[string]any{
+				"skipped_reason": "stale_schedule",
+				"planned_at":     in.PlanTime.UTC().Format(time.RFC3339),
+			}}, nil
+		}
+
 		if quiet, quietEnd := effQuiet.Boundary(in.PlanTime); quiet {
 			_ = queries.SetTriggerNextRunOnly(ctx, db.SetTriggerNextRunOnlyParams{
 				ID:        trigger.ID,

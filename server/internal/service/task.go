@@ -1652,6 +1652,11 @@ func (s *TaskService) enqueueIssueTaskWithCommentPlan(ctx context.Context, issue
 	var task db.AgentTaskQueue
 	if acceptedComment != nil {
 		err = s.WithAcceptedCommentWrite(ctx, issue, agent, *acceptedComment, attr.UserID, attr.AccountableUserID, func(q *db.Queries, head pgtype.Text) error {
+			if !rerunOfTaskID.Valid {
+				if err := ensureNoQueuedIssueTask(ctx, q, createParams.IssueID, createParams.AgentID); err != nil {
+					return err
+				}
+			}
 			createParams.HeadSha = head
 			var writeErr error
 			if task, writeErr = q.CreateAgentTask(ctx, createParams); writeErr != nil {
@@ -1660,7 +1665,7 @@ func (s *TaskService) enqueueIssueTaskWithCommentPlan(ctx context.Context, issue
 			return acknowledgeIssueBlockerRelease(ctx, q, origin, task.ID)
 		})
 	} else {
-		task, err = s.createIssueTaskWithBlockerRelease(ctx, origin, func(q *db.Queries) (db.AgentTaskQueue, error) {
+		task, err = s.createIssueTaskWithBlockerRelease(ctx, origin, &createParams, rerunOfTaskID.Valid, func(q *db.Queries) (db.AgentTaskQueue, error) {
 			if fireAt.Valid {
 				return q.CreateDeferredChannelIssueTask(ctx, db.CreateDeferredChannelIssueTaskParams{
 					ID:                   dbid.NewV7(),
@@ -1877,6 +1882,11 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, iss
 	var task db.AgentTaskQueue
 	if acceptedComment != nil {
 		err = s.WithAcceptedCommentWrite(ctx, issue, agent, *acceptedComment, attr.UserID, attr.AccountableUserID, func(q *db.Queries, head pgtype.Text) error {
+			if !rerunOfTaskID.Valid {
+				if err := ensureNoQueuedIssueTask(ctx, q, params.IssueID, params.AgentID); err != nil {
+					return err
+				}
+			}
 			params.HeadSha = head
 			var writeErr error
 			if task, writeErr = q.CreateAgentTask(ctx, params); writeErr != nil {
@@ -1887,7 +1897,7 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, iss
 	} else if workflowHandoff {
 		task, err = s.createWorkflowSquadHandoffTask(ctx, issue, params)
 	} else {
-		task, err = s.createIssueTaskWithBlockerRelease(ctx, origin, func(q *db.Queries) (db.AgentTaskQueue, error) {
+		task, err = s.createIssueTaskWithBlockerRelease(ctx, origin, &params, rerunOfTaskID.Valid, func(q *db.Queries) (db.AgentTaskQueue, error) {
 			return q.CreateAgentTask(ctx, params)
 		})
 	}
@@ -7042,7 +7052,7 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 // hermesGatewayStartupRetryEligible is deliberately only used by the live
 // failure transaction. Orphan sweeping must not revive historical failures.
 func hermesGatewayStartupRetryEligible(reason, raw string, t db.AgentTaskQueue) bool {
-	if reason != taskfailure.ReasonAgentProviderServerError.String() ||
+	if (reason != taskfailure.ReasonAgentProviderServerError.String() && reason != taskfailure.ReasonAgentUnknown.String()) ||
 		!taskfailure.HermesGatewayStartingDeadline(raw) ||
 		(t.Status != "running" && t.Status != "dispatched" && t.Status != "failed") ||
 		t.Attempt != 1 || t.Attempt >= t.MaxAttempts || IsTriageTask(t) ||
@@ -7223,6 +7233,13 @@ func ResumeUnsafeFailure(failureReason, errorText string) bool {
 		}
 	}
 	if resumeUnsafeFailureReason(failureReason) {
+		return true
+	}
+	// A request over the model's input token limit is rebuilt from the same
+	// transcript on resume, so it fails the same way every time. Rows written
+	// before Classify recognised this wording carry agent_error.unknown, and a
+	// manual rerun reads its source here rather than through GetLastTaskSession.
+	if taskfailure.InputTokensOverModelLimit(errorText) {
 		return true
 	}
 	return taskfailure.AuthMethodUnresolved(errorText) || taskfailure.HermesUnknownExecution(errorText)
@@ -9089,7 +9106,7 @@ func (s *TaskService) dispatchDelegatedFailureRecovery(ctx context.Context, targ
 			TriggerEvidenceRefID: target.failed.ID,
 			HeadSha:              headShaText(s.ResolveIssueReviewSHA(ctx, target.issue.ID)),
 		}
-		task, err := s.createIssueTaskWithBlockerRelease(ctx, OriginNamed, func(q *db.Queries) (db.AgentTaskQueue, error) {
+		task, err := s.createIssueTaskWithBlockerRelease(ctx, OriginNamed, &params, false, func(q *db.Queries) (db.AgentTaskQueue, error) {
 			return q.CreateAgentTask(ctx, params)
 		})
 		if err == nil {

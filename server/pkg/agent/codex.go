@@ -63,7 +63,7 @@ const (
 	// while keeping the fast-fail value (MUL-5542).
 	defaultCodexFirstTurnNoProgressTimeout = 60 * time.Second
 	codexFirstTurnMaxWindows               = 6
-	defaultCodexHandshakeTimeout           = 30 * time.Second
+	defaultCodexHandshakeTimeout           = 60 * time.Second
 	// A fresh CODEX_HOME runs SQLite migrations before app-server accepts its
 	// stdio transport. Under host I/O pressure that cold startup can cross 60s;
 	// reused homes answer initialize quickly and are unaffected by this ceiling.

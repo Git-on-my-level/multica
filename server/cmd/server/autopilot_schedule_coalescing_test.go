@@ -200,8 +200,12 @@ func TestScheduledRunOnlyCoalescing(t *testing.T) {
 						RETURN NEW;
 					END $$`, ap.ID.String()))
 				fx.Cleanup(t, "DROP FUNCTION test_reject_coalescing_task()")
-				fx.Exec(t, "CREATE TRIGGER test_reject_coalescing_task BEFORE INSERT ON agent_task_queue FOR EACH ROW EXECUTE FUNCTION test_reject_coalescing_task()")
-				fx.Cleanup(t, "DROP TRIGGER test_reject_coalescing_task ON agent_task_queue")
+				if err := testutil.ExecDDL(ctx, testPool, "CREATE TRIGGER test_reject_coalescing_task BEFORE INSERT ON agent_task_queue FOR EACH ROW EXECUTE FUNCTION test_reject_coalescing_task()"); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					_ = testutil.ExecDDL(context.Background(), testPool, "DROP TRIGGER IF EXISTS test_reject_coalescing_task ON agent_task_queue")
+				})
 				if _, err := svc.DispatchAutopilotForPlan(ctx, ap, trigger.ID, "schedule", nil, newer); err == nil {
 					t.Fatal("expected replacement error")
 				}

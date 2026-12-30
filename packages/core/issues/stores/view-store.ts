@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { create } from "zustand";
-import type { StoreApi } from "zustand/vanilla";
+import { createStore, type StoreApi } from "zustand/vanilla";
 import { createJSONStorage, persist } from "zustand/middleware";
 import type { IssueStatus, IssuePriority, ProjectStatus, PropertyFilterValue } from "../../types";
 import type { WorkspaceIssueActorKind } from "../surface/scope";

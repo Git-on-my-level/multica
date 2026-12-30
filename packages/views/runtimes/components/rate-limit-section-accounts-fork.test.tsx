@@ -99,8 +99,8 @@ describe("RateLimitSection account pools", () => {
     const accounts = await screen.findAllByText(/^(default|claude-2|claude-3)$/);
     expect(accounts.map((el) => el.textContent)).toEqual(["default", "claude-2"]);
     // The CLI caption belongs to the current account's block only.
-    expect(screen.getAllByText("Reported by the CLI while tasks run")).toHaveLength(1);
-    expect(screen.getByText("12% used")).toBeTruthy();
+    expect(screen.getAllByText("Collected from the CLI on runs and periodic checks")).toHaveLength(1);
+    expect(screen.getByText("88% left")).toBeTruthy();
   });
 
   it("renders without account chips when the runtime has no pool", async () => {
@@ -108,7 +108,7 @@ describe("RateLimitSection account pools", () => {
     getRuntimeRateLimits.mockResolvedValue({ rate_limits: plain });
     const { container } = render(<RateLimitSection runtime={RUNTIME} />, { wrapper: Wrapper });
 
-    await screen.findByText("Reported by the CLI while tasks run");
+    await screen.findByText("Collected from the CLI on runs and periodic checks");
     expect(container.querySelector('[data-slot="rate-limit-account"]')).toBeNull();
   });
 });

@@ -2117,7 +2117,7 @@ WHERE id = (
       AND NOT EXISTS (
           SELECT 1 FROM agent_task_queue checking
           WHERE checking.agent_id = atq.agent_id
-            AND checking.runtime_id = atq.runtime_id
+            AND checking.runtime_id = $1
             AND checking.failure_reason = 'cleanup_unconfirmed'
             AND checking.status = 'failed'
             AND checking.result->>'process_cleanup_confirmed' IS DISTINCT FROM 'true'
@@ -2125,7 +2125,7 @@ WHERE id = (
             AND NOT EXISTS (
                 SELECT 1 FROM agent_task_queue manual
                 WHERE manual.agent_id = atq.agent_id
-                  AND manual.runtime_id = atq.runtime_id
+                  AND manual.runtime_id = $1
                   AND manual.rerun_of_task_id IS NOT NULL
                   AND manual.retry_of_task_id IS NULL
                   AND manual.created_at > checking.completed_at
@@ -2167,13 +2167,18 @@ WHERE id = (
       -- One chat runs its queue in the order it shows ("Send now" first), so
       -- an older message never passes its chat's head however long it waited.
       -- Same order as the visible-head selector above ListChatMessages.
-      AND NOT EXISTS (
-          SELECT 1 FROM agent_task_queue ahead
-          WHERE ahead.chat_session_id = atq.chat_session_id
-            AND ahead.agent_id = atq.agent_id
-            AND ahead.runtime_id = atq.runtime_id
-            AND ahead.status = 'queued'
-            AND (-ahead.priority, ahead.created_at, ahead.id) < (-atq.priority, atq.created_at, atq.id)
+      -- A same-session shutdown recovery keeps its interrupted turn's place
+      -- ahead of higher-priority follow-ups (matching the recovery fence above).
+      AND (
+          COALESCE(atq.context ? 'same_session_retry', FALSE)
+          OR NOT EXISTS (
+              SELECT 1 FROM agent_task_queue ahead
+              WHERE ahead.chat_session_id = atq.chat_session_id
+                AND ahead.agent_id = atq.agent_id
+                AND ahead.runtime_id IS NOT DISTINCT FROM atq.runtime_id
+                AND ahead.status = 'queued'
+                AND (-ahead.priority, ahead.created_at, ahead.id) < (-atq.priority, atq.created_at, atq.id)
+          )
       )
     -- One priority level is worth one hour of waiting, so newer higher-priority
     -- work delays an older run but cannot starve it (#8551, #11621). Every row
@@ -8054,78 +8059,190 @@ func (q *Queries) ListChatFinalizeDeferredExpired(ctx context.Context, arg ListC
 }
 
 const listClaimCandidateAgents = `-- name: ListClaimCandidateAgents :many
-SELECT a.id AS agent_id, r.id AS runtime_id
-FROM agent a
-JOIN agent_runtime r ON r.id = a.runtime_id
-JOIN LATERAL (
-    SELECT 1
-    FROM agent_task_queue atq
-    WHERE atq.agent_id = a.id
-      AND atq.runtime_id = r.id
-      AND atq.status = 'queued'
-      AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
-    LIMIT 1
-) queued ON TRUE
-LEFT JOIN LATERAL (
-    SELECT (COALESCE(atq.fire_at, atq.created_at) AT TIME ZONE 'UTC') - atq.priority * interval '1 hour' AS claim_rank
-    FROM agent_task_queue atq
-    WHERE atq.agent_id = a.id
-      AND atq.runtime_id = r.id
-      AND atq.status = 'queued'
-      AND r.status = 'online'
-      AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
-      AND NOT EXISTS (
-          SELECT 1 FROM agent_task_queue checking
-          WHERE checking.agent_id = atq.agent_id
-            AND checking.runtime_id = atq.runtime_id
-            AND checking.failure_reason = 'cleanup_unconfirmed'
-            AND checking.status = 'failed'
-            AND checking.result->>'process_cleanup_confirmed' IS DISTINCT FROM 'true'
-            AND (checking.result->>'process_cleanup_check_until')::timestamptz > now()
-            AND NOT EXISTS (
-                SELECT 1 FROM agent_task_queue manual
-                WHERE manual.agent_id = atq.agent_id
-                  AND manual.runtime_id = atq.runtime_id
-                  AND manual.rerun_of_task_id IS NOT NULL
-                  AND manual.retry_of_task_id IS NULL
-                  AND manual.created_at > checking.completed_at
-                  AND (manual.id = atq.id OR manual.status = 'completed')
-            )
-      )
-      AND NOT EXISTS (
-          SELECT 1 FROM agent_task_queue active
-          WHERE active.agent_id = atq.agent_id
-            AND active.status IN ('dispatched', 'running', 'waiting_local_directory')
-            AND (
-              (atq.issue_id IS NOT NULL AND active.issue_id = atq.issue_id)
-              OR (atq.chat_session_id IS NOT NULL AND active.chat_session_id = atq.chat_session_id)
-              OR (atq.doc_id IS NOT NULL AND active.doc_id = atq.doc_id)
-              OR (
-                atq.issue_id IS NULL
-                AND atq.chat_session_id IS NULL
-                AND atq.autopilot_run_id IS NULL
-                AND atq.doc_id IS NULL
-                AND active.issue_id IS NULL
-                AND active.chat_session_id IS NULL
-                AND active.autopilot_run_id IS NULL
-                AND active.doc_id IS NULL
+SELECT candidates.agent_id, candidates.runtime_id
+FROM (
+    SELECT a.id AS agent_id, r.id AS runtime_id, head.claim_rank, 0::bigint AS priority_ord
+    FROM agent a
+    JOIN agent_runtime r ON r.id = a.runtime_id
+    JOIN LATERAL (
+        SELECT 1
+        FROM agent_task_queue atq
+        WHERE atq.agent_id = a.id
+          AND atq.runtime_id = r.id
+          AND atq.status = 'queued'
+          AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
+        LIMIT 1
+    ) queued ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT (COALESCE(atq.fire_at, atq.created_at) AT TIME ZONE 'UTC') - atq.priority * interval '1 hour' AS claim_rank
+        FROM agent_task_queue atq
+        WHERE atq.agent_id = a.id
+          AND atq.runtime_id = r.id
+          AND atq.status = 'queued'
+          AND r.status = 'online'
+          AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_task_queue checking
+              WHERE checking.agent_id = atq.agent_id
+                AND checking.runtime_id = atq.runtime_id
+                AND checking.failure_reason = 'cleanup_unconfirmed'
+                AND checking.status = 'failed'
+                AND checking.result->>'process_cleanup_confirmed' IS DISTINCT FROM 'true'
+                AND (checking.result->>'process_cleanup_check_until')::timestamptz > now()
+                AND NOT EXISTS (
+                    SELECT 1 FROM agent_task_queue manual
+                    WHERE manual.agent_id = atq.agent_id
+                      AND manual.runtime_id = atq.runtime_id
+                      AND manual.rerun_of_task_id IS NOT NULL
+                      AND manual.retry_of_task_id IS NULL
+                      AND manual.created_at > checking.completed_at
+                      AND (manual.id = atq.id OR manual.status = 'completed')
+                )
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_task_queue active
+              WHERE active.agent_id = atq.agent_id
+                AND active.status IN ('dispatched', 'running', 'waiting_local_directory')
+                AND (
+                  (atq.issue_id IS NOT NULL AND active.issue_id = atq.issue_id)
+                  OR (atq.chat_session_id IS NOT NULL AND active.chat_session_id = atq.chat_session_id)
+                  OR (atq.doc_id IS NOT NULL AND active.doc_id = atq.doc_id)
+                  OR (
+                    atq.issue_id IS NULL
+                    AND atq.chat_session_id IS NULL
+                    AND atq.autopilot_run_id IS NULL
+                    AND atq.doc_id IS NULL
+                    AND active.issue_id IS NULL
+                    AND active.chat_session_id IS NULL
+                    AND active.autopilot_run_id IS NULL
+                    AND active.doc_id IS NULL
+                  )
+                )
+          )
+          AND (
+              COALESCE(atq.context ? 'same_session_retry', FALSE)
+              OR NOT EXISTS (
+                  SELECT 1 FROM agent_task_queue ahead
+                  WHERE ahead.chat_session_id = atq.chat_session_id
+                    AND ahead.agent_id = atq.agent_id
+                    AND ahead.runtime_id = atq.runtime_id
+                    AND ahead.status = 'queued'
+                    AND (-ahead.priority, ahead.created_at, ahead.id) < (-atq.priority, atq.created_at, atq.id)
               )
-            )
-      )
-      AND NOT EXISTS (
-          SELECT 1 FROM agent_task_queue ahead
-          WHERE ahead.chat_session_id = atq.chat_session_id
-            AND ahead.agent_id = atq.agent_id
-            AND ahead.runtime_id = atq.runtime_id
-            AND ahead.status = 'queued'
-            AND (-ahead.priority, ahead.created_at, ahead.id) < (-atq.priority, atq.created_at, atq.id)
-      )
-    ORDER BY (COALESCE(atq.fire_at, atq.created_at) AT TIME ZONE 'UTC') - atq.priority * interval '1 hour', atq.id
-    LIMIT 1
-) head ON TRUE
-WHERE r.id = ANY($1::uuid[])
-  AND r.visibility IN ('public', 'private')
-ORDER BY head.claim_rank ASC NULLS LAST, a.id
+          )
+        ORDER BY (COALESCE(atq.fire_at, atq.created_at) AT TIME ZONE 'UTC') - atq.priority * interval '1 hour', atq.id
+        LIMIT 1
+    ) head ON TRUE
+    WHERE r.id = ANY($1::uuid[])
+      AND r.visibility IN ('public', 'private')
+
+    UNION ALL
+
+    SELECT a.id AS agent_id, r.id AS runtime_id, head.claim_rank,
+           COALESCE(
+               (SELECT MIN(ord)
+                FROM jsonb_array_elements_text(COALESCE(a.runtime_selector->'priority_order', '[]'::jsonb)) WITH ORDINALITY AS p(tag, ord)
+                WHERE r.capabilities @> jsonb_build_array(p.tag)),
+               2147483647
+           )::bigint AS priority_ord
+    FROM agent_runtime r
+    JOIN agent a
+      ON a.workspace_id = r.workspace_id
+     AND a.runtime_id IS NULL
+     AND a.runtime_selector IS NOT NULL
+     AND a.archived_at IS NULL
+     AND r.provider = (a.runtime_selector->>'provider')
+     AND r.capabilities @> COALESCE(a.runtime_selector->'requires', '[]'::jsonb)
+     AND COALESCE((r.headroom->>'admitting')::boolean, true)
+     AND (
+         r.visibility = 'public'
+         OR (
+             r.visibility = 'private'
+             AND r.owner_id IS NOT NULL
+             AND a.owner_id IS NOT NULL
+             AND (
+                 r.owner_id = a.owner_id
+                 OR a.owner_id = ANY(r.shared_with)
+                 OR (
+                     r.owner_id = ANY(public.private_runtime_policy_members(r.workspace_id))
+                     AND a.owner_id = ANY(public.private_runtime_policy_members(r.workspace_id))
+                 )
+             )
+         )
+     )
+    JOIN LATERAL (
+        SELECT 1
+        FROM agent_task_queue atq
+        WHERE atq.agent_id = a.id
+          AND atq.runtime_id IS NULL
+          AND atq.status = 'queued'
+          AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
+        LIMIT 1
+    ) queued ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT (COALESCE(atq.fire_at, atq.created_at) AT TIME ZONE 'UTC') - atq.priority * interval '1 hour' AS claim_rank
+        FROM agent_task_queue atq
+        WHERE atq.agent_id = a.id
+          AND atq.runtime_id IS NULL
+          AND atq.status = 'queued'
+          AND r.status = 'online'
+          AND COALESCE(r.metadata->'offline_reason'->>'launcher_unavailable', 'false') <> 'true'
+          AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_task_queue checking
+              WHERE checking.agent_id = atq.agent_id
+                AND checking.runtime_id = r.id
+                AND checking.failure_reason = 'cleanup_unconfirmed'
+                AND checking.status = 'failed'
+                AND checking.result->>'process_cleanup_confirmed' IS DISTINCT FROM 'true'
+                AND (checking.result->>'process_cleanup_check_until')::timestamptz > now()
+                AND NOT EXISTS (
+                    SELECT 1 FROM agent_task_queue manual
+                    WHERE manual.agent_id = atq.agent_id
+                      AND manual.runtime_id = r.id
+                      AND manual.rerun_of_task_id IS NOT NULL
+                      AND manual.retry_of_task_id IS NULL
+                      AND manual.created_at > checking.completed_at
+                      AND (manual.id = atq.id OR manual.status = 'completed')
+                )
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_task_queue active
+              WHERE active.agent_id = atq.agent_id
+                AND active.status IN ('dispatched', 'running', 'waiting_local_directory')
+                AND (
+                  (atq.issue_id IS NOT NULL AND active.issue_id = atq.issue_id)
+                  OR (atq.chat_session_id IS NOT NULL AND active.chat_session_id = atq.chat_session_id)
+                  OR (atq.doc_id IS NOT NULL AND active.doc_id = atq.doc_id)
+                  OR (
+                    atq.issue_id IS NULL
+                    AND atq.chat_session_id IS NULL
+                    AND atq.autopilot_run_id IS NULL
+                    AND atq.doc_id IS NULL
+                    AND active.issue_id IS NULL
+                    AND active.chat_session_id IS NULL
+                    AND active.autopilot_run_id IS NULL
+                    AND active.doc_id IS NULL
+                  )
+                )
+          )
+          AND (
+              COALESCE(atq.context ? 'same_session_retry', FALSE)
+              OR NOT EXISTS (
+                  SELECT 1 FROM agent_task_queue ahead
+                  WHERE ahead.chat_session_id = atq.chat_session_id
+                    AND ahead.agent_id = atq.agent_id
+                    AND ahead.runtime_id IS NULL
+                    AND ahead.status = 'queued'
+                    AND (-ahead.priority, ahead.created_at, ahead.id) < (-atq.priority, atq.created_at, atq.id)
+              )
+          )
+        ORDER BY (COALESCE(atq.fire_at, atq.created_at) AT TIME ZONE 'UTC') - atq.priority * interval '1 hour', atq.id
+        LIMIT 1
+    ) head ON TRUE
+    WHERE r.id = ANY($1::uuid[])
+) candidates
+ORDER BY candidates.claim_rank ASC NULLS LAST, candidates.priority_ord ASC, candidates.agent_id, candidates.runtime_id
 `
 
 type ListClaimCandidateAgentsRow struct {
@@ -8139,6 +8256,9 @@ type ListClaimCandidateAgentsRow struct {
 // that agent would take the slot for newer work and keep passing another
 // agent's older run. Agents whose queued runs are all held back come last:
 // they still show the runtime has work, so it is not cached as empty.
+// Covers both pinned agents (agent.runtime_id = r.id) and capability-pooled
+// agents (agent.runtime_id IS NULL with runtime_selector matched against
+// r.provider, r.capabilities, headroom admission, and runtime access policy).
 // Keep the runtime check and the fences in sync with ClaimAgentTask.
 // The queue is only read through the two LIMIT 1 laterals, one agent and
 // runtime at a time (MUL-12282). Postgres cannot turn a lateral with LIMIT into

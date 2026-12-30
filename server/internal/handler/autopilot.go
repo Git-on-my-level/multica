@@ -422,19 +422,22 @@ func runToResponse(r db.AutopilotRun) AutopilotRunResponse {
 
 func runToResponseSlim(r db.ListAutopilotRunsRow) AutopilotRunResponse {
 	return runToResponse(db.AutopilotRun{
-		ID:            r.ID,
-		AutopilotID:   r.AutopilotID,
-		TriggerID:     r.TriggerID,
-		Source:        r.Source,
-		Status:        r.Status,
-		IssueID:       r.IssueID,
-		TaskID:        r.TaskID,
-		TriggeredAt:   r.TriggeredAt,
-		CompletedAt:   r.CompletedAt,
-		FailureReason: r.FailureReason,
-		ReasonCode:    r.ReasonCode,
-		Result:        r.Result,
-		CreatedAt:     r.CreatedAt,
+		ID:              r.ID,
+		AutopilotID:     r.AutopilotID,
+		TriggerID:       r.TriggerID,
+		Source:          r.Source,
+		Status:          r.Status,
+		IssueID:         r.IssueID,
+		TaskID:          r.TaskID,
+		TriggeredAt:     r.TriggeredAt,
+		CompletedAt:     r.CompletedAt,
+		FailureReason:   r.FailureReason,
+		ReasonCode:      r.ReasonCode,
+		Result:          r.Result,
+		CreatedAt:         r.CreatedAt,
+		PlannedAt:         r.PlannedAt,
+		RecoveryOfRunID:   r.RecoveryOfRunID,
+		RecoveryPlannedAt: r.RecoveryPlannedAt,
 	})
 }
 

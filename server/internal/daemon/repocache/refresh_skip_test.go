@@ -119,11 +119,8 @@ func TestCreateWorktreeRefreshesUnlessCachedCommit(t *testing.T) {
 				AgentName:   "Reviewer",
 				TaskID:      "other-ref-task-" + string(rune('a'+i)),
 			})
-			if err != nil {
-				t.Fatalf("CreateWorktree(%q) failed: %v", ref, err)
-			}
-			if result.RefreshSkipped || result.FetchError == "" {
-				t.Fatalf("CreateWorktree(%q) skipped the fetch (RefreshSkipped=%v, FetchError=%q)", ref, result.RefreshSkipped, result.FetchError)
+			if err == nil || result != nil || !strings.Contains(err.Error(), "git fetch") {
+				t.Fatalf("CreateWorktree(%q) skipped the fetch or ignored target fetch failure (result=%+v, err=%v)", ref, result, err)
 			}
 		}
 	})
@@ -246,14 +243,8 @@ func TestCreateWorktreeCachedCommitShadowedByRefRefreshes(t *testing.T) {
 				AgentName:   "Reviewer",
 				TaskID:      "shadowed-commit-task",
 			})
-			if err != nil {
-				t.Fatalf("CreateWorktree failed: %v", err)
-			}
-			if result.RefreshSkipped || result.FetchError == "" {
-				t.Fatalf("checkout shadowed by a same-named %s skipped the fetch (RefreshSkipped=%v, FetchError=%q)", kind, result.RefreshSkipped, result.FetchError)
-			}
-			if head := gitHead(t, result.Path); head != other {
-				t.Fatalf("checkout HEAD = %s, want the same-named %s's %s as before", head, kind, other)
+			if err == nil || result != nil || !strings.Contains(err.Error(), "git fetch") {
+				t.Fatalf("checkout shadowed by a same-named %s skipped the fetch or ignored target fetch failure (result=%+v, err=%v)", kind, result, err)
 			}
 		})
 	}

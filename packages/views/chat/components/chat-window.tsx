@@ -26,18 +26,6 @@ import {
   type RowActionItem,
 } from "../../common/row-actions-menu";
 import { AgentPicker } from "./new-chat-button";
-import { OfflineBanner } from "./offline-banner";
-import { NoAgentBanner } from "./no-agent-banner";
-import { ArchivedAgentBanner } from "./archived-agent-banner";
-import { AgentAccessRevokedBanner } from "./agent-access-revoked-banner";
-import { RuntimeRequiredBanner } from "./runtime-required-banner";
-import {
-  PickerEmpty,
-  PickerItem,
-  PickerSection,
-  PropertyPicker,
-} from "../../issues/components/pickers/property-picker";
-import { matchesPinyin } from "../../editor/extensions/pinyin-match";
 import { CollapsibleSlot } from "./collapsible-slot";
 import {
   pendingChatTasksOptions,
@@ -458,75 +446,7 @@ export function AgentDropdown({
           <ChevronDown className="size-3 text-muted-foreground shrink-0" />
         </>
       }
-    >
-      {filteredMine.length === 0 && filteredOthers.length === 0 ? (
-        <PickerEmpty />
-      ) : (
-        <>
-          {filteredMine.length > 0 && (
-            <PickerSection label={t(($) => $.window.my_agents)}>
-              {filteredMine.map((agent) => (
-                <AgentPickerItem
-                  key={agent.id}
-                  agent={agent}
-                  isCurrent={agent.id === activeAgent.id}
-                  onSelect={handlePick}
-                />
-              ))}
-            </PickerSection>
-          )}
-          {filteredOthers.length > 0 && (
-            <PickerSection label={t(($) => $.window.others)}>
-              {filteredOthers.map((agent) => (
-                <AgentPickerItem
-                  key={agent.id}
-                  agent={agent}
-                  isCurrent={agent.id === activeAgent.id}
-                  onSelect={handlePick}
-                />
-              ))}
-            </PickerSection>
-          )}
-        </>
-      )}
-    </PropertyPicker>
-  );
-}
-
-function AgentPickerItem({
-  agent,
-  isCurrent,
-  onSelect,
-}: {
-  agent: Agent;
-  isCurrent: boolean;
-  onSelect: (agent: Agent) => void;
-}) {
-  const { t } = useT("chat");
-  const runtimeBound = isAgentRuntimeBound(agent);
-  return (
-    <PickerItem
-      selected={isCurrent}
-      disabled={!runtimeBound}
-      tooltip={
-        runtimeBound ? undefined : t(($) => $.window.agent_needs_runtime_hint)
-      }
-      onClick={() => onSelect(agent)}
-    >
-      <ActorAvatar
-        actorType="agent"
-        actorId={agent.id}
-        size="md"
-        enableHoverCard
-        showStatusDot
-      />
-      <span className="truncate flex-1">{agent.name}</span>
-      {!runtimeBound && (
-        <span className="shrink-0 text-micro text-warning">
-          {t(($) => $.window.agent_needs_runtime)}
-        </span>
-      )}
-    </PickerItem>
+    />
   );
 }
 

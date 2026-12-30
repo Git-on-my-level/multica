@@ -21,6 +21,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/featureflag"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
@@ -560,6 +561,7 @@ func (h *Handler) bindOrSwapProjectLeadAgentTx(
 
 		noticeText := fmt.Sprintf("Switched Lead Agent to %s. Chat history and Overview remain intact.", agent.Name)
 		notice, err := qtx.CreateChatMessage(ctx, db.CreateChatMessageParams{
+			ID:            dbid.NewV7(),
 			ChatSessionID: session.ID,
 			Role:          "assistant",
 			Content:       noticeText,

@@ -477,12 +477,12 @@ multica issue wakeup create <issue> --until-issue-change <other-issue-id> --expi
 
 Read current state with issue get, comment list, and run inspection before
 judging business completion. Wait for a linked pull request with `--until-pr`
-(`checks`, `merged` or `conflicts`) rather than polling it from a timer. There is no separate
-CI event; when the woken run needs check details or logs, use the existing
-GitHub tools. A failed run does not imply its business goal is complete.
-Automatic retry chains are not followed by event filters; subscribe to a new run
-if needed. Once the goal is met, disable any continuous configuration. Every
-wakeup runs under ordinary execution and comment delivery rules; the one
+(`checks`, `merged` or `conflicts`) rather than polling it from a timer. There
+is no separate CI event; when the woken run needs check details or logs, use
+the existing GitHub tools. A failed run does not imply its business goal is
+complete. Automatic retry chains are not followed by event filters; subscribe to
+a new run if needed. Once the goal is met, disable any continuous configuration.
+Every wakeup runs under ordinary execution and comment delivery rules; the one
 exception is a wakeup run whose `[WAKEUP]` block offers `wakeup checkin`.
 
 Self-trigger protection excludes the registering run and runs started by the
@@ -496,5 +496,4 @@ in that run's `[WAKEUP — joined this run]` block, so handle them there.
 Event rules, conditions included, also have runaway protection. A rule pauses
 with `paused_reason=loop` when its trigger chain passes through it a third time
 without a person in between, and with `rate` when it has already started 12 runs
-in the past hour. A paused rule stays off until someone turns it back on. Still
-avoid mutually triggering continuous comment subscriptions; when waiting for a person's reply, filter that member explicitly.
+in the past hour. A paused rule stays off until someone turns it back on. Avoid mutually triggering continuous comment subscriptions; when waiting for a person's reply, filter that member explicitly.

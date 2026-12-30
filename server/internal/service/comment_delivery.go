@@ -64,7 +64,7 @@ func acceptedCommentAgentRunnable(agent db.Agent) error {
 	if agent.ArchivedAt.Valid {
 		return ErrAgentArchived
 	}
-	if !agent.RuntimeID.Valid {
+	if !AgentHasRuntime(agent) {
 		return ErrAgentNoRuntime
 	}
 	return nil

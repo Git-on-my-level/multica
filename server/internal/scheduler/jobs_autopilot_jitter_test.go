@@ -50,13 +50,22 @@ func TestAutopilotPlansForScopeWaitsForScheduleOffset(t *testing.T) {
 		{"just before the offset", due.Add(offset - time.Nanosecond), nil},
 		{"at the offset", due.Add(offset), []time.Time{due}},
 		{"at the lateness bound", due.Add(offset + maxAutopilotScheduleLateness), []time.Time{due}},
-		{"past the lateness bound", due.Add(offset + maxAutopilotScheduleLateness + time.Second), nil},
+		// Past the lateness bound, the planner still surfaces the stale
+		// occurrence once so the handler records an audited stale_schedule skip
+		// (see TestAutopilotPlansForScopeKeepsLatenessGuard).
+		{"past the lateness bound", due.Add(offset + maxAutopilotScheduleLateness + time.Second), []time.Time{due}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			plans := planJitteredAutopilotTrigger(t, id, "0 * * * *", testScheduleJitter, latest, tc.now)
 			if !equalPlanTimes(plans, tc.want) {
 				t.Fatalf("plans = %v, want %v", plans, tc.want)
+			}
+			if tc.name == "at the lateness bound" && isAutopilotSchedulePlanStale(tc.now.Add(-offset), due) {
+				t.Fatalf("plan at lateness bound should not be stale")
+			}
+			if tc.name == "past the lateness bound" && !isAutopilotSchedulePlanStale(tc.now.Add(-offset), due) {
+				t.Fatalf("plan past lateness bound should be stale")
 			}
 		})
 	}

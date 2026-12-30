@@ -1878,7 +1878,8 @@ func (q *Queries) ListAutopilotRunGCStatuses(ctx context.Context, arg ListAutopi
 
 const listAutopilotRuns = `-- name: ListAutopilotRuns :many
 SELECT id, autopilot_id, trigger_id, source, status, issue_id, task_id,
-       triggered_at, completed_at, failure_reason, reason_code, result, created_at
+       triggered_at, completed_at, failure_reason, reason_code, result, created_at,
+       planned_at, recovery_of_run_id, recovery_planned_at
 FROM autopilot_run
 WHERE autopilot_id = $1
 ORDER BY created_at DESC
@@ -1892,19 +1893,22 @@ type ListAutopilotRunsParams struct {
 }
 
 type ListAutopilotRunsRow struct {
-	ID            pgtype.UUID        `json:"id"`
-	AutopilotID   pgtype.UUID        `json:"autopilot_id"`
-	TriggerID     pgtype.UUID        `json:"trigger_id"`
-	Source        string             `json:"source"`
-	Status        string             `json:"status"`
-	IssueID       pgtype.UUID        `json:"issue_id"`
-	TaskID        pgtype.UUID        `json:"task_id"`
-	TriggeredAt   pgtype.Timestamptz `json:"triggered_at"`
-	CompletedAt   pgtype.Timestamptz `json:"completed_at"`
-	FailureReason pgtype.Text        `json:"failure_reason"`
-	ReasonCode    pgtype.Text        `json:"reason_code"`
-	Result        []byte             `json:"result"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	ID                pgtype.UUID        `json:"id"`
+	AutopilotID       pgtype.UUID        `json:"autopilot_id"`
+	TriggerID         pgtype.UUID        `json:"trigger_id"`
+	Source            string             `json:"source"`
+	Status            string             `json:"status"`
+	IssueID           pgtype.UUID        `json:"issue_id"`
+	TaskID            pgtype.UUID        `json:"task_id"`
+	TriggeredAt       pgtype.Timestamptz `json:"triggered_at"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	FailureReason     pgtype.Text        `json:"failure_reason"`
+	ReasonCode        pgtype.Text        `json:"reason_code"`
+	Result            []byte             `json:"result"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	PlannedAt         pgtype.Timestamptz `json:"planned_at"`
+	RecoveryOfRunID   pgtype.UUID        `json:"recovery_of_run_id"`
+	RecoveryPlannedAt pgtype.Timestamptz `json:"recovery_planned_at"`
 }
 
 // The list shows the result but never the webhook body (up to 256 KiB
@@ -1932,6 +1936,9 @@ func (q *Queries) ListAutopilotRuns(ctx context.Context, arg ListAutopilotRunsPa
 			&i.ReasonCode,
 			&i.Result,
 			&i.CreatedAt,
+			&i.PlannedAt,
+			&i.RecoveryOfRunID,
+			&i.RecoveryPlannedAt,
 		); err != nil {
 			return nil, err
 		}

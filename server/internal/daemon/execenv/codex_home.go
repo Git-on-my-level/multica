@@ -27,7 +27,6 @@ var codexSymlinkedFiles = []string{
 var codexCopiedFiles = []string{
 	"config.json",
 	"config.toml",
-	"hooks.json",
 	"instructions.md",
 }
 

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -102,11 +103,15 @@ BEGIN
 END
 $fn$;`, functionName, changedModel))
 	t.Cleanup(func() { dbfx.Exec(t, "DROP FUNCTION "+functionName+"()") })
-	dbfx.Exec(t, fmt.Sprintf(`
+	if err := testutil.ExecDDL(t.Context(), testPool, fmt.Sprintf(`
 CREATE TRIGGER %s AFTER UPDATE ON agent_task_queue
 FOR EACH ROW WHEN (OLD.id = '%s'::uuid AND OLD.status = 'queued' AND NEW.status = 'dispatched')
-EXECUTE FUNCTION %s();`, triggerName, taskID, functionName))
-	t.Cleanup(func() { dbfx.Exec(t, "DROP TRIGGER "+triggerName+" ON agent_task_queue") })
+EXECUTE FUNCTION %s();`, triggerName, taskID, functionName)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = testutil.ExecDDL(context.Background(), testPool, "DROP TRIGGER IF EXISTS "+triggerName+" ON agent_task_queue")
+	})
 
 	path := "/api/daemon/runtimes/" + runtime + "/tasks/admission"
 	req := withURLParam(newOwnerDaemonRequest(http.MethodPost, path, protocol.AdmissionCandidate{

@@ -2353,9 +2353,9 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 	// reference shape the channel ingest uses — and the claim response carries
 	// structured metadata, so the running turn receives the references plus
 	// download instructions instead of silently losing files.
-	steer := commentSteerRequest{TaskIDs: steerTaskIDs, All: req.Steer}
+	steer := commentSteerRequest{TaskIDs: steerTaskIDs, All: req.Steer, DisableAutoMentionSteer: req.SteerTaskIDs != nil}
 	if authorType == "member" && util.HasActiveSkillRef(req.Content) {
-		steer = commentSteerRequest{}
+		steer = commentSteerRequest{DisableAutoMentionSteer: true}
 	}
 
 	// sourceTaskID captures the agent's currently-executing task when it posts

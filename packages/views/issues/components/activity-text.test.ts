@@ -72,6 +72,9 @@ describe("PR completion exceptions", () => {
     }, t, "en");
 
     expect(text).toBe('activity.pr_not_needed{"prs":"github #12, gitlab #34","reason":"Already shipped separately"}');
+  });
+});
+
 const act = (action: string, details: Record<string, unknown>) =>
   ({
     type: "activity",

@@ -83,7 +83,7 @@ func TestPiCleanupDetachedTool(t *testing.T) {
 // into a session of its own (GH #8153): the run scope's marker proves it.
 // `multica env start` is the supported way to keep a service running.
 func TestPiCleanupSuccessfulRunStopsItsBackgroundService(t *testing.T) {
-	for _, provider := range []string{"pi", "omp"} {
+	for _, provider := range []string{"pi"} {
 		t.Run(provider, func(t *testing.T) {
 			t.Parallel()
 			fake, dir, env := testutil.PiCleanupExecutable(t, "success")

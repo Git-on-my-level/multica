@@ -524,7 +524,7 @@ func (f blockedIssueRun) runs(t *testing.T) []db.AgentTaskQueue {
 var retryPaths = map[string]func(t *testing.T, f blockedIssueRun, task pgtype.UUID){
 	"daemon reports the failure": func(t *testing.T, f blockedIssueRun, task pgtype.UUID) {
 		t.Helper()
-		if _, err := f.svc.TaskSvc.FailTask(t.Context(), task, "daemon shut down while task was in flight", "", "", "", "runtime_recovery", false, "", ""); err != nil {
+		if _, err := f.svc.TaskSvc.FailTask(t.Context(), task, "daemon restarted before task launch", "", "", "", "runtime_recovery", false, "", ""); err != nil {
 			t.Fatalf("report shutdown: %v", err)
 		}
 	},

@@ -166,8 +166,8 @@ export function useRuntimeAccess(runtime: AgentRuntime) {
 export function RuntimeAccessEditor({ runtime }: { runtime: AgentRuntime }) {
   const { t } = useT("runtimes");
   const {
-    current, policyPeerId, policyPeerName, persisted, recipients, candidates,
-    saving, disabled, apply, revokeDialog,
+    wsId, current, policyPeerId, policyPeerName, persisted, recipients, candidates,
+    memberSharing, membersDisabled, saving, disabled, apply, revokeDialog,
   } = useRuntimeAccess(runtime);
   const [pickerOpen, setPickerOpen] = useState(false);
   const scopeIndicatorId = useId();

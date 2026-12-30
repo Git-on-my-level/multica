@@ -10,11 +10,14 @@ import (
 )
 
 func TestManagedMcpSupportCoversEveryProvider(t *testing.T) {
-	providers := append([]string{}, SupportedTypes...)
-	for _, runtime := range BuiltinRuntimes {
-		providers = append(providers, runtime.ID)
+	providers := make(map[string]struct{}, len(SupportedTypes)+len(BuiltinRuntimes))
+	for _, provider := range SupportedTypes {
+		providers[provider] = struct{}{}
 	}
-	for _, provider := range providers {
+	for _, runtime := range BuiltinRuntimes {
+		providers[runtime.ID] = struct{}{}
+	}
+	for provider := range providers {
 		if _, ok := managedMcpSupport[provider]; !ok {
 			t.Errorf("provider %q is missing from managedMcpSupport; say whether its backend loads ExecOptions.McpConfig", provider)
 		}

@@ -12,6 +12,9 @@ import (
 // transport. The ACP handshake must additionally advertise steering support.
 // cfg and opts must describe the launch the backend will make.
 func OpenCodeSupportsTaskSupplement(cfg Config, opts ExecOptions) bool {
+	if !cfg.BuiltinRuntime || len(cfg.LaunchPrefix) != 0 {
+		return false
+	}
 	acp, _ := opencodeUsesACP(cfg, opts)
 	return acp && SupportsTaskSupplement("opencode", cfg.CLIVersion)
 }

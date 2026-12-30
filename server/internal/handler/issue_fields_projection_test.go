@@ -365,7 +365,7 @@ func TestGetIssue_DefaultResponseKeysUnchanged(t *testing.T) {
 		"creator_type", "creator_id", "requester_id", "parent_issue_id", "blocked_by",
 		"blocked_count", "blocking", "duplicate_of", "project_id", "position", "stage",
 		"start_date", "due_date", "created_at", "updated_at", "revision",
-		"description_revision", "last_activity_at", "metadata", "properties", "labels",
+		"description_revision", "last_activity_at", "metadata", "current_state", "properties", "labels",
 	}
 	got := keysOfJSON(resp)
 	sort.Strings(got)

@@ -109,7 +109,7 @@ func (d obligationRoutingFailureDB) Query(ctx context.Context, sql string, args 
 }
 
 func TestCommentDeliveryObligationRoutingFailureRetainsInput(t *testing.T) {
-	for _, query := range []string{"GetSquadInWorkspace", "HasPendingTaskForIssueAndAgentExcludingTriggerCommentInThread", "ListAgentInvocationTargets"} {
+	for _, query := range []string{"GetSquadInWorkspace", "HasPendingTaskForIssueAndAgentExcludingTriggerComment", "ListAgentInvocationTargets"} {
 		t.Run(query, func(t *testing.T) {
 			_, agent, issue, comment := reviewObligationFixture(t)
 			squad := dbfx.Squad(t, "review routing squad", agent)

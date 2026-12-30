@@ -185,7 +185,7 @@ describe("shared quick action creation", () => {
     const pending = deferred();
     state.create.mockReturnValueOnce(pending.promise);
     const close = vi.fn();
-    const view = renderWithI18n(<CreateQuickActionDialog onClose={close} />);
+    const view = renderCreate(close);
     fill();
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     view.unmount();

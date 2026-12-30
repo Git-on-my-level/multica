@@ -374,6 +374,9 @@ deleted_orphan_task_context_receipts AS (
 deleted_member_rescope_receipts AS (
     DELETE FROM member_rescope_receipt WHERE issue_id IN (SELECT id FROM ws_issues)
 ),
+deleted_anx_issue_outcomes AS (
+    DELETE FROM anx_issue_outcome WHERE workspace_id = $1
+),
 deleted_member_rescope_directives AS (
     DELETE FROM member_rescope_directive WHERE comment_id IN (
         SELECT id FROM comment WHERE workspace_id = $1

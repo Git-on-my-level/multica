@@ -21,11 +21,6 @@ REPO_WEB_URL="https://github.com/${REPO_SLUG}"  # without .git, for GitHub web A
 INSTALL_DIR="${MULTICA_INSTALL_DIR:-$HOME/.multica/server}"
 BREW_PACKAGE="multica-ai/tap/multica"
 DEFAULT_BRANCH="${MULTICA_GITHUB_BRANCH:-main}"
-
-# Host ports Compose reported after `up -d`; set by setup_server and reused by
-# the summary so the health check and the printed URLs cannot diverge.
-SELFHOST_BACKEND_PORT=""
-SELFHOST_FRONTEND_PORT=""
 UPDATE_PERMISSION_DOCS="https://multica.ai/docs/troubleshooting#cli-update-fails-with-permission-denied"
 
 # Host ports Compose reported after `up -d`; set by setup_server and reused by
@@ -457,15 +452,31 @@ install_cli_binary() {
     return 1
   fi
 
-  tar -xzf "$tmp_dir/multica.tar.gz" -C "$tmp_dir" multica
+  if ! tar -xzf "$tmp_dir/multica.tar.gz" -C "$tmp_dir" multica; then
+    rm -rf "$tmp_dir"
+    warn "Failed to extract CLI binary from archive."
+    return 1
+  fi
   chmod +x "$tmp_dir/multica"
+
+  if ! install_cli_to_bin_dir "$tmp_dir/multica"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+
+  rm -rf "$tmp_dir"
+  return 0
+}
+
+install_cli_to_bin_dir() {
+  local binary="$1"
 
   # `multica update` and the daemon's auto-update replace the binary in its own
   # directory, as the user running them. So a new install only goes to the
   # system directory when this user can write there, and never needs sudo
   # (#8110, #11417). An upgrade stays where the CLI already is, so the machine
   # does not end up with two copies.
-  local bin_dir existing
+  local bin_dir existing dest
   if [ -n "${MULTICA_BIN_DIR:-}" ]; then
     bin_dir="$MULTICA_BIN_DIR"
   elif existing="$(command -v multica)"; then
@@ -478,19 +489,20 @@ install_cli_binary() {
 
   mkdir -p "$bin_dir" 2>/dev/null || true
   if [ -w "$bin_dir" ]; then
-    mv "$tmp_dir/multica" "$bin_dir/multica"
+    mv "$binary" "$bin_dir/multica"
   elif command_exists sudo; then
     info "$bin_dir is not writable by your user; installing with sudo..."
-    if ! sudo mv "$tmp_dir/multica" "$bin_dir/multica"; then
-      rm -rf "$tmp_dir"
+    if ! sudo mv "$binary" "$bin_dir/multica"; then
       fail "Could not write to $bin_dir. To install for your user only, run the installer with MULTICA_BIN_DIR=\"\$HOME/.local/bin\" set."
     fi
     warn "Automatic updates cannot replace the CLI in $bin_dir, because your user cannot write there. To fix this, see $UPDATE_PERMISSION_DOCS"
   else
     bin_dir="$HOME/.local/bin"
     mkdir -p "$bin_dir"
-    mv "$tmp_dir/multica" "$bin_dir/multica"
+    mv "$binary" "$bin_dir/multica"
   fi
+
+  dest="$bin_dir/multica"
 
   case ":$PATH:" in
     *":$bin_dir:"*) ;;

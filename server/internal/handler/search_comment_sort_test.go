@@ -65,7 +65,21 @@ func TestBuildSearchQuery_CommentAggregationInputExcludesLoweredContent(t *testi
 				}
 				// Comments matching no pattern are dropped below the aggregate, so
 				// the sort scales with matches rather than all workspace comments.
-				if input.find(func(n *searchPlanNode) bool { return strings.Contains(n.Filter, "comment_rows.phrase") }) != nil {
+				// In this fork (migration 9033), the filter is an indexable
+				// `lower(c.content) ~~ ...` predicate pushed into the scan/index
+				// below matched_comments.
+				if input.find(func(n *searchPlanNode) bool {
+					if strings.Contains(n.Filter, "comment_rows.phrase") {
+						return true
+					}
+					for _, expr := range []string{n.Filter, n.IndexCond, n.RecheckCond} {
+						lowered := strings.ToLower(expr)
+						if strings.Contains(lowered, "lower(") && strings.Contains(lowered, ".content) ~~") {
+							return true
+						}
+					}
+					return false
+				}) != nil {
 					filtered = true
 				}
 			}
@@ -83,6 +97,8 @@ type searchPlanNode struct {
 	IndexName    string           `json:"Index Name"`
 	ActualLoops  float64          `json:"Actual Loops"`
 	Filter       string           `json:"Filter"`
+	IndexCond    string           `json:"Index Cond"`
+	RecheckCond  string           `json:"Recheck Cond"`
 	Output       []string         `json:"Output"`
 	Plans        []searchPlanNode `json:"Plans"`
 }

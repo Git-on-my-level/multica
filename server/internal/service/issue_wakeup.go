@@ -404,6 +404,10 @@ func (s *IssueWakeupService) save(ctx context.Context, issueID, member, source, 
 			return err
 		}
 		s.publishWakeupActivities(activities...)
+		if len(activities) == 0 {
+			// An edit writes no timeline entry.
+			s.publishWakeupChanged(issue.WorkspaceID, issue.ID)
+		}
 		return nil
 	})
 }
@@ -725,15 +729,7 @@ func (s *IssueWakeupService) saveForLockedIssue(ctx context.Context, tx pgx.Tx, 
 	if out, err = captureFinishedSource(ctx, q, out, target, now); err != nil {
 		return out, err
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return out, err
-	}
-	s.publishWakeupActivities(activities...)
-	if len(activities) == 0 {
-		// An edit writes no timeline entry.
-		s.publishWakeupChanged(out.WorkspaceID, out.IssueID)
-	}
-	return out, nil
+	return out, finish(activities)
 }
 
 // captureFinishedSource records the end of the run a rule waits for when that

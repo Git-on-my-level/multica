@@ -16,7 +16,18 @@ import (
 // a flock on gateway.lock for as long as it does and never deletes the file, so
 // neither the file nor a missing PID record says anything about the process.
 func hermesGatewayReserved(home string) (bool, error) {
-	f, err := os.OpenFile(filepath.Join(home, "gateway.lock"), os.O_RDWR|unix.O_NOFOLLOW, 0)
+	path := filepath.Join(home, "gateway.lock")
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, errors.New("refusing non-local Hermes gateway lock")
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|unix.O_NOFOLLOW, 0)
 	if os.IsNotExist(err) {
 		return false, nil
 	}
@@ -25,7 +36,7 @@ func hermesGatewayReserved(home string) (bool, error) {
 	}
 	defer f.Close()
 	err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-	if errors.Is(err, unix.EWOULDBLOCK) {
+	if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
 		return true, nil
 	}
 	if err != nil {

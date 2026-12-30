@@ -321,7 +321,8 @@ export function RateLimitSection({ runtime, children }: { runtime: AgentRuntime;
 
 function RateLimitBody({ rateLimits }: { rateLimits: RuntimeRateLimits | null }) {
   const text = useRateLimitText();
-  const hasData = (r: RuntimeRateLimits) => r.windows.length > 0 || !!r.credits;
+  const hasData = (r: RuntimeRateLimits) =>
+    r.windows.length > 0 || hasActiveRateLimitCredits(r.credits);
   if (!rateLimits || !hasData(rateLimits)) {
     return (
       <ObjectSectionEmpty
@@ -357,10 +358,11 @@ function AccountRateLimits({
   const views = useWindowViews(rateLimits, now);
   const plan = planLabel(rateLimits.plan_type);
   const credits = rateLimits.credits;
+  const showCredits = hasActiveRateLimitCredits(credits);
 
   return (
     <ObjectSectionCard>
-      <div className="flex min-w-0 items-center gap-2 px-4 py-2.5 text-caption text-muted-foreground">
+      <div className="flex min-w-0 items-center gap-2 px-4 py-3 text-caption text-muted-foreground">
         {rateLimits.account && (
           <span
             data-slot="rate-limit-account"
