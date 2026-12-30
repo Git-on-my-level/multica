@@ -337,6 +337,57 @@ func TestSelectTaskAccountRefusesWhenNoCodexLoginHasAuthMaterial(t *testing.T) {
 	}
 }
 
+func TestSelectTaskAccountRechecksCodexAuthReplacement(t *testing.T) {
+	p, _ := newTestPool(t, "codex", "codex-2")
+	realValidate := p.validateAuth
+	calls := 0
+	p.validateAuth = func(path string) error {
+		calls++
+		if calls <= len(p.providers["codex"]) {
+			return os.ErrNotExist
+		}
+		return realValidate(path)
+	}
+	p.authRetryDelay = 0
+	d := &Daemon{accountPool: p}
+	lease, err := d.selectTaskAccount("codex", &Task{}, false, slog.New(slog.DiscardHandler))
+	if err != nil || lease == nil {
+		t.Fatalf("selection = (%v, %v), want a lease after the replacement completes", lease, err)
+	}
+	if calls != 2*len(p.providers["codex"]) {
+		t.Fatalf("validation calls = %d, want one failed pass and one successful pass", calls)
+	}
+}
+
+func TestApplyEnvCodexRechecksAuthReplacement(t *testing.T) {
+	p, root := newTestPool(t, "codex", "codex-2")
+	lease := &taskAccount{pool: p, provider: "codex", spec: p.providers["codex"][1], tried: map[string]bool{}}
+	realValidate := p.validateAuth
+	calls := 0
+	p.validateAuth = func(path string) error {
+		calls++
+		if calls == 1 {
+			return os.ErrNotExist
+		}
+		return realValidate(path)
+	}
+	p.authRetryDelay = 0
+	taskHome := filepath.Join(root, "task-codex-home")
+	if err := os.MkdirAll(taskHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.applyEnv(map[string]string{}, taskHome); err != nil {
+		t.Fatalf("applyEnv failed during auth replacement: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("validation calls = %d, want a failed read and one successful recheck", calls)
+	}
+	target, err := os.Readlink(filepath.Join(taskHome, "auth.json"))
+	if err != nil || target != filepath.Join(lease.spec.Home, "auth.json") {
+		t.Fatalf("auth.json link = %q, %v", target, err)
+	}
+}
+
 func TestObserveTagsAccountAndSiblings(t *testing.T) {
 	p, _ := newTestPool(t, "codex", "codex-2")
 	setSnapshot(p, "codex", "codex-2", &agent.RateLimitSnapshot{Account: "codex-2", ObservedAt: poolTestNow,

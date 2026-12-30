@@ -45,6 +45,8 @@ const (
 	accountSessionBindingMax     = 5000
 	accountPoolStateVersion      = 1
 	accountPoolStateFile         = "account-pools-state.json"
+	codexAuthValidationAttempts  = 3
+	defaultCodexAuthRetryDelay   = 25 * time.Millisecond
 )
 
 type accountPool struct {
@@ -65,6 +67,8 @@ type accountPool struct {
 	// codexSharedHome resolves the daemon's own CODEX_HOME, the default
 	// account's credential home.
 	codexSharedHome func() string
+	validateAuth    func(string) error
+	authRetryDelay  time.Duration
 }
 
 type accountPoolState struct {
@@ -106,6 +110,8 @@ func newAccountPool(cfg *cli.AccountPoolsConfig, statePath string, log *slog.Log
 		now:             time.Now,
 		log:             log,
 		codexSharedHome: defaultCodexSharedHome,
+		validateAuth:    validateCodexAuth,
+		authRetryDelay:  defaultCodexAuthRetryDelay,
 		state:           accountPoolState{Version: accountPoolStateVersion},
 	}
 	if cfg.SwitchThreshold > 0 {
@@ -292,7 +298,7 @@ func (p *accountPool) usable(provider string, spec cli.AccountSpec) bool {
 		if spec.ID == cli.DefaultAccountID {
 			home = p.codexSharedHome()
 		}
-		return validateCodexAuth(filepath.Join(home, "auth.json")) == nil
+		return p.validateAuth(filepath.Join(home, "auth.json")) == nil
 	}
 	return false
 }
@@ -438,14 +444,24 @@ func (d *Daemon) selectTaskAccount(provider string, task *Task, customCommand bo
 		}
 	}
 	facts := p.loadFacts(provider)
-	p.mu.Lock()
-	ranked := p.rankLocked(provider, nil, facts)
-	if len(ranked) == 0 {
-		p.mu.Unlock()
-		if task.RequireSameSession {
-			task.PriorSessionID = ""
+	var ranked []accountCandidate
+	for attempt := 0; ; attempt++ {
+		p.mu.Lock()
+		ranked = p.rankLocked(provider, nil, facts)
+		if len(ranked) > 0 {
+			break // Keep the lock for session selection and reservation.
 		}
-		return nil, fmt.Errorf("account pool: no usable %s credentials", provider)
+		p.mu.Unlock()
+		if provider != "codex" || attempt+1 >= codexAuthValidationAttempts {
+			if task.RequireSameSession {
+				task.PriorSessionID = ""
+			}
+			return nil, fmt.Errorf("account pool: no usable %s credentials", provider)
+		}
+		// Codex can replace auth.json while a new task is starting. Recheck
+		// outside the pool mutex instead of turning that short window into a
+		// terminal pre-launch failure.
+		time.Sleep(p.authRetryDelay)
 	}
 	chosen := ranked[0]
 	sessionAccount := ""
@@ -517,7 +533,7 @@ func (t *taskAccount) applyEnv(env map[string]string, codexHome string) error {
 		}
 		authSource := filepath.Join(source, "auth.json")
 		env["MULTICA_CODEX_AUTH_SOURCE"] = authSource
-		return linkCodexAuth(codexHome, authSource)
+		return t.pool.linkCodexAuth(codexHome, authSource)
 	}
 	return nil
 }
@@ -525,8 +541,17 @@ func (t *taskAccount) applyEnv(env map[string]string, codexHome string) error {
 // linkCodexAuth makes the per-task CODEX_HOME's auth.json a symlink to the
 // account's own auth.json, the same sharing execenv sets up for the default
 // login, so token refreshes land in the account's home.
-func linkCodexAuth(codexHome, source string) error {
-	if err := validateCodexAuth(source); err != nil {
+func (p *accountPool) linkCodexAuth(codexHome, source string) error {
+	var err error
+	for attempt := 0; attempt < codexAuthValidationAttempts; attempt++ {
+		if err = p.validateAuth(source); err == nil {
+			break
+		}
+		if attempt+1 < codexAuthValidationAttempts {
+			time.Sleep(p.authRetryDelay)
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("account pool: codex auth %s: %w", source, err)
 	}
 	dst := filepath.Join(codexHome, "auth.json")
