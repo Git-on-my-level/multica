@@ -46,6 +46,7 @@ Current isolated overlays:
 | ZCode (Z.ai) ACP family | `server/pkg/agent/zcode.go` + probe for `zcode-acp-server`; migration `9018` (port of upstream #6987, which numbers it 469) |
 | Subscription account pools | `server/internal/daemon/account_pool_fork.go` (+ hooks in `runTask`), `server/internal/daemon/account_pool_facts_fork.go` (`drain_before_reset` and `soonest_reset` fallback), `server/internal/cli/account_pools_fork.go`, `multica runtime accounts` (`cmd_runtime_accounts_fork.go`), `account`/`accounts` on rate-limit snapshots and the runtime Limits section |
 | Owner-run wakeup create (SCA-1754) | `server/internal/handler/issue_wakeup_originator_fork.go` + one fallback in `CreateIssueWakeup` (POST only): an allowlisted agent's live, originator-less task-token run creates wakeups as the agent's owner |
+| ANX issue waits | `server/internal/{handler,service}/anx_*_fork.go` + the `anx_outcome` cases in `issue_wakeup_condition.go` and the two `ConfigureANX*` calls in `router.go` |
 | Issue-search comment prefilter | Migration `9033` (`idx_comment_content_search_trgm`); the comment prefilter and boolean `matched_comments` layer in `buildSearchQuery` (`server/internal/handler/issue.go`); `plan_cache_mode` in `runSearchQuery` (`search.go`). On a sync that rewrites issue search, keep one indexable `LOWER(c.content) LIKE` prefilter and keep lowered text out of the aggregate sort, or drop `9033` in the same change. See `server/cmd/migrate/README.md`. |
 
 The durable workspace event stream is **retired** (ruling R24, 2026-11-16), not
@@ -225,3 +226,19 @@ through the saved workspace, ask, and issue binding and retains the terminal
 event ID and status.
 The wakeup carries an explicit `expired` status when the decision deadline
 passes.
+
+For ANX Desk v2, use the Desk thread ID: `--wait-condition anx:<thread-id>`.
+Register `/api/webhooks/anx` as the agent's Desk webhook. Desk signs a hint
+without the answer, so Multica reads the thread back from Desk. Configure:
+
+- `MULTICA_ANX_DESK_URL`: Desk base URL over HTTPS, without `/v2`.
+- `MULTICA_ANX_DESK_TOKEN`: token of the agent that files the asks. Desk shows
+  a thread only to its owning agent.
+- `MULTICA_ANX_DESK_WEBHOOK_SECRET`: the signing secret Desk issued with that
+  token. Leave it unset when `MULTICA_ANX_WAIT_WEBHOOK_SECRET` already holds it.
+
+`MULTICA_ANX_WAIT_WORKSPACE_ID` and `MULTICA_ANX_WAIT_WEBHOOK_SECRET` stay
+required. A decision satisfies the wait; a resolve without an answer satisfies
+it as `withdrawn`. A human reply wakes the agent and leaves the wait armed. A
+correction or reopen after the wait fired wakes the agent again. Desk sends no
+webhook when an ask expires, so the wait does not fire on expiry.

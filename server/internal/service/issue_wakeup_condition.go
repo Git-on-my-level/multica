@@ -262,7 +262,7 @@ func validateCondition(ctx context.Context, tx pgx.Tx, issue db.Issue, raw json.
 		out = WakeupCondition{Type: c.Type, IssueID: util.UUIDToString(id), Identifier: identifier}
 	case "anx_outcome":
 		if !ValidANXAskID(c.AskID) {
-			return nil, nil, badCondition("anx waits require a canonical event: ask ID")
+			return nil, nil, badCondition("anx waits require an event: ask ID or a Desk thread ID")
 		}
 		out = WakeupCondition{Type: c.Type, AskID: c.AskID}
 	default:
@@ -539,18 +539,7 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 		}
 		return met, "issue:" + status, map[string]any{"issue_id": c.IssueID, "status": status}, nil
 	case "anx_outcome":
-		var status, responseID, outcome string
-		err := tx.QueryRow(ctx, `SELECT status, response_event_id, outcome FROM anx_issue_outcome
-			WHERE workspace_id=$1 AND ask_id=$2`, w.WorkspaceID, c.AskID).Scan(&status, &responseID, &outcome)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, "", nil, nil
-		}
-		if err != nil {
-			return false, "", nil, err
-		}
-		return true, "anx:" + responseID, map[string]any{
-			"ask_id": c.AskID, "status": status, "response_event_id": responseID, "outcome": outcome,
-		}, nil
+		return evaluateANXOutcome(ctx, tx, w.WorkspaceID, c.AskID)
 	case "other_issue_changes":
 		var status string
 		var currentState []byte

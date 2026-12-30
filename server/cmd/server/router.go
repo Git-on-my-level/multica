@@ -498,6 +498,9 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	if err := h.ConfigureANXWaitWebhook(os.Getenv("MULTICA_ANX_WAIT_WORKSPACE_ID"), os.Getenv("MULTICA_ANX_WAIT_WEBHOOK_SECRET")); err != nil {
 		slog.Warn("ANX wait webhook disabled", "error", err)
 	}
+	if err := h.ConfigureANXDesk(os.Getenv("MULTICA_ANX_DESK_URL"), os.Getenv("MULTICA_ANX_DESK_TOKEN"), os.Getenv("MULTICA_ANX_DESK_WEBHOOK_SECRET")); err != nil {
+		slog.Warn("ANX Desk pull disabled", "error", err)
+	}
 	invitationRateLimits := handler.DefaultInvitationRateLimits()
 	invitationRateLimits.Actor.Limit = envNonNegativeInt("RATE_LIMIT_INVITATION_ACTOR_10M", invitationRateLimits.Actor.Limit)
 	invitationRateLimits.Workspace.Limit = envNonNegativeInt("RATE_LIMIT_INVITATION_WORKSPACE_24H", invitationRateLimits.Workspace.Limit)

@@ -11,7 +11,12 @@ import (
 var anxAskID = regexp.MustCompile(`^event:[A-Za-z0-9_-]{1,128}$`)
 var anxResponseID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
-func ValidANXAskID(value string) bool      { return anxAskID.MatchString(value) }
+// ValidANXEventAskID accepts only the v1 form; ValidANXAskID also accepts Desk
+// v2 IDs, for registering a wait.
+func ValidANXEventAskID(value string) bool { return anxAskID.MatchString(value) }
+func ValidANXAskID(value string) bool {
+	return ValidANXEventAskID(value) || ValidDeskAskID(value)
+}
 func ValidANXResponseID(value string) bool { return anxResponseID.MatchString(value) }
 
 // lockANXAskSerial orders first registration against delivery. A delivery
