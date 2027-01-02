@@ -103,6 +103,7 @@
     "./chat/session-list": "./chat/session-list.ts",
     "./chat/message-cache": "./chat/message-cache.ts",
     "./chat/use-quick-actions-pending-timeout": "./chat/use-quick-actions-pending-timeout.ts",
+    "./chat/task-message-payloads": "./chat/task-message-payloads.ts",
     "./chat/unread": "./chat/unread.ts",
     "./runtimes": "./runtimes/index.ts",
     "./runtimes/queries": "./runtimes/queries.ts",

@@ -1037,6 +1037,8 @@ func taskIDFromEvent(e events.Event) string {
 		return p.TaskID
 	case protocol.TaskMessagePayload:
 		return p.TaskID
+	case protocol.TaskMessageBatchPayload:
+		return p.TaskID
 	case map[string]any:
 		s, _ := p["task_id"].(string)
 		return s

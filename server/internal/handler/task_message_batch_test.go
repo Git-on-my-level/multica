@@ -204,18 +204,8 @@ func TestReportTaskMessagesPublishesInSeqOrder(t *testing.T) {
 	testHandler.Bus = events.New()
 	t.Cleanup(func() { testHandler.Bus = sharedBus })
 
-	var mu sync.Mutex
-	var gotSeqs []int
-	testHandler.Bus.Subscribe(protocol.EventTaskMessage, func(e events.Event) {
-		mu.Lock()
-		defer mu.Unlock()
-		if e.TaskID != taskID {
-			return
-		}
-		if payload, ok := e.Payload.(protocol.TaskMessagePayload); ok {
-			gotSeqs = append(gotSeqs, payload.Seq)
-		}
-	})
+	var published []events.Event
+	testHandler.Bus.Subscribe(protocol.EventTaskMessage, func(e events.Event) { published = append(published, e) })
 
 	testutil.Call(t, testHandler.ReportTaskMessages, batchMessagesRequest(t, taskID, []any{
 		map[string]any{"seq": 3, "type": "text", "content": "third"},
@@ -223,18 +213,23 @@ func TestReportTaskMessagesPublishesInSeqOrder(t *testing.T) {
 		map[string]any{"seq": 2, "type": "text", "content": "second"},
 	})).Want(http.StatusOK)
 
-	mu.Lock()
-	defer mu.Unlock()
-	want := []int{1, 2, 3}
-	if len(gotSeqs) != len(want) {
-		t.Fatalf("published %v task:message events, want seqs %v", gotSeqs, want)
+	if len(published) != 1 {
+		t.Fatalf("published %d task:message events for one report, want 1", len(published))
 	}
-	for i := range want {
-		if gotSeqs[i] != want[i] {
-			t.Fatalf("published seq order = %v, want %v — subscribers render these "+
-				"events in arrival order, so the transcript would show the batch scrambled",
-				gotSeqs, want)
+	batch, ok := published[0].Payload.(protocol.TaskMessageBatchPayload)
+	if !ok || batch.TaskID != taskID || batch.IssueID == "" {
+		t.Fatalf("payload = %#v, want a batch naming its run and issue", published[0].Payload)
+	}
+	var got []string
+	for _, m := range batch.Messages {
+		if m.TaskID != taskID || m.IssueID != batch.IssueID {
+			t.Errorf("message %d lost its run or issue: %+v", m.Seq, m)
 		}
+		got = append(got, m.Content)
+	}
+	if want := []string{"first", "second", "third"}; !slices.Equal(got, want) {
+		t.Fatalf("batch order = %v, want %v — subscribers render messages in the "+
+			"order they arrive, so the transcript would show the batch scrambled", got, want)
 	}
 }
 
@@ -276,6 +271,7 @@ func TestReportTaskMessagesStampsChatSessionOwner(t *testing.T) {
 	for _, taskID := range []string{chatTaskID, issueTaskID} {
 		testutil.Call(t, testHandler.ReportTaskMessages, batchMessagesRequest(t, taskID, []any{
 			map[string]any{"seq": 1, "type": "text", "content": "transcript"},
+			map[string]any{"seq": 2, "type": "text", "content": "more"},
 		})).Want(http.StatusOK)
 	}
 
@@ -288,6 +284,15 @@ func TestReportTaskMessagesStampsChatSessionOwner(t *testing.T) {
 	if chat.ChatSessionID != chatSessionID || chat.ChatSessionOwnerID != creatorID {
 		t.Fatalf("chat task:message hints = session %q owner %q, want %q / %q",
 			chat.ChatSessionID, chat.ChatSessionOwnerID, chatSessionID, creatorID)
+	}
+	batch, ok := chat.Payload.(protocol.TaskMessageBatchPayload)
+	if !ok || batch.ChatSessionID != chatSessionID || batch.IssueID != "" || len(batch.Messages) != 2 {
+		t.Fatalf("chat payload = %#v, want both messages under session %q", chat.Payload, chatSessionID)
+	}
+	for _, m := range batch.Messages {
+		if m.ChatSessionID != chatSessionID {
+			t.Errorf("message %d chat_session_id = %q, want %q", m.Seq, m.ChatSessionID, chatSessionID)
+		}
 	}
 	issue, ok := got[issueTaskID]
 	if !ok {

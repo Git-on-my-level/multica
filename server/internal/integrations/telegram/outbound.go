@@ -417,12 +417,17 @@ func (o *Outbound) WaitWithTimeout(timeout time.Duration) bool {
 // handleTaskMessage streams a partial: each agent text frame grows the reply,
 // and each tool call or error is a step shown under it. Bus delivery is
 // synchronous, so all work runs under a tight timeout and never propagates
-// errors.
+// errors. A batch is worked through in order, one message at a time.
 func (o *Outbound) handleTaskMessage(e events.Event) {
-	payload, ok := e.Payload.(protocol.TaskMessagePayload)
-	if !ok || !isChatRun(e) {
+	if !isChatRun(e) {
 		return
 	}
+	for _, payload := range protocol.TaskMessagePayloads(e.Payload) {
+		o.streamTaskMessage(e, payload)
+	}
+}
+
+func (o *Outbound) streamTaskMessage(e events.Event, payload protocol.TaskMessagePayload) {
 	// A chat is not one of the people the agent shows its tool details to,
 	// whoever is in it: a step names the tool and nothing it was given.
 	if e.ToolDetailsRestricted {

@@ -1518,18 +1518,21 @@ jobs:
 
       # The ubuntu backend job passes these same tests through the Linux
       # implementations; only a macOS host reaches pi_cleanup_darwin.go,
-      # localenv's lsof/ps/AppKit detection, and the LaunchAgent writer.
+      # headroom_darwin.go (run cgo-free too, as released), localenv's
+      # lsof/ps/AppKit detection, and the LaunchAgent writer.
       # localenv's focusApp needs a GUI login session and stays uncovered.
       # Runs even when a Cursor step above failed, since it shares nothing with
       # them. -race reuses the objects those steps already built.
       # -v so a silent skip or a -run pattern that stops matching is visible.
-      - name: Test macOS Pi cleanup, local environments, and autostart
+      - name: Test macOS Pi cleanup, host statistics, local environments, and autostart
         if: ${{ !cancelled() }}
         shell: bash
         working-directory: server
         run: |
           go test -race ./pkg/agent -v -run '^TestPiCleanup' -count=1 -timeout=10m
           go test -race ./internal/daemon -v -run '^TestPiCleanup' -count=1 -timeout=10m
+          go test -race ./internal/daemon -v -run '^TestDarwinHostStats' -count=1 -timeout=10m
+          CGO_ENABLED=0 go test ./internal/daemon -v -run '^TestDarwinHostStats' -count=1 -timeout=10m
           go test -race ./internal/daemon/localenv -v -count=1 -timeout=10m
           go test -race ./cmd/multica -v -run 'Autostart|LaunchAgent' -count=1 -timeout=10m
 

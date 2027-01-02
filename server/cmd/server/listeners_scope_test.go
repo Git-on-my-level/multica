@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"slices"
 	"sync"
 	"testing"
 
@@ -161,6 +162,69 @@ func TestRegisterListeners_TaskEventsGoToWorkspace(t *testing.T) {
 			}
 		})
 	}
+}
+
+func batchedTaskMessage(taskID, issueID, chatSessionID string) protocol.TaskMessageBatchPayload {
+	batch := protocol.TaskMessageBatchPayload{TaskID: taskID, IssueID: issueID, ChatSessionID: chatSessionID}
+	for seq := 1; seq <= 3; seq++ {
+		batch.Messages = append(batch.Messages, protocol.TaskMessagePayload{
+			TaskID: taskID, IssueID: issueID, ChatSessionID: chatSessionID, Seq: seq, Type: "text", Content: "streamed",
+		})
+	}
+	return batch
+}
+
+// A batch takes the route its messages would have taken one by one, in one
+// frame: a public run's to the workspace, a chat's to its creator, a private
+// project's to the project's audience.
+func TestRegisterListeners_BatchedTaskMessageIsOneFrame(t *testing.T) {
+	wantBatch := func(t *testing.T, frame []byte) {
+		t.Helper()
+		var got struct {
+			Payload protocol.TaskMessageBatchPayload `json:"payload"`
+		}
+		if err := json.Unmarshal(frame, &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Payload.Messages) != 3 || got.Payload.Messages[0].Seq != 1 || got.Payload.Messages[2].Seq != 3 {
+			t.Fatalf("frame = %s, want the three messages in order", frame)
+		}
+	}
+	event := func(batch protocol.TaskMessageBatchPayload) events.Event {
+		return events.Event{Type: protocol.EventTaskMessage, WorkspaceID: ppWorkspace, TaskID: batch.TaskID, Payload: batch}
+	}
+
+	t.Run("public run", func(t *testing.T) {
+		e := event(batchedTaskMessage("task-1", "issue-1", ""))
+		e.IssueProjectKnown = true
+		fb := publishPrivateAudience(e)
+		if len(fb.workspaceCalls) != 1 || len(fb.scopeCalls) != 0 {
+			t.Fatalf("workspace=%d scoped=%d, want one workspace frame", len(fb.workspaceCalls), len(fb.scopeCalls))
+		}
+		wantBatch(t, fb.workspaceCalls[0].msg)
+	})
+	t.Run("chat run", func(t *testing.T) {
+		e := event(batchedTaskMessage("task-1", "", "chat-1"))
+		e.ChatSessionID, e.ChatSessionOwnerID = "chat-1", "owner-1"
+		bus, fb := events.New(), &fakeBroadcaster{}
+		registerListeners(bus, fb)
+		bus.Publish(e)
+		wantBatch(t, onlyOwnerWorkspaceFrame(t, fb, ppWorkspace, "owner-1"))
+	})
+	t.Run("private project run", func(t *testing.T) {
+		// Once stated by the publisher, once read from the payload's issue.
+		for _, known := range []bool{true, false} {
+			e := event(batchedTaskMessage(ppSecretTask, ppSecretIssue, ""))
+			if known {
+				e.IssueProjectKnown, e.IssueProjectID = true, ppPrivate
+			}
+			fb := publishPrivateAudience(e)
+			if len(fb.workspaceCalls) != 0 || !slices.Equal(privateAudienceScopes(fb), memberScopes(ppMember, ppShared)) {
+				t.Fatalf("known=%v: workspace=%d scoped=%v, want only the project audience", known, len(fb.workspaceCalls), privateAudienceScopes(fb))
+			}
+			wantBatch(t, fb.scopeCalls[0].msg)
+		}
+	})
 }
 
 func TestRegisterListeners_TaskProgressStaysInProcessOnly(t *testing.T) {

@@ -25,17 +25,19 @@ func TestTaskMessageCallIDLiveAndHistory(t *testing.T) {
 		if e.TaskID != taskID {
 			return
 		}
-		data, err := json.Marshal(e.Payload)
-		if err != nil {
-			t.Error(err)
-			return
+		for _, message := range protocol.TaskMessagePayloads(e.Payload) {
+			data, err := json.Marshal(message)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			var row map[string]any
+			if err := json.Unmarshal(data, &row); err != nil {
+				t.Error(err)
+				return
+			}
+			live = append(live, row)
 		}
-		var row map[string]any
-		if err := json.Unmarshal(data, &row); err != nil {
-			t.Error(err)
-			return
-		}
-		live = append(live, row)
 	})
 	testutil.Call(t, h.ReportTaskMessages, batchMessagesRequest(t, taskID, []any{
 		map[string]any{"seq": 1, "type": "tool_use", "tool": "Bash", "call_id": "attempt:A"},
@@ -45,7 +47,7 @@ func TestTaskMessageCallIDLiveAndHistory(t *testing.T) {
 		map[string]any{"seq": 5, "type": "tool_use", "tool": "Read"},
 	})).Want(http.StatusOK)
 	if len(live) != 5 {
-		t.Fatalf("got %d live events, want 5", len(live))
+		t.Fatalf("got %d live messages, want 5", len(live))
 	}
 	for i, want := range []string{"attempt:A", "attempt:B", "attempt:B", "attempt:A"} {
 		if live[i]["call_id"] != want {

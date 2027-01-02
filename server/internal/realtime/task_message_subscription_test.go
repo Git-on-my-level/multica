@@ -91,6 +91,70 @@ func TestSubscribedClientsReceiveOnlyTheirRunsMessages(t *testing.T) {
 	}
 }
 
+func batchedTaskMessageFrame(taskID, issueID string, seqs ...int) []byte {
+	messages := make([]map[string]any, len(seqs))
+	for i, seq := range seqs {
+		messages[i] = map[string]any{"task_id": taskID, "issue_id": issueID, "seq": seq, "type": "text"}
+	}
+	frame, _ := json.Marshal(map[string]any{
+		"type": "task:message", "actor_type": "system",
+		"payload": map[string]any{"task_id": taskID, "issue_id": issueID, "messages": messages},
+	})
+	return frame
+}
+
+// A batch is one frame to a client that declared it reads batches, and the
+// single frames of old to an installed client that did not. The subscription
+// filter applies to both.
+func TestBatchedTaskMessagesPerClient(t *testing.T) {
+	hub := NewHub()
+	newClient := func(subscribed, batched bool) *Client {
+		c := &Client{hub: hub, send: make(chan []byte, 8), userID: testUserID, workspaceID: testWorkspaceID,
+			subscribedTaskMessages: subscribed, batchedTaskMessages: batched}
+		hub.registerClient(c)
+		return c
+	}
+	current, older, elsewhere := newClient(true, true), newClient(true, false), newClient(true, true)
+	for _, c := range []*Client{current, older} {
+		c.handleSubscribe(ScopeTask, "task-1")
+		<-c.send // subscribe_ack
+	}
+
+	batch := batchedTaskMessageFrame("task-1", "issue-1", 4, 5, 6)
+	hub.BroadcastToWorkspace(testWorkspaceID, batch)
+
+	if len(current.send) != 1 {
+		t.Fatalf("current client got %d frames, want 1", len(current.send))
+	}
+	if got := <-current.send; string(got) != string(batch) {
+		t.Errorf("current client got %s, want the batch", got)
+	}
+	if len(elsewhere.send) != 0 {
+		t.Errorf("a client watching another run got %d frames", len(elsewhere.send))
+	}
+	if len(older.send) != 3 {
+		t.Fatalf("older client got %d frames, want 3", len(older.send))
+	}
+	for _, want := range []int{4, 5, 6} {
+		var frame struct {
+			Type      string `json:"type"`
+			ActorType string `json:"actor_type"`
+			Payload   struct {
+				TaskID   string            `json:"task_id"`
+				Seq      int               `json:"seq"`
+				Messages []json.RawMessage `json:"messages"`
+			} `json:"payload"`
+		}
+		if err := json.Unmarshal(<-older.send, &frame); err != nil {
+			t.Fatal(err)
+		}
+		if frame.Type != "task:message" || frame.ActorType != "system" || frame.Payload.TaskID != "task-1" ||
+			frame.Payload.Seq != want || frame.Payload.Messages != nil {
+			t.Errorf("older client got %+v, want message %d alone", frame, want)
+		}
+	}
+}
+
 // The connect-time flag, and a subscribe sent right after the handshake, both
 // take effect: the client is registered before its first frame is read.
 func TestHandleWebSocket_SubscribedTaskMessagesFromQuery(t *testing.T) {

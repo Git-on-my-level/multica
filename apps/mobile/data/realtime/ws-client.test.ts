@@ -284,6 +284,7 @@ describe("WSClient task subscriptions", () => {
   it("asks for subscribed delivery and subscribes once per run until the last release", () => {
     const { client, socket } = connectAuthenticatedClient();
     expect(new URL(socket.url).searchParams.get("task_messages")).toBe("subscribed");
+    expect(new URL(socket.url).searchParams.get("task_message_batches")).toBe("1");
     const onAny = vi.fn();
     client.onAny(onAny);
 

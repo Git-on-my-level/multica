@@ -132,6 +132,7 @@ import {
   sortChatSessions,
   QUICK_ACTIONS_PENDING_TIMEOUT_MS,
 } from "../chat/queries";
+import { taskMessagePayloads } from "../chat/task-message-payloads";
 import { useChatStore } from "../chat";
 import { refetchChatSessionsAfterCommit } from "../chat/session-list";
 import { connectedAppsKeys } from "../connected-apps/queries";
@@ -176,6 +177,7 @@ import type {
   IssueReactionRemovedPayload,
   SubscriberAddedPayload,
   SubscriberRemovedPayload,
+  TaskMessageEventPayload,
   TaskMessagePayload,
   TaskQueuedPayload,
   TaskDispatchPayload,
@@ -2432,29 +2434,31 @@ export function useRealtimeSync(
     };
 
     const unsubTaskMessage = ws.on("task:message", (p) => {
-      const payload = p as TaskMessagePayload;
+      const payload = p as TaskMessageEventPayload;
       // Cheap Map lookup, and it runs before anything allocates — this is the
       // hot path for every run in the workspace, not just the visible ones.
       if (!isTaskMessageTimelineHeld(qc, payload.task_id)) return;
+      const messages = taskMessagePayloads(payload);
+      if (messages.length === 0) return;
 
       // Leading edge: render the first frame after an idle window now. The
       // timer is still armed so the remainder of a burst is coalesced and a
       // continuous stream cannot render more than once per fixed window after
       // this one immediate write.
       if (!taskMessageFlushTimer) {
-        writeTaskMessageBatch(payload.task_id, [payload]);
+        writeTaskMessageBatch(payload.task_id, messages);
         taskMessageFlushTimer = setTimeout(flushTaskMessages, TASK_MESSAGE_FLUSH_MS);
       } else {
         const batch = taskMessageBatches.get(payload.task_id);
-        if (batch) batch.push(payload);
-        else taskMessageBatches.set(payload.task_id, [payload]);
+        if (batch) batch.push(...messages);
+        else taskMessageBatches.set(payload.task_id, messages);
         taskMessageCauses = holdSyncCauses(taskMessageCauses);
       }
 
       chatWsLogger.debug("task:message (global)", {
         task_id: payload.task_id,
-        seq: payload.seq,
-        type: payload.type,
+        seq: messages[0]?.seq,
+        count: messages.length,
       });
     });
 

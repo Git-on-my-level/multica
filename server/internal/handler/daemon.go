@@ -7527,9 +7527,9 @@ func (h *Handler) ReportTaskMessages(w http.ResponseWriter, r *http.Request) {
 
 	if workspaceID != "" {
 		// CreateTaskMessages orders its result by seq, which is the daemon's
-		// own within-batch ordering — so this publishes in the same order the
-		// per-message loop did. A bare INSERT ... RETURNING has no row-order
-		// guarantee, and subscribers render these events as they arrive, so the
+		// own within-batch ordering — so the event carries its messages in that
+		// order. A bare INSERT ... RETURNING has no row-order
+		// guarantee, and subscribers render messages as they arrive, so the
 		// ordering lives in the query rather than in the clients.
 		chatSessionID := ""
 		if task.ChatSessionID.Valid {
@@ -7554,11 +7554,33 @@ func (h *Handler) ReportTaskMessages(w http.ResponseWriter, r *http.Request) {
 		if issueProjectKnown {
 			issueProjectID = uuidToString(task.IssueProjectID)
 		}
-		for _, m := range created {
+		issueID := uuidToString(task.IssueID)
+		messages := make([]protocol.TaskMessagePayload, len(created))
+		for i, m := range created {
 			// The ordered CTE makes sqlc name the row type after the query
 			// rather than reusing the table model; the columns are the table's,
 			// in order, so the conversion is checked by the compiler and breaks
 			// loudly if the query ever stops returning the whole row.
+			messages[i] = taskMessageToPayload(db.TaskMessage(m), taskID, issueID)
+			messages[i].ChatSessionID = chatSessionID
+		}
+		// One event per report, not per row: every event is an audience lookup,
+		// a relay write and a frame to each connected member. An idempotent
+		// replay creates no rows and announces nothing.
+		var payload any
+		switch len(messages) {
+		case 0:
+		case 1:
+			payload = messages[0]
+		default:
+			payload = protocol.TaskMessageBatchPayload{
+				TaskID:        taskID,
+				IssueID:       issueID,
+				ChatSessionID: chatSessionID,
+				Messages:      messages,
+			}
+		}
+		if payload != nil {
 			h.Bus.Publish(events.Event{
 				Type:                  protocol.EventTaskMessage,
 				WorkspaceID:           workspaceID,
@@ -7567,7 +7589,7 @@ func (h *Handler) ReportTaskMessages(w http.ResponseWriter, r *http.Request) {
 				ChatSessionID:         chatSessionID,
 				ChatSessionOwnerID:    scope.ChatSessionOwnerID,
 				MemberPrivateUserID:   memberPrivateUserID,
-				Payload:               taskMessageToPayload(db.TaskMessage(m), taskID, uuidToString(task.IssueID)),
+				Payload:               payload,
 				ToolDetailsRestricted: audience.restricted,
 				ToolDetailReaders:     audience.readers,
 				IssueProjectKnown:     issueProjectKnown,

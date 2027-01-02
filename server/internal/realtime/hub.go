@@ -260,6 +260,11 @@ type Client struct {
 	// keeps receiving them wherever the event is routed.
 	subscribedTaskMessages bool
 
+	// batchedTaskMessages is set for a client that declared, at connect time,
+	// that it reads task:message frames carrying several messages. An
+	// installed client from before batches gets one frame per message instead.
+	batchedTaskMessages bool
+
 	// lastSeenEventIDs is used by the dual-write broadcaster (and any
 	// future deliverer) to dedup messages that arrived first via the local
 	// fast path and are then re-played from Redis. Bounded LRU semantics
@@ -551,6 +556,8 @@ func (h *Hub) broadcastToScope(scopeType, scopeID string, message []byte, eventI
 	// Read lazily: only a client that asked for subscription filtering needs
 	// to know which run the frame streams.
 	frameTask, frameTaskRead := "", false
+	// Likewise only a client that predates batches needs one taken apart.
+	var single [][]byte
 	for client := range clients {
 		if excludeUserID != "" && client.userID == excludeUserID {
 			continue
@@ -566,10 +573,19 @@ func (h *Hub) broadcastToScope(scopeType, scopeID string, message []byte, eventI
 		if !client.markSeen(eventID) {
 			continue
 		}
-		if client.trySend(message) {
+		frames := [][]byte{message}
+		if !client.batchedTaskMessages {
+			if single == nil {
+				single = singleTaskMessageFrames(message)
+			}
+			frames = single
+		}
+		for _, frame := range frames {
+			if !client.trySend(frame) {
+				slow = append(slow, client)
+				break
+			}
 			sent++
-		} else {
-			slow = append(slow, client)
 		}
 	}
 	h.mu.RUnlock()
@@ -580,6 +596,34 @@ func (h *Hub) broadcastToScope(scopeType, scopeID string, message []byte, eventI
 	if len(slow) > 0 {
 		h.evictSlow(slow)
 	}
+}
+
+// singleTaskMessageFrames returns a batched task:message frame as the frames
+// an older server would have sent, one per message in the same order, and any
+// other frame as it is.
+func singleTaskMessageFrames(message []byte) [][]byte {
+	whole := [][]byte{message}
+	if !bytes.Contains(message, taskMessageMarker) {
+		return whole
+	}
+	var frame map[string]json.RawMessage
+	var batch struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if json.Unmarshal(message, &frame) != nil || string(frame["type"]) != `"`+protocol.EventTaskMessage+`"` ||
+		json.Unmarshal(frame["payload"], &batch) != nil || len(batch.Messages) == 0 {
+		return whole
+	}
+	out := make([][]byte, 0, len(batch.Messages))
+	for _, m := range batch.Messages {
+		frame["payload"] = m
+		single, err := json.Marshal(frame)
+		if err != nil {
+			return whole
+		}
+		out = append(out, single)
+	}
+	return out
 }
 
 // taskMessageMarker prefilters frames before issueTaskMessageTask parses
@@ -1030,6 +1074,7 @@ func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug
 		workspaceID: workspaceID,
 		// Older clients never subscribe, so they keep the workspace stream.
 		subscribedTaskMessages: r.URL.Query().Get("task_messages") == "subscribed",
+		batchedTaskMessages:    r.URL.Query().Get("task_message_batches") == "1",
 	}
 	// Registered here rather than through the Run loop, so the client is in
 	// the hub before readPump can handle its first subscribe frame; a frame

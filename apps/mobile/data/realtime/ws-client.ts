@@ -248,6 +248,9 @@ export class WSClient {
     // Tells the server this client subscribes to the runs it shows, so it can
     // stop receiving every other run's transcript frames (MUL-11279).
     url.searchParams.set("task_messages", "subscribed");
+    // Tells the server this client reads several messages from one frame;
+    // without it a batch arrives as one frame per message.
+    url.searchParams.set("task_message_batches", "1");
 
     const ws = new WebSocket(url.toString());
     this.ws = ws;
