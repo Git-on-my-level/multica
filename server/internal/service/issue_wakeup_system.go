@@ -884,36 +884,6 @@ func (s *IssueWakeupService) dispatchSystem(ctx context.Context, prev db.IssueWa
 		}
 		return commit()
 	}
-	if w.SystemRule.String == SystemRuleBlockersDone {
-		var running bool
-		// Only a non-comment assignment run (or an existing blockers_done run)
-		// already covers the released work. A comment-triggered run only
-		// answers its comment unless JoinWaitingWakeups hands it the release;
-		// leaving the receipt alive lets a queued comment run take the release
-		// on claim (via hasWaitingRun) or lets blockers_done queue a follow-up
-		// behind an already-claimed/running comment run.
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(
-			SELECT 1 FROM agent_task_queue
-			WHERE issue_id=$1 AND agent_id=$2
-			  AND status IN ('queued','deferred','dispatched','running','waiting_local_directory')
-			  AND trigger_comment_id IS NULL
-			  AND COALESCE(cardinality(coalesced_comment_ids), 0) = 0
-			  AND (context IS NULL OR context->>'wakeup_id' IS NULL OR context->>'wakeup_system' = 'blockers_done')
-			  AND ($3::uuid IS NULL OR (squad_id = $3 AND is_leader_task))
-		)`, issue.ID, agent.ID, current.SquadID).Scan(&running); err != nil {
-			return err
-		}
-		if running {
-			if err = q.ConsumeWakeupReceipts(ctx, db.ConsumeWakeupReceiptsParams{Ids: ids}); err != nil {
-				return err
-			}
-			facts["outcome"] = wakeupOutcomeAcknowledged
-			if err = note(wakeupActivityTriggered, facts); err != nil {
-				return err
-			}
-			return commit()
-		}
-	}
 	attr, err := s.childDoneRunAs(ctx, issue, agent)
 	if err != nil {
 		return err
@@ -943,19 +913,10 @@ func (s *IssueWakeupService) dispatchSystem(ctx context.Context, prev db.IssueWa
 	if err != nil {
 		return err
 	}
-	// Dependency completion is the queue's automatic admission path; it cannot be paused.
-	if recent >= wakeupHourlyRunLimit && w.SystemRule.String != SystemRuleBlockersDone {
-		if err = q.PauseIssueWakeup(ctx, db.PauseIssueWakeupParams{ID: w.ID, PausedReason: pgtype.Text{String: wakeupPausedRate, Valid: true}, BlockRuns: true}); err != nil {
-			return err
-		}
-		if err = q.DiscardWakeupReceipts(ctx, w.ID); err != nil {
-			return err
-		}
-		if err = note(wakeupActivityPaused, map[string]any{"rule": w.SystemRule.String, "reason": wakeupPausedRate, "limit": wakeupHourlyRunLimit}); err != nil {
-			return err
-		}
-		return commit()
-	}
+	// The stage that reaches the cap still wakes the parent: nothing would
+	// report it again. The rule stops after that run. Dependency completion is
+	// the queue's automatic admission path; it cannot be paused.
+	pauseAfter := recent >= wakeupHourlyRunLimit && w.SystemRule.String != SystemRuleBlockersDone
 	if err = guardIssueNotInTriage(ctx, q, issue.ID, OriginDerived); err != nil {
 		return err
 	}
@@ -994,6 +955,14 @@ func (s *IssueWakeupService) dispatchSystem(ctx context.Context, prev db.IssueWa
 	facts["outcome"], facts["task_id"] = "woke", util.UUIDToString(task.ID)
 	if err = note(wakeupActivityTriggered, facts); err != nil {
 		return err
+	}
+	if pauseAfter {
+		if err = q.PauseIssueWakeup(ctx, db.PauseIssueWakeupParams{ID: w.ID, PausedReason: pgtype.Text{String: wakeupPausedRate, Valid: true}, BlockRuns: false}); err != nil {
+			return err
+		}
+		if err = note(wakeupActivityPaused, map[string]any{"rule": w.SystemRule.String, "reason": wakeupPausedRate, "limit": wakeupHourlyRunLimit}); err != nil {
+			return err
+		}
 	}
 	if err = commit(); err != nil {
 		return err
