@@ -191,8 +191,10 @@ func (s *TaskService) recoverChildAttentionParent(ctx context.Context, parentID 
 	writer.FeatureFlags, writer.Composio = s.FeatureFlags, s.Composio
 	var task db.AgentTaskQueue
 	if squadID.Valid {
+		//txconn:ignore the writer's Queries are this transaction, so the overlay is read from it
 		task, err = writer.EnqueueTaskForSquadLeader(ctx, parent, agentID, squadID, comment.ID, OriginDerived)
 	} else {
+		//txconn:ignore the writer's Queries are this transaction, so the overlay is read from it
 		task, err = writer.EnqueueTaskForMention(ctx, parent, agentID, comment.ID, OriginDerived)
 	}
 	coalesced := errors.Is(err, ErrDuplicatePendingTask)

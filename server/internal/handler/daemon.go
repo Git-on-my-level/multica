@@ -2985,16 +2985,7 @@ func (h *Handler) claimTasksByRuntime(w http.ResponseWriter, r *http.Request, ad
 		}
 	}
 	if len(hintRuntimes) > 0 && len(out) == len(claimed) && len(out) < maxTasks && requestHasClientCapability(r, protocol.DaemonCapabilityClaimPollHintsV1) {
-		nextDeferred, nextErr := h.Queries.NextDeferredTaskFireAtForRuntimes(r.Context(), hintRuntimes)
-		if nextErr != nil {
-			slog.Warn("batch claim: next deferred task lookup failed; retaining short client poll",
-				"error", nextErr)
-		} else {
-			response["claim_poll_hint_supported"] = true
-			if nextDeferred.Valid {
-				response["next_deferred_task_after_ms"] = claimPollHintDelay(time.Now(), nextDeferred.Time).Milliseconds()
-			}
-		}
+		h.addClaimPollHint(r.Context(), response, hintRuntimes)
 	}
 	if len(out) != len(claimed) {
 		// HTTP/1.1 cannot process another request until this handler returns.
@@ -3123,6 +3114,22 @@ func (h *Handler) requeueUndeliveredBatchClaims(ctx context.Context, claimed []d
 			slog.Error("batch claim: undelivered claim recovery failed; stale reclaim will recover it",
 				"task_id", uuidToString(task.ID), "error", err)
 		}
+	}
+}
+
+// addClaimPollHint adds the safety-poll metadata to a claim response: when the
+// runtimes' next deferred task comes due, if there is one. A failed lookup
+// leaves the support bit out.
+func (h *Handler) addClaimPollHint(ctx context.Context, response map[string]any, runtimeIDs []pgtype.UUID) {
+	nextDeferred, err := h.Queries.NextDeferredTaskFireAtForRuntimes(ctx, runtimeIDs)
+	if err != nil {
+		slog.Warn("claim: next deferred task lookup failed; retaining short client poll",
+			"error", err)
+		return
+	}
+	response["claim_poll_hint_supported"] = true
+	if nextDeferred.Valid {
+		response["next_deferred_task_after_ms"] = claimPollHintDelay(time.Now(), nextDeferred.Time).Milliseconds()
 	}
 }
 
@@ -4082,6 +4089,9 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 	var runtimeConfig json.RawMessage
 	if rc := bytes.TrimSpace(agent.RuntimeConfig); len(rc) > 0 && !bytes.Equal(rc, []byte("{}")) && !bytes.Equal(rc, []byte("null")) {
 		runtimeConfig = json.RawMessage(agent.RuntimeConfig)
+	}
+	if runtimeConfig != nil && !featureflags.MinimalRuntimeBriefEnabled(r.Context(), h.FeatureFlags) {
+		runtimeConfig = withoutRuntimeBrief(runtimeConfig)
 	}
 	agentInstructions := agent.Instructions
 	if isQuickCreateClaim {
@@ -5704,7 +5714,11 @@ func (h *Handler) claimTaskByRuntime(w http.ResponseWriter, r *http.Request, adm
 
 	if task == nil {
 		slog.Debug("no task to claim", "runtime_id", runtimeID)
-		payloadBytes, _ = writeMeasuredJSON(w, http.StatusOK, map[string]any{"task": nil})
+		response := map[string]any{"task": nil}
+		if requestHasClientCapability(r, protocol.DaemonCapabilityClaimPollHintsV1) {
+			h.addClaimPollHint(r.Context(), response, []pgtype.UUID{runtime.ID})
+		}
+		payloadBytes, _ = writeMeasuredJSON(w, http.StatusOK, response)
 		outcome = "no_task"
 		return
 	}
@@ -8755,12 +8769,20 @@ func (h *Handler) GetTaskGCCheck(w http.ResponseWriter, r *http.Request) {
 const (
 	maxWorkspaceGCBatchSize      = 500 // per ID list
 	maxWorkspaceGCBatchBodyBytes = 3 * maxIssueGCBatchBodyBytes
+
+	// Merged pull requests reported to daemon GC. An active chat keeps its
+	// checkout for as long as it takes to prove the work was pushed, so the
+	// window also has to cover a daemon that was offline for a while.
+	mergedPRHeadsWindow = 90 * 24 * time.Hour
+	maxMergedPRHeads    = 5000
 )
 
 type batchWorkspaceGCCheckRequest struct {
 	ChatSessionIDs  []string `json:"chat_session_ids"`
 	AutopilotRunIDs []string `json:"autopilot_run_ids"`
 	TaskIDs         []string `json:"task_ids"`
+	// IncludeMergedPRHeads adds merged_pr_heads to the response.
+	IncludeMergedPRHeads bool `json:"include_merged_pr_heads"`
 }
 
 // batchGCCheckItem is one explicit BatchWorkspaceGCCheck result. Chat sessions
@@ -8781,6 +8803,11 @@ type batchGCCheckItem struct {
 // workspace, or not visible to the caller is reported as found=false, so the
 // endpoint is not an enumeration oracle. Each ID list is capped because
 // installed daemons call this on a timer.
+//
+// On request it also returns merged_pr_heads: the last commit of each pull
+// request recently merged in the workspace that the caller may see and rely on. The daemon matches them against
+// its own checkouts, whatever kind of run made them, to tell pushed and merged
+// work from work that exists only on that machine.
 func (h *Handler) BatchWorkspaceGCCheck(w http.ResponseWriter, r *http.Request) {
 	workspaceID := chi.URLParam(r, "workspaceId")
 	workspaceUUID, ok := parseUUIDOrBadRequest(w, workspaceID, "workspace_id")
@@ -8862,11 +8889,33 @@ func (h *Handler) BatchWorkspaceGCCheck(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"chat_sessions":  gcBatchItems(req.ChatSessionIDs, sessionIDs, sessions),
 		"autopilot_runs": gcBatchItems(req.AutopilotRunIDs, runIDs, runs),
 		"tasks":          gcBatchItems(req.TaskIDs, taskIDs, tasks),
-	})
+	}
+	if req.IncludeMergedPRHeads {
+		hidden, ok := h.daemonHiddenProjects(w, r, workspaceID)
+		if !ok {
+			return
+		}
+		// Invalid (no owner) matches no member-reported row.
+		callerID, _ := util.ParseUUID(authenticatedDaemonOwnerID(r))
+		heads, err := h.Queries.ListMergedPullRequestHeads(ctx, db.ListMergedPullRequestHeadsParams{
+			WorkspaceID:      workspaceUUID,
+			CallerID:         callerID,
+			HiddenProjectIds: hidden.Param(),
+			MergedSince:      pgtype.Timestamptz{Time: time.Now().Add(-mergedPRHeadsWindow), Valid: true},
+			MaxHeads:         maxMergedPRHeads,
+		})
+		if err != nil {
+			slog.Warn("list merged pull request heads failed", "workspace_id", workspaceID, "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to list merged pull requests")
+			return
+		}
+		resp["merged_pr_heads"] = heads
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // parseGCBatchIDs validates one ID list of a GC batch request, writing a 400

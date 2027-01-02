@@ -182,7 +182,7 @@ Une livraison de webhook entièrement traitée peut être rejouée depuis sa vue
 
 Après un échec en mode exécution seule, la prochaine occurrence se déclenche comme prévu. Si la récupération planifiée est activée et que le runtime OpenCode confirme que le fournisseur a rejeté l’exécution pour surcharge temporaire avant toute sortie, Multica peut relancer cette occurrence une fois après au moins une minute. L’historique conserve l’échec initial. Dans le JSON de la CLI, la relance indique le `planned_at` d’origine et le `recovery_of_run_id`. Le mode création de tâche produit des exécutions de tâche ordinaires, et les échecs d'infrastructure suivent les règles décrites dans [Exécutions](/tasks#échecs-et-relances-automatiques).
 
-Multica vérifie périodiquement si les exécutions récentes échouent de façon répétée : lorsque les 7 derniers jours comptent au moins 50 exécutions terminées ou en échec avec un taux d'échec de 90 %, le système met l'automatisation en pause et notifie son créateur ; corrigez la cause, puis reprenez-la manuellement.
+Multica vérifie périodiquement si les exécutions récentes échouent de façon répétée : lorsque les 7 derniers jours comptent au moins 50 exécutions terminées ou en échec avec un taux d'échec d'au moins 90 %, le système met l'automatisation en pause et notifie son créateur ; corrigez la cause, puis reprenez-la manuellement.
 
 La mise en pause manuelle arrête les planifications, les webhooks et **Exécuter maintenant**. La suppression est en réalité un archivage : les déclenchements futurs s'arrêtent, et l'historique des exécutions et des livraisons est conservé.
 

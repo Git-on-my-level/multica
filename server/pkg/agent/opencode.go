@@ -471,7 +471,7 @@ func (b *opencodeBackend) processEvents(r io.Reader, ch chan<- Message) eventRes
 }
 
 func (b *opencodeBackend) processEventsWithAttempts(r io.Reader, ch chan<- Message, observeAttempt func(bool)) eventResult {
-	var output strings.Builder
+	var output acpDeliverableTracker
 	var sessionID string
 	var usage TokenUsage
 	separateReasoning := opencodeSeparatesReasoning(b.cfg)
@@ -588,6 +588,7 @@ func (b *opencodeBackend) processEventsWithAttempts(r io.Reader, ch chan<- Messa
 			}
 		case "tool_use":
 			b.handleToolUseEvent(event, ch)
+			output.observe(Message{Type: MessageToolUse})
 			stepProducedOutput = true
 			if exitIsTerminal {
 				lastStepVoid = false // same recovery rule as text above
@@ -602,7 +603,7 @@ func (b *opencodeBackend) processEventsWithAttempts(r io.Reader, ch chan<- Messa
 			stepHasContinuationTool = false
 			awaitingContinuation = false
 			stepProducedOutput = false
-			trySend(ch, Message{Type: MessageStatus, Status: "running"})
+			trySend(ch, Message{Type: MessageStatus, Status: "running", SessionID: sessionID})
 		case "step_finish":
 			openStep = false
 			sawStepFinish = true
@@ -681,11 +682,12 @@ func (b *opencodeBackend) processEventsWithAttempts(r io.Reader, ch chan<- Messa
 		}
 	}
 
+	finalOutput, _ := output.result()
 	return eventResult{
 		overloadWithoutOutput: finalError == taskfailure.AutopilotOverloadDiagnostic && !otherOutput,
 		status:                finalStatus,
 		errMsg:                finalError,
-		output:                output.String(),
+		output:                finalOutput,
 		sessionID:             sessionID,
 		usage:                 usage,
 		noTerminalSignal:      noTerminalSignal,
@@ -725,11 +727,12 @@ func stepReportedUsage(part *opencodeEventPart) bool {
 	return t.Cache != nil && (t.Cache.Read > 0 || t.Cache.Write > 0)
 }
 
-func (b *opencodeBackend) handleTextEvent(event opencodeEvent, ch chan<- Message, output *strings.Builder) {
+func (b *opencodeBackend) handleTextEvent(event opencodeEvent, ch chan<- Message, output *acpDeliverableTracker) {
 	text := event.Part.Text
 	if text != "" {
-		output.WriteString(text)
-		trySend(ch, Message{Type: MessageText, Content: text})
+		msg := Message{Type: MessageText, Content: text}
+		output.observe(msg)
+		trySend(ch, msg)
 	}
 }
 

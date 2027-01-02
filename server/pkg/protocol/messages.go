@@ -48,7 +48,7 @@ const (
 	// interval (MUL-12420).
 	DaemonCapabilityLocalPRHintV1 = "local-pr-hint-v1"
 	// DaemonCapabilityClaimPollHintsV1 advertises that the daemon understands
-	// the batch-claim response's safety-poll metadata. The server only performs
+	// the claim responses' safety-poll metadata. The server only performs
 	// the extra deferred-task lookup for clients that opt in, and an older
 	// server's missing fields make a newer daemon retain its short fallback.
 	DaemonCapabilityClaimPollHintsV1 = "claim-poll-hints-v1"
@@ -158,6 +158,12 @@ const (
 	// released before guests index their role tables by role and crash on an
 	// unknown one. Authorization never depends on it.
 	AppCapabilityWorkspaceGuestsV1 = "workspace-guests-v1"
+
+	// ClientCapabilityInstructionChangesV1 is advertised (X-Client-Capabilities)
+	// by CLIs that tell an agent update that was stored for a person to confirm
+	// (202) from one that took effect. A run's update from any other CLI is
+	// refused instead: it would report the agent as updated.
+	ClientCapabilityInstructionChangesV1 = "instruction-changes-v1"
 
 	// AppCapabilityAgentListSummaryV1 is advertised (X-Client-Capabilities) by
 	// web and desktop builds that read an agent's instructions and skill

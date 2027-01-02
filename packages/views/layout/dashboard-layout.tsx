@@ -7,7 +7,6 @@ import { ProjectActivityProvider } from "../projects/components/project-chat-act
 import { SidebarProvider } from "@multica/ui/components/ui/sidebar";
 import { cn } from "@multica/ui/lib/utils";
 import { WorkspaceTrialNotices } from "../billing/trial-notices";
-import { HeldRunsNotice } from "../run-verification";
 import { AppearanceSync } from "../common/appearance-sync";
 import { ModalRegistry } from "../modals/registry";
 import { SourceBackfillModal } from "../onboarding";
@@ -120,7 +119,6 @@ function DashboardShellBody({
           <AppShellCard v1={v1Enabled}>
             <NavigationProgress />
             <WorkspaceTrialNotices />
-            <HeldRunsNotice />
             {children}
             <ModalRegistry />
             <SourceBackfillModal />
@@ -144,9 +142,10 @@ function DashboardShellFrame({
   return (
     <SidebarProvider
       data-app-shell=""
+      data-app-shell-v1={v1Enabled ? "" : undefined}
       compactBreakpoint={v1Enabled ? 901 : undefined}
       className={cn(
-        "h-svh bg-page-canvas pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] [--sidebar-wrapper-fill:var(--page-canvas)]",
+        "h-svh bg-page-canvas pt-[var(--pwa-top-inset,env(safe-area-inset-top))] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] [--sidebar-wrapper-fill:var(--page-canvas)]",
         v1Enabled
           ? "min-[901px]:bg-app-shell min-[901px]:[--sidebar-wrapper-fill:var(--app-shell)]"
           : "md:bg-app-shell md:[--sidebar-wrapper-fill:var(--app-shell)]",

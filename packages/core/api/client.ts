@@ -13,7 +13,7 @@ import type {
   TwoFactorTotpSetup,
   TwoFactorVerification,
 } from "../types/two-factor";
-import type { RunVerification } from "../types/run-verification";
+import type { InstructionChange, RunVerification } from "../types/run-verification";
 import { ListWeixinInstallationsSchema, WeixinLoginSchema, EMPTY_WEIXIN_INSTALLATIONS, INVALID_WEIXIN_LOGIN } from "../weixin/schema";
 import {
   DocSchema,
@@ -321,6 +321,9 @@ import type {
   ListTelegramInstallationsResponse,
   RegisterTelegramRequest,
   RedeemTelegramBindingTokenResponse,
+  ChannelBindingPlatform,
+  ChannelBindingPreview,
+  ListMyChannelBindingsResponse,
   Squad,
   SquadExportPreview,
   ExportSquadRequest,
@@ -447,6 +450,7 @@ import {
   TWO_FACTOR_TURNED_OFF,
   isSecondFactorRequiredBody,
   RUN_VERIFICATION_UNAVAILABLE,
+  InstructionChangeSchema,
   RunVerificationSchema,
   TWO_FACTOR_UNAVAILABLE,
   EMPTY_LIST_WEBHOOK_DELIVERIES_RESPONSE,
@@ -576,6 +580,10 @@ import {
   EMPTY_TELEGRAM_INSTALLATION,
   EMPTY_LIST_TELEGRAM_INSTALLATIONS_RESPONSE,
   EMPTY_REDEEM_TELEGRAM_BINDING_TOKEN_RESPONSE,
+  ChannelBindingPreviewSchema,
+  ListMyChannelBindingsResponseSchema,
+  EMPTY_CHANNEL_BINDING_PREVIEW,
+  EMPTY_LIST_MY_CHANNEL_BINDINGS_RESPONSE,
   EMPTY_CANCEL_TASK_RESPONSE,
   EMPTY_CHAT_DRAFT_RESTORES,
   EMPTY_CHAT_WAKEUP_LIST,
@@ -2050,6 +2058,31 @@ export class ApiClient {
       body: JSON.stringify({ task_ids: taskIds }),
       ...(proof ? { headers: secondFactorHeader(proof) } : {}),
     });
+  }
+
+  /** New instructions that wait for the caller; null once they no longer do. */
+  async getInstructionChange(id: string): Promise<InstructionChange | null> {
+    let raw: unknown;
+    try {
+      raw = await this.fetch<unknown>(`/api/instruction-changes/${id}`);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 403)) return null;
+      throw err;
+    }
+    const change = parseWithFallback<InstructionChange | null>(raw, InstructionChangeSchema, null, {
+      endpoint: "GET /api/instruction-changes/:id",
+    });
+    if (!change) throw new Error("unreadable instruction change");
+    return change;
+  }
+
+  /** Puts the stored instructions into effect. They are not sent again. */
+  async confirmInstructionChange(id: string): Promise<void> {
+    await this.fetch<unknown>(`/api/instruction-changes/${id}/confirm`, { method: "POST" });
+  }
+
+  async rejectInstructionChange(id: string): Promise<void> {
+    await this.fetch<unknown>(`/api/instruction-changes/${id}/reject`, { method: "POST" });
   }
 
   // Two-step verification settings (MUL-11964). Session-only on the server: a
@@ -5645,9 +5678,13 @@ export class ApiClient {
       preserve_order?: boolean;
       attachment_ids?: string[];
       quoted_message_id?: string;
+      resend_message_id?: string;
+      expected_runtime_id?: string;
     } = { content, steer: options?.queue !== true };
     if (options?.preserveOrder) body.preserve_order = true;
     if (options?.quotedMessage) body.quoted_message_id = options.quotedMessage.id;
+    if (options?.resendMessageId) body.resend_message_id = options.resendMessageId;
+    if (options?.expectedRuntimeId) body.expected_runtime_id = options.expectedRuntimeId;
     if (attachmentIds && attachmentIds.length > 0) {
       body.attachment_ids = attachmentIds;
     }
@@ -7956,5 +7993,33 @@ export class ApiClient {
       EMPTY_REDEEM_TELEGRAM_BINDING_TOKEN_RESPONSE,
       { endpoint: "POST /api/telegram/binding/redeem" },
     );
+  }
+
+  // The token travels in the body: a query string would put it in access logs.
+  async previewChannelBinding(
+    platform: ChannelBindingPlatform,
+    token: string,
+  ): Promise<ChannelBindingPreview> {
+    const raw = await this.fetch<unknown>(`/api/channel-binding/preview`, {
+      method: "POST",
+      body: JSON.stringify({ channel_type: platform, token }),
+    });
+    return parseWithFallback(raw, ChannelBindingPreviewSchema, EMPTY_CHANNEL_BINDING_PREVIEW, {
+      endpoint: "POST /api/channel-binding/preview",
+    });
+  }
+
+  async listMyChannelBindings(): Promise<ListMyChannelBindingsResponse> {
+    const raw = await this.fetch<unknown>(`/api/me/channel-bindings`);
+    return parseWithFallback(
+      raw,
+      ListMyChannelBindingsResponseSchema,
+      EMPTY_LIST_MY_CHANNEL_BINDINGS_RESPONSE,
+      { endpoint: "GET /api/me/channel-bindings" },
+    );
+  }
+
+  async deleteMyChannelBinding(bindingId: string): Promise<void> {
+    await this.fetch(`/api/me/channel-bindings/${bindingId}`, { method: "DELETE" });
   }
 }

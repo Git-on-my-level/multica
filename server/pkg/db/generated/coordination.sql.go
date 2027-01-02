@@ -79,7 +79,7 @@ func (q *Queries) FindActiveDuplicateIssuesByTitle(ctx context.Context, arg Find
 }
 
 const listOpenPullRequestsByRepository = `-- name: ListOpenPullRequestsByRepository :many
-SELECT id, workspace_id, installation_id, repo_owner, repo_name, pr_number, title, state, html_url, branch, author_login, author_avatar_url, merged_at, closed_at, pr_created_at, pr_updated_at, created_at, updated_at, head_sha, mergeable_state, additions, deletions, changed_files, api_mergeable, api_merge_state_status, checks_rollup_state, snapshot_head_sha, snapshot_fetched_at FROM github_pull_request
+SELECT id, workspace_id, installation_id, repo_owner, repo_name, pr_number, title, state, html_url, branch, author_login, author_avatar_url, merged_at, closed_at, pr_created_at, pr_updated_at, created_at, updated_at, head_sha, mergeable_state, additions, deletions, changed_files, api_mergeable, api_merge_state_status, checks_rollup_state, snapshot_head_sha, snapshot_fetched_at, local_reporter_id, local_merged_head_sha FROM github_pull_request
 WHERE workspace_id = $1
   AND repo_owner = $2
   AND repo_name = $3
@@ -132,6 +132,8 @@ func (q *Queries) ListOpenPullRequestsByRepository(ctx context.Context, arg List
 			&i.ChecksRollupState,
 			&i.SnapshotHeadSha,
 			&i.SnapshotFetchedAt,
+			&i.LocalReporterID,
+			&i.LocalMergedHeadSha,
 		); err != nil {
 			return nil, err
 		}
