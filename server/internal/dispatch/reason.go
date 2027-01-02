@@ -99,6 +99,10 @@ const (
 	// a guest anything outside its projects. The caller already sees the issue,
 	// so the code reveals nothing new about it.
 	ReasonProjectAccessBlocked ReasonCode = "project_access_blocked"
+	// ReasonNoProgressRunCap: the issue is blocked and its last runs changed
+	// nothing, so automatic runs wait until the issue moves or a person comments,
+	// assigns or reruns it. A property of the issue, like issue_in_triage.
+	ReasonNoProgressRunCap ReasonCode = "no_progress_run_cap"
 	// ReasonQuotaExceeded is a policy-neutral refusal for an exhausted
 	// Cloud-provided autopilot interval.
 	ReasonQuotaExceeded ReasonCode = "quota_exceeded"

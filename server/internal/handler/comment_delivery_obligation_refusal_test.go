@@ -411,6 +411,7 @@ func TestCommentDeliveryEnqueueFailureKeepsOnlyTransientInput(t *testing.T) {
 		{fmt.Errorf("create task: %w", service.ErrAgentArchived), ReasonTargetUnavailable, false},
 		{fmt.Errorf("create task: %w", service.ErrAgentNoRuntime), ReasonAgentRuntimeRequired, false},
 		{service.ErrProjectAccessDenied, ReasonProjectAccessBlocked, false},
+		{&service.BlockedRunCapError{Cap: 5}, ReasonNoProgressRunCap, false},
 		{service.ErrCommentDeliveryChanged, ReasonInternalError, true},
 		{errors.New("connection reset"), ReasonInternalError, true},
 	} {

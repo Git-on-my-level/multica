@@ -959,6 +959,17 @@ func (s *IssueWakeupService) dispatchSystem(ctx context.Context, prev db.IssueWa
 	if err = guardIssueNotInTriage(ctx, q, issue.ID, OriginDerived); err != nil {
 		return err
 	}
+	// An ended wait is progress by itself, so the blockers rule is never capped.
+	if w.SystemRule.String != SystemRuleBlockersDone {
+		if capErr := s.Tasks.guardBlockedRunCap(ctx, q, issue.ID, false); errors.Is(capErr, ErrBlockedRunCap) {
+			if err = deferCappedWakeup(ctx, q, w, next, now, capErr); err != nil {
+				return err
+			}
+			return commit()
+		} else if capErr != nil {
+			return capErr
+		}
+	}
 	overlay, err := s.Tasks.buildRuntimeMCPOverlay(ctx, attr.UserID, agent)
 	if err != nil {
 		return err

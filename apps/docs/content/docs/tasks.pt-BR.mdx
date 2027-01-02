@@ -94,11 +94,19 @@ Quando um agente tem **Restringir detalhes de ferramentas** ativado (em **Config
 
 Falhas transitórias — um runtime que fica brevemente offline, uma reinicialização do daemon, um tempo limite de execução ou uma interrupção de rede na ferramenta de código com IA — podem acionar uma nova tentativa automática. Por padrão, uma execução comum roda no máximo duas vezes; interrupções de rede da ferramenta recebem até três tentativas.
 
+Uma execução que expira na fila (`queued_expired`) recebe exatamente uma nova tentativa automática, com um novo prazo completo de tolerância de reconexão. Seja qual for o resultado dessa tentativa, não há outra.
+
 Erros retornados pelo próprio agente geralmente não são repetidos automaticamente. Credenciais expiradas, cota esgotada, erro de configuração ou um modelo incapaz de atender à solicitação exigem corrigir a causa primeiro e depois acionar uma nova tentativa manual.
 
 O modo **apenas executar** de uma Automação não faz nova tentativa automática, para evitar sobreposição com o próximo disparo agendado. O modo **criar tarefa** produz execuções normais de tarefa, portanto falhas de infraestrutura continuam sendo repetidas segundo as regras acima. Ambos os modos mostram o resultado final no histórico de execuções da Automação.
 
 Quando uma tarefa não tem nenhuma outra execução ativa nem uma nova tentativa aguardando para rodar, uma falha move a tarefa de `in_progress` de volta para `todo`.
+
+### Tarefas bloqueadas sem progresso [#no-progress-cap]
+
+Enquanto uma tarefa permanece em `blocked`, o Multica conta as execuções iniciadas sem progresso. Após 5 seguidas, comentários de agentes, despertares e novas tentativas automáticas deixam de iniciar execuções nela. Os despertares guardam suas entradas e tentam de novo mais tarde; solicitações recusadas retornam `no_progress_run_cap`.
+
+A contagem recomeça quando o status da tarefa muda, um bloqueio é adicionado ou termina, um pull request é vinculado ou um já vinculado recebe novos commits, ou um membro comenta ou inicia uma execução. Membros sempre podem iniciar execuções: com um comentário, uma atribuição, uma nova tentativa ou **Acionar agora**. Servidores auto-hospedados ajustam o limite com [`MULTICA_BLOCKED_RUN_CAP`](/environment-variables).
 
 ## Referência de motivos de falha [#failure-reason-reference]
 
@@ -110,7 +118,7 @@ Os motivos de falha exibidos no registro de execução e em [Análises](/analyti
 | Motivo | Significado | O que fazer |
 | --- | --- | --- |
 | `runtime_offline` | O runtime ficou offline durante a execução | Restaure o runtime e tente novamente; consulte [Daemon e runtimes](/daemon-runtimes) |
-| `queued_expired` | O runtime ficou sem enviar heartbeat além do prazo de tolerância de reconexão e a execução também ficou na fila por esse mesmo tempo | Confirme que o runtime está online e tente novamente |
+| `queued_expired` | O runtime ficou sem enviar heartbeat além do prazo de tolerância de reconexão e a execução também ficou na fila por esse mesmo tempo | Repetida automaticamente uma vez; se a nova tentativa também expirar, confirme que o runtime está online e tente novamente |
 | `runtime_recovery` | O daemon recuperou uma execução interrompida após reiniciar | Tente novamente diretamente |
 | `environment_prepare_failed` | O daemon não conseguiu preparar o ambiente de execução para esta rodada — seu diretório de trabalho ou a configuração local do runtime gravada nele | Leia o erro bruto para identificar qual etapa falhou e verifique a máquina: espaço em disco, permissões, diretório ainda em uso ou configuração local da ferramenta de código com IA |
 | `local_directory_missing` | A pasta local vinculada ao projeto não existe mais no computador que executa o agente — foi excluída ou movida depois de vinculada | Restaure a pasta no mesmo caminho e tente novamente. Para usar um novo local, remova a pasta antiga em **Recursos** (menu **⋯** → **Remover**) e vincule a nova pelo Desktop naquele computador — navegadores não conseguem selecionar pastas; consulte [Recursos do projeto](/project-resources) |

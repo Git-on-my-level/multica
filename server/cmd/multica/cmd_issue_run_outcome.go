@@ -61,6 +61,7 @@ func blockedRunReason(code string) string {
 		"runtime_access_denied":   "the assignee's owner cannot use its runtime",
 		"invocation_not_allowed":  "you may not invoke the assignee",
 		"attribution_blocked":     "no responsible person could be resolved for the run",
+		"no_progress_run_cap":     "the issue is blocked and its last runs made no progress; a person's comment or rerun, or a status change, resumes runs",
 		"project_access_blocked":  "the run's people cannot access the issue's project",
 	}[code]
 	if text == "" {

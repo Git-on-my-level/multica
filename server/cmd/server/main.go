@@ -825,6 +825,7 @@ func main() {
 	// member_delegation_day exists only for self-host telemetry; DO_NOT_TRACK
 	// stops writing it as well as sending the snapshot.
 	h.TaskService.RecordMemberActivity = telemetryConfig.Enabled
+	h.TaskService.BlockedRunCap = blockedRunCapFromEnv(os.Getenv("MULTICA_BLOCKED_RUN_CAP"))
 	h.InboxTrimmer = inboxTrimmer
 	// A nil *pgxpool.Pool must reach the selector as an untyped nil, which is
 	// how it knows no replica is configured.

@@ -188,7 +188,7 @@ func (s *TaskService) recoverChildAttentionParent(ctx context.Context, parentID 
 	// inside the outer transaction `q` instead of opening a competing tx that
 	// deadlocks on the uncommitted comment and locked parent/agent rows.
 	writer := NewTaskService(q, nil, nil, events.New())
-	writer.FeatureFlags, writer.Composio = s.FeatureFlags, s.Composio
+	writer.FeatureFlags, writer.Composio, writer.BlockedRunCap = s.FeatureFlags, s.Composio, s.BlockedRunCap
 	var task db.AgentTaskQueue
 	if squadID.Valid {
 		task, err = writer.EnqueueTaskForSquadLeader(ctx, parent, agentID, squadID, comment.ID, OriginDerived)

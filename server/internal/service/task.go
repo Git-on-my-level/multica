@@ -46,6 +46,9 @@ type TaskService struct {
 	// only feeds self-host telemetry. Off unless the server enables telemetry
 	// at startup, so DO_NOT_TRACK stops collection, not just delivery.
 	RecordMemberActivity bool
+	// BlockedRunCap is the no-progress run cap (blocked_run_cap_fork.go). Zero
+	// turns it off.
+	BlockedRunCap int32
 
 	Queries   *db.Queries
 	TxStarter TxStarter
@@ -407,7 +410,7 @@ func NewTaskService(q *db.Queries, tx TxStarter, hub *realtime.Hub, bus *events.
 	if len(wakeups) > 0 {
 		wakeup = wakeups[0]
 	}
-	return &TaskService{Queries: q, TxStarter: tx, Hub: hub, Bus: bus, Wakeup: wakeup}
+	return &TaskService{Queries: q, TxStarter: tx, Hub: hub, Bus: bus, Wakeup: wakeup, BlockedRunCap: DefaultBlockedRunCap}
 }
 
 var trivialDoneMarkers = []string{
@@ -1573,6 +1576,9 @@ func (s *TaskService) enqueueIssueTaskWithCommentPlan(ctx context.Context, issue
 	if err := s.guardRunProjectAccess(ctx, issue, agent, attr.UserID, attr.AccountableUserID); err != nil {
 		return db.AgentTaskQueue{}, err
 	}
+	if err := s.guardBlockedRunCap(ctx, s.Queries, issue.ID, humanStartsRun(attr, actor, rerunOfTaskID)); err != nil {
+		return db.AgentTaskQueue{}, err
+	}
 	var headSha pgtype.Text
 	if acceptedComment != nil {
 		headSha, err = commentDeliveryReviewHead(ctx, s.Queries, issue.ID)
@@ -1612,6 +1618,7 @@ func (s *TaskService) enqueueIssueTaskWithCommentPlan(ctx context.Context, issue
 		RuleVersionID:        attr.RuleVersionID,
 		RerunOfTaskID:        rerunOfTaskID,
 		FreshRerun:           pgtype.Bool{Bool: freshRerun, Valid: true},
+		HumanStarted:         pgtype.Bool{Bool: actor.UserID.Valid, Valid: true},
 		RuntimeMcpOverlay:    runtimeMCPOverlay.Overlay,
 		RuntimeConnectedApps: runtimeMCPOverlay.ConnectedApps,
 		OriginatorSource:     attrSource,
@@ -1828,6 +1835,9 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, iss
 	if err := s.guardRunProjectAccess(ctx, issue, agent, attr.UserID, attr.AccountableUserID); err != nil {
 		return db.AgentTaskQueue{}, err
 	}
+	if err := s.guardBlockedRunCap(ctx, s.Queries, issue.ID, humanStartsRun(attr, actor, rerunOfTaskID)); err != nil {
+		return db.AgentTaskQueue{}, err
+	}
 	var headSha pgtype.Text
 	if acceptedComment != nil {
 		headSha, err = commentDeliveryReviewHead(ctx, s.Queries, issue.ID)
@@ -1869,6 +1879,7 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, iss
 		RuleVersionID:        attr.RuleVersionID,
 		RerunOfTaskID:        rerunOfTaskID,
 		FreshRerun:           pgtype.Bool{Bool: freshRerun, Valid: true},
+		HumanStarted:         pgtype.Bool{Bool: actor.UserID.Valid, Valid: true},
 		RuntimeMcpOverlay:    runtimeMCPOverlay.Overlay,
 		RuntimeConnectedApps: runtimeMCPOverlay.ConnectedApps,
 		OriginatorSource:     attrSource,
@@ -6763,7 +6774,12 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 		// 'running' — so both a Triage issue and an unreadable status skip the
 		// retry instead of returning, exactly as the ErrNoRows case below does.
 		if createRetry {
-			if gerr := guardAutoRetry(ctx, qtx, t); gerr != nil {
+			gerr := guardAutoRetry(ctx, qtx, t)
+			if gerr == nil && launcherClaim == nil {
+				// A launcher handoff moves a run that never started.
+				gerr = s.guardBlockedRunCap(ctx, qtx, t.IssueID, false)
+			}
+			if gerr != nil {
 				slog.Info("fail task auto-retry skipped: issue does not run",
 					"task_id", util.UUIDToString(taskID),
 					"issue_id", util.UUIDToString(t.IssueID),
@@ -7108,6 +7124,7 @@ func hermesGatewayRetryDelay() time.Duration {
 var retryableReasons = map[string]bool{
 	string(taskfailure.ReasonAgentProviderCapacityOrRateLimit): true,
 	string(taskfailure.ReasonRuntimeOffline):                   true,
+	string(taskfailure.ReasonQueuedExpired):                    true,
 	string(taskfailure.ReasonRuntimeRecovery):                  true,
 	string(taskfailure.ReasonTimeout):                          true,
 	"codex_semantic_inactivity":                                true,
@@ -7294,6 +7311,17 @@ func IsProjectKickoffTask(t db.AgentTaskQueue) bool {
 }
 
 func retryEligible(failureReason string, t db.AgentTaskQueue) bool {
+	if t.AutoRetryReason.String == taskfailure.ReasonQueuedExpired.String() {
+		// A task that expired in the queue gets one automatic retry, however
+		// that retry ends. The marker is on the row, so a restart or a raised
+		// attempt ceiling for another failure cannot grant a second one.
+		return false
+	}
+	if failureReason == taskfailure.ReasonQueuedExpired.String() && (t.Attempt >= 2 || t.StartedAt.Valid) {
+		// An automatic retry of any other failure already used the chain's
+		// only extra attempt.
+		return false
+	}
 	if required, _ := SameSessionRetry(t); required {
 		return false
 	}
@@ -7539,7 +7567,18 @@ func (s *TaskService) MaybeRetryFailedTask(ctx context.Context, parent db.AgentT
 		}
 		return nil, err
 	}
-	if reason == taskfailure.ReasonRuntimeOffline.String() || reason == taskfailure.ReasonRuntimeRecovery.String() || requireSameSession {
+	if err := s.guardBlockedRunCap(ctx, qtx, parent.IssueID, false); err != nil {
+		if errors.Is(err, ErrBlockedRunCap) {
+			slog.Info("task auto-retry skipped: issue reached its no-progress run cap",
+				"parent_task_id", util.UUIDToString(parent.ID),
+				"issue_id", util.UUIDToString(parent.IssueID),
+				"error", err)
+			return nil, nil
+		}
+		return nil, err
+	}
+	if reason == taskfailure.ReasonRuntimeOffline.String() || reason == taskfailure.ReasonRuntimeRecovery.String() ||
+		reason == taskfailure.ReasonQueuedExpired.String() || requireSameSession {
 		// Deferred and chat retries do not occupy the queued-task unique slot. Serialize
 		// by parent without reversing the workspace-to-task teardown lock order.
 		if err := qtx.LockRuntimeRetryParent(ctx, parent.ID); err != nil {
@@ -7862,6 +7901,12 @@ func (s *TaskService) RerunIssue(ctx context.Context, issueID pgtype.UUID, sourc
 		if !canInvoke(targetAgent) {
 			return nil, ErrRerunInvokeNotAllowed
 		}
+	}
+
+	// An agent's rerun is automatic work. Refuse it here, before the pending slot
+	// is cleared below, or the issue would lose a queued run and get none.
+	if err := s.guardBlockedRunCap(ctx, s.Queries, issueID, actorUserID.Valid); err != nil {
+		return nil, err
 	}
 
 	// Clear only the tasks that have not begun executing. Those are the rows the
@@ -9081,6 +9126,13 @@ func (s *TaskService) dispatchDelegatedFailureRecovery(ctx context.Context, targ
 		// The signal stays pending, so a later sweep recovers once access is back.
 		if err := s.guardRunProjectAccess(ctx, target.issue, target.agent, originator, accountable); err != nil {
 			if errors.Is(err, ErrProjectAccessDenied) {
+				return delegatedFailureRecoveryCovered, nil
+			}
+			return delegatedFailureRecoveryCovered, err
+		}
+		// Likewise pending until the issue makes progress or a person steps in.
+		if err := s.guardBlockedRunCap(ctx, s.Queries, target.issue.ID, false); err != nil {
+			if errors.Is(err, ErrBlockedRunCap) {
 				return delegatedFailureRecoveryCovered, nil
 			}
 			return delegatedFailureRecoveryCovered, err

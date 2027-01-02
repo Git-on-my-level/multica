@@ -402,6 +402,8 @@ export interface AgentTask {
   doc_thread_id?: string;
   /** Set when this task was created as an auto-retry of a parent task. */
   parent_task_id?: string;
+  /** failure_reason of the run this automatic retry answers, e.g. "queued_expired". */
+  auto_retry_reason?: string;
   /** 1-based attempt counter; >1 means this is a retry. */
   attempt?: number;
   /** Set when an issue comment triggered this task (@mention or assignee comment). */

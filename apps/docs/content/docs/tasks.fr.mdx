@@ -94,6 +94,8 @@ Lorsqu'un agent active **Restreindre les détails des outils** (dans **Paramètr
 
 Les défaillances transitoires — un runtime brièvement hors ligne, un redémarrage du daemon, un délai d'exécution dépassé ou une interruption réseau dans l'outil de codage IA — peuvent déclencher une relance automatique. Par défaut, une exécution ordinaire est tentée au plus deux fois ; les interruptions réseau de l'outil ont droit à trois tentatives au maximum.
 
+Une exécution qui expire en file d'attente (`queued_expired`) est relancée automatiquement une seule fois, avec un nouveau délai de grâce de reconnexion complet. Quelle que soit l'issue de cette relance, il n'y en a pas d'autre.
+
 Les erreurs renvoyées par l'agent lui-même ne sont généralement pas relancées automatiquement. Identifiants expirés, quota épuisé, mauvaise configuration ou modèle incapable de traiter la requête : il faut d'abord corriger la cause, puis relancer manuellement.
 
 Le mode **Exécution seule** d'une automatisation ne relance pas automatiquement, pour éviter tout chevauchement avec la prochaine exécution planifiée. Le mode **Créer une tâche** produit des exécutions de tâche ordinaires, donc les défaillances d'infrastructure sont toujours relancées selon les règles ci-dessus. Les deux modes affichent leur résultat final dans l'historique des exécutions de l'automatisation.
@@ -103,6 +105,12 @@ Si une récupération automatique dans la même session ne trouve pas le magasin
 Un refus de sécurité définitif de Codex suspend également l'automatisation concernée. Examinez et modifiez sa consigne de travail avant de la reprendre explicitement.
 
 Lorsqu'une tâche n'a aucune autre exécution active et aucune nouvelle relance en attente, un échec fait repasser une tâche `in_progress` à `todo`.
+
+### Tâches bloquées sans progrès [#no-progress-cap]
+
+Tant qu'une tâche reste `blocked`, Multica compte les exécutions lancées sans progrès. Après 5 d'affilée, les commentaires d'agents, les réveils et les relances automatiques n'y lancent plus d'exécution. Les réveils conservent leurs entrées et réessaient plus tard ; les demandes refusées renvoient `no_progress_run_cap`.
+
+Le compte repart de zéro lorsque le statut de la tâche change, qu'un bloqueur est ajouté ou se termine, qu'une pull request est liée ou qu'une pull request liée reçoit de nouveaux commits, ou qu'un membre commente ou lance une exécution. Les membres peuvent toujours lancer une exécution : par un commentaire, une assignation, une relance ou **Réveiller maintenant**. Les serveurs auto-hébergés règlent la limite avec [`MULTICA_BLOCKED_RUN_CAP`](/environment-variables).
 
 ## Référence des motifs d'échec
 
@@ -114,7 +122,7 @@ Les motifs d'échec affichés dans le journal d'exécution et dans les [Statisti
 | Motif | Signification | Que faire |
 | --- | --- | --- |
 | `runtime_offline` | Le runtime est passé hors ligne pendant l'exécution | Rétablissez le runtime et relancez ; voir [Daemon et runtimes](/daemon-runtimes) |
-| `queued_expired` | Le runtime a cessé d'envoyer des signaux de vie pendant plus longtemps que le délai de grâce de reconnexion, et l'exécution était aussi en file d'attente depuis aussi longtemps | Vérifiez que le runtime est en ligne, puis relancez |
+| `queued_expired` | Le runtime a cessé d'envoyer des signaux de vie pendant plus longtemps que le délai de grâce de reconnexion, et l'exécution était aussi en file d'attente depuis aussi longtemps | Relancée automatiquement une fois ; si la relance expire aussi, vérifiez que le runtime est en ligne, puis relancez |
 | `runtime_recovery` | Le daemon a récupéré une exécution interrompue après son redémarrage | Relancez directement |
 | `environment_prepare_failed` | Le daemon n'a pas pu préparer l'environnement d'exécution — son répertoire de travail, ou la configuration locale du runtime qui y est écrite | Lisez l'erreur brute pour savoir quelle étape a échoué, puis vérifiez cette machine : espace disque, permissions, répertoire encore utilisé, ou configuration locale de l'outil de codage IA |
 | `local_directory_missing` | Le dossier local lié au projet n'existe plus sur l'ordinateur qui exécute l'agent — il a été supprimé ou déplacé après avoir été lié | Restaurez le dossier au même chemin, puis réessayez. Pour utiliser un nouvel emplacement, retirez l'ancien dossier dans **Ressources** (menu **⋯** de sa ligne → **Retirer**) et liez le nouveau depuis l'application de bureau sur cet ordinateur — les navigateurs ne peuvent pas sélectionner de dossiers ; voir [Ressources du projet](/project-resources) |
