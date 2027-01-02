@@ -779,6 +779,9 @@ func (h *Handler) CreatePluginComment(w http.ResponseWriter, r *http.Request) {
 	scannedPlugin, commentSaved := h.scanCommentWrite(r.Context(), caller.WorkspaceID, CommentWrite{
 		Content:  content,
 		MaxRunes: fieldlimit.CommentContentMaxChars,
+		// An installation writes unattended, as an agent does; a person's own
+		// text stays as they wrote it.
+		AgentWritten: authorType == "plugin",
 	}, false)
 	createdComment, err := h.Queries.CreateComment(r.Context(), db.CreateCommentParams{
 		ID:          dbid.NewV7(),

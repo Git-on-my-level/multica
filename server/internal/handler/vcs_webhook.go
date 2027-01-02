@@ -140,6 +140,24 @@ func (h *Handler) HandleVCSWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Forgejo and Gitea sign only the body, so a captured request could be
+	// replayed.
+	// GitLab sends its shared token in the clear instead: whoever captured one
+	// can write any body, which this check could not stop.
+	if provider.Kind() != vcs.KindGitLab {
+		fresh, err := h.claimSignedWebhookBody(r.Context(), signedBodySourceVCS, uuidToString(conn.ID), body)
+		if err != nil {
+			slog.Error("vcs: record webhook body failed", "err", err)
+			writeError(w, http.StatusServiceUnavailable, "webhook temporarily unavailable")
+			return
+		}
+		if !fresh {
+			slog.Info("vcs: ignored a repeated webhook body", "provider", conn.Provider, "connection_id", uuidToString(conn.ID))
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+	}
+
 	systemHook := conn.Provider == string(vcs.KindGitLab) && r.Header.Get("X-Gitlab-Event") == "System Hook"
 	switch provider.EventKind(r.Header, body) {
 	case vcs.EventPullRequest:

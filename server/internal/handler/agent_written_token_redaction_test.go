@@ -247,3 +247,66 @@ func TestCancelAckRedactsMulticaTokenInError(t *testing.T) {
 		t.Fatalf("cancel ack: status=%s reason=%s error=%q", task.Status, task.FailureReason.String, task.Error.String)
 	}
 }
+
+// syntheticWebhookToken has the shape of an autopilot webhook token.
+func syntheticWebhookToken() string { return "awt_" + strings.Repeat("aB3_-xYz9Q", 4) + "abc" }
+
+func agentCommentAuthor(t *testing.T, label string) (issueID string, asAgent func(*http.Request) *http.Request) {
+	t.Helper()
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	taskID := seedBatchTask(t, label)
+	task, err := testHandler.Queries.GetAgentTask(t.Context(), util.MustParseUUID(taskID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uuidToString(task.IssueID), func(r *http.Request) *http.Request {
+		r.Header.Set("X-Agent-ID", uuidToString(task.AgentID))
+		r.Header.Set("X-Task-ID", taskID)
+		return r
+	}
+}
+
+func storedCommentContent(t *testing.T, id string) string {
+	t.Helper()
+	var content string
+	dbfx.QueryRow(t, `SELECT content FROM comment WHERE id = $1`, id).Scan(&content)
+	return content
+}
+
+func TestCreateComment_AgentAuthorRedactsSecrets(t *testing.T) {
+	issueID, asAgent := agentCommentAuthor(t, "create-comment-secrets")
+	raw := "key ASIA" + "IOSFODNN7EXAMPLE hook " + syntheticWebhookToken()
+	post := func(req func(*http.Request) *http.Request) CommentResponse {
+		var created CommentResponse
+		testutil.Call(t, testHandler.CreateComment, req(withURLParam(newRequest(http.MethodPost, "/api/issues/"+issueID+"/comments",
+			map[string]any{"content": raw}), "id", issueID))).Want(http.StatusCreated).JSON(&created)
+		return created
+	}
+	if got, want := storedCommentContent(t, post(asAgent).ID), "key [REDACTED AWS KEY] hook "+redactedTokenMarker; got != want {
+		t.Errorf("agent comment stored %q, want %q", got, want)
+	}
+	if got := storedCommentContent(t, post(func(r *http.Request) *http.Request { return r }).ID); got != raw {
+		t.Errorf("member comment stored %q, want it unchanged", got)
+	}
+}
+
+func TestUpdateComment_AgentAuthorRedactsSecrets(t *testing.T) {
+	issueID, asAgent := agentCommentAuthor(t, "update-comment-secrets")
+	raw := "hook " + syntheticWebhookToken()
+	edit := func(req func(*http.Request) *http.Request) string {
+		var created CommentResponse
+		testutil.Call(t, testHandler.CreateComment, req(withURLParam(newRequest(http.MethodPost, "/api/issues/"+issueID+"/comments",
+			map[string]any{"content": "first"}), "id", issueID))).Want(http.StatusCreated).JSON(&created)
+		testutil.Call(t, testHandler.UpdateComment, req(withURLParam(newRequest(http.MethodPatch, "/api/comments/"+created.ID,
+			map[string]any{"content": raw}), "commentId", created.ID))).Want(http.StatusOK)
+		return storedCommentContent(t, created.ID)
+	}
+	if got, want := edit(asAgent), "hook "+redactedTokenMarker; got != want {
+		t.Errorf("agent edit stored %q, want %q", got, want)
+	}
+	if got := edit(func(r *http.Request) *http.Request { return r }); got != raw {
+		t.Errorf("member edit stored %q, want it unchanged", got)
+	}
+}

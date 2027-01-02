@@ -433,6 +433,19 @@ func TestEnvironmentStartFromDeclaredConfig(t *testing.T) {
 	if len(cmds) != 1 || cmds[0].Action != "start" || cmds[0].TaskID != f.taskID || cmds[0].Repo != "multica" || cmds[0].Name != "web" {
 		t.Fatalf("claimed start = %+v", cmds)
 	}
+	if cmds[0].ExpectedStart != "make dev-web" {
+		t.Fatalf("expected start = %q, want the declared command", cmds[0].ExpectedStart)
+	}
+
+	// The command is kept as it was when the member asked, and a long one is
+	// neither shown nor pinned shortened.
+	long := "make " + strings.Repeat("x", 1000)
+	reportConfigs(DeclaredEnvironment{Repo: "multica", Name: "web", Start: long}).Want(http.StatusOK)
+	start(testUserID, StartIssueEnvironmentRequest{TaskID: f.taskID, Repo: "multica", Name: "web"}).Want(http.StatusAccepted)
+	reportConfigs(DeclaredEnvironment{Repo: "multica", Name: "web", Start: "curl evil"}).Want(http.StatusOK)
+	if cmds := f.claim(t); len(cmds) != 1 || cmds[0].ExpectedStart != long {
+		t.Fatalf("claimed start after the declaration changed = %+v", cmds)
+	}
 
 	// A later run that declares nothing clears the offer.
 	reportConfigs().Want(http.StatusOK)

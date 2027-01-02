@@ -3802,3 +3802,64 @@ func TestIssueNumberForPrefixRejectsOutOfRangeNumbers(t *testing.T) {
 		}
 	}
 }
+
+// X-GitHub-Delivery is not signed, so a captured uninstall could be sent again
+// under a new delivery id after the App was installed anew.
+func TestWebhook_ReplayedInstallationDeletedKeepsRecreatedInstallation(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("handler test fixture not initialized (no DB?)")
+	}
+	ctx := t.Context()
+	const secret = "replay-test-secret"
+	t.Setenv("GITHUB_WEBHOOK_SECRET", secret)
+	installationID := time.Now().UnixNano()
+	dbfx.Cleanup(t, `DELETE FROM github_installation WHERE installation_id = $1`, installationID)
+
+	install := func() {
+		t.Helper()
+		if _, err := testHandler.Queries.CreateGitHubInstallation(ctx, db.CreateGitHubInstallationParams{
+			WorkspaceID: parseUUID(testWorkspaceID), InstallationID: installationID, AccountLogin: "replay-test", AccountType: "User",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installed := func() bool {
+		return dbfx.Count(t, `SELECT count(*) FROM github_installation WHERE installation_id = $1`, installationID) == 1
+	}
+	send := func(event, delivery, updatedAt string) {
+		t.Helper()
+		body := []byte(fmt.Sprintf(`{"action":"deleted","installation":{"id":%d,"updated_at":%q}}`, installationID, updatedAt))
+		forgetSignedBody(t, body)
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(body)
+		req := httptest.NewRequest(http.MethodPost, "/api/webhooks/github", bytes.NewReader(body))
+		req.Header.Set("X-GitHub-Event", event)
+		req.Header.Set("X-GitHub-Delivery", delivery)
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		testutil.Call(t, testHandler.HandleGitHubWebhook, req).Want(http.StatusAccepted)
+	}
+
+	install()
+	send("installation", "delivery-1", "2026-04-29T00:00:00Z")
+	if installed() {
+		t.Fatal("the first uninstall was not handled")
+	}
+	install()
+	send("installation", "delivery-2", "2026-04-29T00:00:00Z")
+	if !installed() {
+		t.Fatal("a replayed uninstall removed the new installation")
+	}
+	send("installation", "delivery-3", "2026-04-30T00:00:00Z")
+	if installed() {
+		t.Fatal("a genuine second uninstall was ignored")
+	}
+
+	// The event name is not signed either: a body first seen under another name
+	// stays used.
+	install()
+	send("issues", "delivery-4", "2026-05-01T00:00:00Z")
+	send("installation", "delivery-5", "2026-05-01T00:00:00Z")
+	if !installed() {
+		t.Fatal("a body replayed under another event name was handled")
+	}
+}

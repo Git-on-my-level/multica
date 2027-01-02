@@ -169,8 +169,11 @@ func (s *environmentService) startDeclared(cmd EnvironmentCommand) (localenv.Env
 	}
 	for _, d := range localenv.DiscoverDeclared(filepath.Join(task.RootDir, "workdir")) {
 		if d.Repo == cmd.Repo && d.Name == cmd.Name {
+			if cmd.ExpectedStart != "" && d.Start != cmd.ExpectedStart {
+				return localenv.Environment{}, localenv.ErrStartChanged
+			}
 			path := s.manager.LastPath(task.IssueID, task.WorkspaceID, d.Name)
-			return s.manager.Start(task, d.RepoRoot, d.Name, path)
+			return s.manager.StartPinned(task, d.RepoRoot, d.Name, path, cmd.ExpectedStart)
 		}
 	}
 	return localenv.Environment{}, errors.New("the latest code on this machine no longer declares this environment")

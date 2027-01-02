@@ -976,3 +976,53 @@ func TestVCSWebhook_MalformedTolerated(t *testing.T) {
 		t.Errorf("expected no PR rows, got %d", count)
 	}
 }
+
+func TestVCSWebhook_ReplayedForgejoBodyWritesOnce(t *testing.T) {
+	for _, provider := range []string{"forgejo", "gitea"} {
+		t.Run(provider, func(t *testing.T) {
+			ctx := t.Context()
+			box := withVCSBox(t)
+			connID := seedVCSConnection(t, ctx, box, provider, "https://replay.test")
+			t.Cleanup(func() { cleanupVCS(context.Background(), "") })
+			dbfx.Cleanup(t, `DELETE FROM webhook_signed_body WHERE source = 'vcs' AND scope_id = $1`, connID)
+
+			send := func(title, state string) {
+				t.Helper()
+				raw, _ := json.Marshal(map[string]any{
+					"action": "edited",
+					"pull_request": map[string]any{
+						"number": 9, "html_url": "https://replay.test/acme/widget/pulls/9", "title": title, "state": state,
+						"created_at": "2026-04-28T00:00:00Z", "updated_at": "2026-04-29T00:00:00Z",
+						"head": map[string]any{"ref": "fix/replay", "sha": "abc"}, "user": map[string]any{"username": "octo"},
+					},
+					"repository": map[string]any{"name": "widget", "owner": map[string]any{"username": "acme"}},
+				})
+				testutil.Call(t, testHandler.HandleVCSWebhook, vcsWebhookReq(connID, map[string]string{
+					"X-Gitea-Event": "pull_request", "X-Gitea-Signature": giteaSig(raw),
+				}, raw)).Want(http.StatusAccepted)
+			}
+			wantTitle := func(want string) {
+				t.Helper()
+				var got string
+				dbfx.QueryRow(t, `SELECT title FROM vcs_pull_request WHERE connection_id = $1`, connID).Scan(&got)
+				if got != want {
+					t.Fatalf("title = %q, want %q", got, want)
+				}
+			}
+			send("first", "open")
+			wantTitle("first")
+			send("second", "open")
+			wantTitle("second")
+			send("first", "open")
+			wantTitle("second")
+
+			// The claims go with the connection they belong to.
+			if err := testHandler.Queries.DeleteVCSConnection(ctx, db.DeleteVCSConnectionParams{ID: parseUUID(connID), WorkspaceID: parseUUID(testWorkspaceID)}); err != nil {
+				t.Fatal(err)
+			}
+			if n := dbfx.Count(t, `SELECT count(*) FROM webhook_signed_body WHERE source = 'vcs' AND scope_id = $1`, connID); n != 0 {
+				t.Fatalf("%d claims outlived the connection", n)
+			}
+		})
+	}
+}

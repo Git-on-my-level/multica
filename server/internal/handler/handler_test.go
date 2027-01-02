@@ -94,6 +94,13 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 
+	// Webhook tests send fixed bodies, which a reused database would still
+	// remember from the previous run and ignore.
+	if _, err := pool.Exec(ctx, `DELETE FROM webhook_signed_body`); err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to reset webhook bodies: %v\n", err)
+		os.Exit(1)
+	}
+
 	queries := db.New(pool)
 	hub := realtime.NewHub()
 	go hub.Run()

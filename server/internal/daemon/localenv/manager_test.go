@@ -3,7 +3,9 @@
 package localenv
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -534,5 +536,72 @@ func TestRestartKeepsItsCheckoutReserved(t *testing.T) {
 	})
 	if err != nil || restarted.Key == env.Key {
 		t.Fatalf("Restart = %+v, %v", restarted, err)
+	}
+}
+
+func TestStartPinnedRefusesAChangedCommand(t *testing.T) {
+	m, task := newTestManager(t)
+	if _, err := m.StartPinned(task, task.RootDir, "web", "", "make something-else"); !errors.Is(err, ErrStartChanged) {
+		t.Fatalf("StartPinned with another command = %v, want ErrStartChanged", err)
+	}
+	if envs := m.Snapshot(); len(envs) != 0 {
+		t.Fatalf("a refused start left %+v", envs)
+	}
+	if _, err := m.StartPinned(task, task.RootDir, "web", "", helperCommand("serve")); err != nil {
+		t.Fatalf("StartPinned with the declared command: %v", err)
+	}
+}
+
+func TestRestartRefusesAChangedStartCommand(t *testing.T) {
+	m, task := newTestManager(t)
+	env, err := m.Start(task, task.RootDir, "web", os.Getenv("PATH"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReady(t, m, env.Key)
+	id, _ := IDFromKey(env.Key)
+	resolve := func(string) (Task, bool) { return task, true }
+
+	marker := filepath.Join(t.TempDir(), "ran")
+	writeConfig(t, task.RootDir, fmt.Sprintf("[environments.web]\nstart = \"touch '%s'; %s\"\n", marker, helperCommand("serve")))
+	if _, err := m.Restart(id, resolve); !errors.Is(err, ErrStartChanged) {
+		t.Fatalf("Restart with a changed command = %v, want ErrStartChanged", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the changed command ran")
+	}
+	if envs := m.Snapshot(); len(envs) != 1 || envs[0].State != StateRunning {
+		t.Fatalf("a refused restart must leave the environment running: %+v", envs)
+	}
+
+	// A record from a version that did not keep the command restarts as before.
+	m.mu.Lock()
+	m.envs[id].rec.Start = ""
+	m.mu.Unlock()
+	restarted, err := m.Restart(id, resolve)
+	if err != nil || restarted.Key == env.Key {
+		t.Fatalf("Restart of an older record = %+v, %v", restarted, err)
+	}
+	waitReady(t, m, restarted.Key)
+}
+
+func TestStopCommandOutputIsRedactedInTheLog(t *testing.T) {
+	m, task := newTestManager(t)
+	var logs bytes.Buffer
+	m.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	writeConfig(t, task.RootDir, fmt.Sprintf("[environments.web]\nstart = \"%s\"\nstop = \"echo cannot reach postgres://demo:%s@db.invalid/app; exit 1\"\n",
+		helperCommand("serve"), crashSecret))
+	env, err := m.Start(task, task.RootDir, "web", os.Getenv("PATH"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReady(t, m, env.Key)
+	if _, err := m.Stop(task, "web"); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if got := logs.String(); strings.Contains(got, crashSecret) || !strings.Contains(got, "[REDACTED") {
+		t.Fatalf("stop output in the log: %s", got)
 	}
 }

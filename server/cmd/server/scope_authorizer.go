@@ -6,6 +6,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/realtime"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -15,6 +16,7 @@ import (
 // authorizer. Declared as an interface so the authorizer can be unit tested
 // with an in-memory fake (no DB required).
 type scopeAuthQuerier interface {
+	projectaccess.Querier
 	GetAgentTask(ctx context.Context, id pgtype.UUID) (db.AgentTaskQueue, error)
 	GetIssue(ctx context.Context, id pgtype.UUID) (db.Issue, error)
 	GetChatSession(ctx context.Context, id pgtype.UUID) (db.ChatSession, error)
@@ -62,13 +64,26 @@ func (a *dbScopeAuthorizer) AuthorizeScope(ctx context.Context, userID, workspac
 		if err != nil {
 			return scopeLookupErr(err)
 		}
-		// Issue tasks: visible to any workspace member.
+		// Issue tasks: visible to whoever may see the issue, which is every
+		// workspace member unless its project is private (MUL-8472). A guest is
+		// bounded by its projects, as on the HTTP routes.
 		if task.IssueID.Valid {
 			issue, err := a.q.GetIssue(ctx, task.IssueID)
 			if err != nil {
 				return scopeLookupErr(err)
 			}
-			return issue.WorkspaceID == wsUUID, nil
+			if issue.WorkspaceID != wsUUID {
+				return false, nil
+			}
+			uidUUID, err := util.ParseUUID(userID)
+			if err != nil {
+				return false, nil
+			}
+			hidden, err := projectaccess.ForPrincipals(ctx, a.q, wsUUID, uidUUID)
+			if err != nil {
+				return false, err
+			}
+			return hidden.CanSeeProject(issue.ProjectID), nil
 		}
 		// Chat tasks: only the chat session's creator may subscribe, mirroring
 		// the HTTP layer's creator-only access on chat resources.

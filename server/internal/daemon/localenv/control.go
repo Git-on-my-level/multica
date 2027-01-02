@@ -80,11 +80,20 @@ func (m *Manager) StopID(id string) (Environment, error) {
 // Restart stops the environment if it is still live and starts it again from
 // the same repository, with the same name and PATH. resolve maps the
 // repository to the task that now owns its directory; the restarted
-// environment is reported under that task.
+// environment is reported under that task. It refuses, leaving the environment
+// as it is, when the repository now declares another start command.
 func (m *Manager) Restart(id string, resolve func(dir string) (Task, bool)) (Environment, error) {
 	rec, e, err := m.lookup(id)
 	if err != nil {
 		return Environment{}, err
+	}
+	if rec.Start != "" {
+		// Checked before the stop; StartPinned checks again on the read it runs.
+		// A missing or broken file is reported after the stop, as before.
+		cfg, err := FindConfig(rec.RepoRoot, rec.RepoRoot)
+		if def, ok := cfg.Environments[rec.Name]; err == nil && ok && def.Start != rec.Start {
+			return Environment{}, ErrStartChanged
+		}
 	}
 	if e != nil {
 		m.setRestarting(e, true)
@@ -101,7 +110,7 @@ func (m *Manager) Restart(id string, resolve func(dir string) (Task, bool)) (Env
 	if task.IssueID != rec.IssueID || task.WorkspaceID != rec.WorkspaceID {
 		return Environment{}, errors.New("the environment's directory now belongs to another issue")
 	}
-	return m.Start(task, rec.RepoRoot, rec.Name, rec.Path)
+	return m.StartPinned(task, rec.RepoRoot, rec.Name, rec.Path, rec.Start)
 }
 
 func (m *Manager) setRestarting(e *entry, restarting bool) {

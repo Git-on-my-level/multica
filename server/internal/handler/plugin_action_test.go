@@ -437,3 +437,31 @@ func createIssueInForeignWorkspace(t *testing.T) string {
 	})
 	return issueID
 }
+
+func TestCreatePluginComment_RedactsPluginAuthor(t *testing.T) {
+	installationID := installPluginForAction(t, []string{"issues:read", "comments:write"})
+	token, err := testHandler.PluginService.IssueInstallToken(t.Context(), parseUUID(installationID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	issueID := createTestIssue(t, "Plugin comment redaction", "todo", "none")
+	// The installation's own credential, beside code that only looks like one.
+	code := "`token := r.Header.Get(\"X-Token\")`"
+	raw := code + " " + token
+	params := map[string]string{"issue_ref": issueID}
+	post := func(req *http.Request) (authorType, stored string) {
+		t.Helper()
+		var created publicapiv1.Comment
+		testutil.Call(t, testHandler.CreatePluginComment, req).Want(http.StatusCreated).JSON(&created)
+		return created.AuthorType, storedCommentContent(t, created.ID)
+	}
+
+	author, stored := post(pluginInstallTokenRequest(http.MethodPost, "/v1/issues/"+issueID+"/comments", token, map[string]any{"content": raw}, params))
+	if want := code + " " + redactedTokenMarker; author != "plugin" || stored != want {
+		t.Errorf("plugin comment: author=%s stored=%q, want %q", author, stored, want)
+	}
+	author, stored = post(pluginActionRequest(http.MethodPost, "/comments", installationID, map[string]any{"content": raw}, params))
+	if author != "member" || stored != raw {
+		t.Errorf("member comment through a plugin: author=%s stored=%q, want it unchanged", author, stored)
+	}
+}

@@ -95,7 +95,12 @@ func TestEnvironmentCommandsStartReadStopAndRestart(t *testing.T) {
 		t.Fatalf("declared = %+v", got)
 	}
 
-	started := ctl.run(t, s, EnvironmentCommand{ID: "c1", Action: "start", WorkspaceID: "ws", IssueID: "issue-a", TaskID: "task-a", Repo: "app", Name: "worker"})
+	changed := ctl.run(t, s, EnvironmentCommand{ID: "c0", Action: "start", WorkspaceID: "ws", IssueID: "issue-a", TaskID: "task-a", Repo: "app", Name: "worker", ExpectedStart: "make worker"})
+	if changed.OK || changed.Error != localenv.ErrStartChanged.Error() || len(s.manager.Snapshot()) != 0 {
+		t.Fatalf("start of a command the member was not shown = %+v", changed)
+	}
+
+	started := ctl.run(t, s, EnvironmentCommand{ID: "c1", Action: "start", WorkspaceID: "ws", IssueID: "issue-a", TaskID: "task-a", Repo: "app", Name: "worker", ExpectedStart: ctl.declared["task-a"][0].Start})
 	if !started.OK || !strings.HasPrefix(started.EnvironmentKey, "config:") {
 		t.Fatalf("start = %+v", started)
 	}

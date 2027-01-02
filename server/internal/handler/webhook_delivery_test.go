@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,9 @@ const testSigningSecret = "this-is-a-test-secret-32-chars-x"
 
 func setSigningSecretViaHandler(t *testing.T, apID, triggerID, secret string) {
 	t.Helper()
+	if testHandler.VCSSecretBox == nil {
+		withVCSBox(t)
+	}
 	w := httptest.NewRecorder()
 	req := newRequest("PUT", fmt.Sprintf("/api/autopilots/%s/triggers/%s/signing-secret", apID, triggerID), map[string]any{
 		"signing_secret": secret,
@@ -555,6 +559,83 @@ func TestGetDelivery_ReturnsFullPayload(t *testing.T) {
 	}
 	if v, ok := payload["answer"].(float64); !ok || v != 42 {
 		t.Fatalf("raw_body eventPayload.answer should be 42, got %#v", payload["answer"])
+	}
+}
+
+// A sender's body can carry credentials, so like the webhook token it is shown
+// only to people who may edit the autopilot.
+func TestGetDelivery_NonWriterGetsNoPayload(t *testing.T) {
+	agentID := createWebhookTestAgent(t, "DeliveryReader Agent")
+	apID := createWebhookTestAutopilot(t, agentID, "active", "run_only")
+	trig := createWebhookTriggerViaHandler(t, apID)
+	deliveryID := requireAcceptedWebhookResponse(t, postWebhook(t, *trig.WebhookToken, map[string]any{"password": "hunter2"}, nil))
+	reader := plainMember(t, "delivery-reader")
+
+	get := func() WebhookDeliveryResponse {
+		t.Helper()
+		var detail WebhookDeliveryResponse
+		testutil.Call(t, testHandler.GetAutopilotDelivery, withURLParams(
+			newRequestAs(reader, http.MethodGet, "/api/autopilots/"+apID+"/deliveries/"+deliveryID, nil),
+			"id", apID, "deliveryId", deliveryID)).Want(http.StatusOK).JSON(&detail)
+		return detail
+	}
+	if got := get(); got.ID != deliveryID || got.RawBody != nil || got.SelectedHeaders != nil || got.ResponseBody != nil {
+		t.Fatalf("non-writer got the payload: %+v", got)
+	}
+	grantAutopilotAccess(t, "", apID, reader, http.StatusCreated)
+	if got := get(); got.RawBody == nil || !strings.Contains(*got.RawBody, "hunter2") {
+		t.Fatalf("collaborator did not get the payload: %+v", got)
+	}
+}
+
+func TestSigningSecret_SealedAndLegacyPlaintextVerify(t *testing.T) {
+	withVCSBox(t)
+	agentID := createWebhookTestAgent(t, "SigSealed Agent")
+	apID := createWebhookTestAutopilot(t, agentID, "active", "run_only")
+	trig := createWebhookTriggerViaHandler(t, apID)
+	stored := func() string {
+		var s string
+		dbfx.QueryRow(t, `SELECT COALESCE(signing_secret, '') FROM autopilot_trigger WHERE id = $1`, trig.ID).Scan(&s)
+		return s
+	}
+	send := func(n int, secret string) int {
+		body := []byte(fmt.Sprintf(`{"n":%d}`, n))
+		return postWebhook(t, *trig.WebhookToken, body, map[string]string{"X-Hub-Signature-256": signBody(secret, body)}).Code
+	}
+
+	setSigningSecretViaHandler(t, apID, trig.ID, testSigningSecret)
+	if s := stored(); !strings.HasPrefix(s, "enc:") || strings.Contains(s, testSigningSecret) {
+		t.Fatalf("secret was not sealed: %q", s)
+	}
+	if code := send(1, testSigningSecret); code != http.StatusOK {
+		t.Fatalf("sealed secret: signed request = %d", code)
+	}
+	if code := send(2, "another-secret-of-enough-length"); code != http.StatusUnauthorized {
+		t.Fatalf("sealed secret: badly signed request = %d", code)
+	}
+
+	// Without the key nothing may pass as "no signature required".
+	box := testHandler.VCSSecretBox
+	testHandler.VCSSecretBox = nil
+	unsigned := postWebhook(t, *trig.WebhookToken, map[string]any{"n": 3}, nil).Code
+	set := testutil.Call(t, testHandler.SetAutopilotTriggerSigningSecret, withURLParams(
+		newRequest(http.MethodPut, "/signing-secret", map[string]any{"signing_secret": testSigningSecret}), "id", apID, "triggerId", trig.ID))
+	before := stored()
+	testHandler.VCSSecretBox = box
+	if unsigned != http.StatusInternalServerError {
+		t.Fatalf("sealed secret without a key: unsigned request = %d, want 500", unsigned)
+	}
+	set.Want(http.StatusServiceUnavailable)
+	if !strings.HasPrefix(before, "enc:") {
+		t.Fatalf("a refused write changed the secret: %q", before)
+	}
+
+	dbfx.Exec(t, `UPDATE autopilot_trigger SET signing_secret = $2 WHERE id = $1`, trig.ID, testSigningSecret)
+	if code := send(4, testSigningSecret); code != http.StatusOK {
+		t.Fatalf("legacy plaintext secret: signed request = %d", code)
+	}
+	if code := send(5, "another-secret-of-enough-length"); code != http.StatusUnauthorized {
+		t.Fatalf("legacy plaintext secret: badly signed request = %d", code)
 	}
 }
 

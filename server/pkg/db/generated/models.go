@@ -1434,6 +1434,7 @@ type IssueEnvironmentCommand struct {
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	ClaimedAt     pgtype.Timestamptz `json:"claimed_at"`
 	CompletedAt   pgtype.Timestamptz `json:"completed_at"`
+	ExpectedStart pgtype.Text        `json:"expected_start"`
 }
 
 type IssueEnvironmentConfig struct {
@@ -2864,6 +2865,13 @@ type WebhookDelivery struct {
 	DispatchAttempts       int32              `json:"dispatch_attempts"`
 	ReasonCode             pgtype.Text        `json:"reason_code"`
 	ReplayIdempotencyKey   pgtype.Text        `json:"replay_idempotency_key"`
+}
+
+type WebhookSignedBody struct {
+	Source     string             `json:"source"`
+	ScopeID    string             `json:"scope_id"`
+	BodySha256 []byte             `json:"body_sha256"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
 type WecomInstallSession struct {

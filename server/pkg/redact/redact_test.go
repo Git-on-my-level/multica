@@ -613,3 +613,50 @@ func TestIsMarkerMatchesOnlyWholeMarkers(t *testing.T) {
 		}
 	}
 }
+
+func TestTextRedactsTemporaryAWSKey(t *testing.T) {
+	t.Parallel()
+	key := "ASIA" + "IOSFODNN7EXAMPLE"
+	if got := Text("id " + key + " end"); got != "id [REDACTED AWS KEY] end" {
+		t.Fatalf("got %q", got)
+	}
+	for _, keep := range []string{"ASIAPACIFICREGIONSUMMARY2027", "ASIA" + "SHORT", "EURASIA" + "IOSFODNN7EXAMPLE"} {
+		if got := Text(keep); got != keep {
+			t.Errorf("Text(%q) = %q, want it unchanged", keep, got)
+		}
+	}
+}
+
+func TestTextRedactsMulticaBase64Tokens(t *testing.T) {
+	t.Parallel()
+	const marker = "[REDACTED_MULTICA_TOKEN]"
+	// 43 characters of the base64url alphabet, one ending in "-".
+	bodies := []string{strings.Repeat("aB3_-xYz9Q", 4) + "abc", strings.Repeat("aB3_-xYz9Q", 4) + "ab-"}
+	claims := strings.Repeat("eyJ0IjoiYWJj", 6) + "fQ"
+	for _, body := range bodies {
+		for _, token := range []string{"awt_" + body, "mpi_" + body, "mpc_" + body, "mca_" + claims + "." + body} {
+			for input, want := range map[string]string{
+				token:                        marker,
+				"see " + token + ", then":    "see " + marker + ", then",
+				"/autopilots/" + token + "?": "/autopilots/" + marker + "?",
+				`\n` + token + `"`:           `\n` + marker + `"`,
+				token + " " + token:          marker + " " + marker,
+			} {
+				if got := Text(input); got != want {
+					t.Errorf("Text(%q) = %q, want %q", input, got, want)
+				}
+				if got := Comment(input); got != want {
+					t.Errorf("Comment(%q) = %q, want %q", input, got, want)
+				}
+			}
+			if found := Find(token); len(found) != 1 || found[0].Value != token || found[0].Rule != RuleMulticaToken {
+				t.Errorf("Find(%q) = %+v", token, found)
+			}
+		}
+	}
+	for _, keep := range []string{"awt_hidden", "mpi_rank", "MPI_mpi_" + strings.Repeat("a", 12), "mca_enabled.true"} {
+		if got := Text(keep); got != keep {
+			t.Errorf("Text(%q) = %q, want it unchanged", keep, got)
+		}
+	}
+}

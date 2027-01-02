@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/multica-ai/multica/server/internal/fieldlimit"
 	"github.com/multica-ai/multica/server/internal/dispatch"
+	"github.com/multica-ai/multica/server/internal/fieldlimit"
 )
 
 // Comments the system writes on its own are cut to the comment limit, never
@@ -52,4 +52,23 @@ func TestSystemCommentsAreTruncatedToTheLimit(t *testing.T) {
 		Repair: &RuntimeRepair{Command: strings.Repeat("x", fieldlimit.CommentContentMaxChars), Shell: "bash"},
 	})
 	wantTruncated(t, stored(t, "system"))
+}
+
+func TestCreateAgentComment_RedactsWhenCallerForgot(t *testing.T) {
+	f, owner := newPrincipalFixture(t)
+	issue := f.Issue(t, "agent comment redaction")
+	agent := f.privateAgentOwnedBy(t, owner, "redaction")
+	f.Cleanup(t, "DELETE FROM comment WHERE issue_id=$1", issue)
+
+	// The cut falls inside the token, so masking after it would leave a part.
+	token := "mat_" + strings.Repeat("a1", 20)
+	content := strings.Repeat("x ", (fieldlimit.CommentContentMaxChars-40)/2) + token + strings.Repeat(" y", 200)
+	f.svc.TaskSvc.createAgentComment(t.Context(), parseTestUUID(t, issue), parseTestUUID(t, agent),
+		content, "system", pgtype.UUID{}, pgtype.UUID{})
+
+	var stored string
+	f.QueryRow(t, `SELECT content FROM comment WHERE issue_id=$1`, issue).Scan(&stored)
+	if strings.Contains(stored, "mat_") || !strings.Contains(stored, "[REDACTED") {
+		t.Fatalf("stored tail = %q", stored[len(stored)-120:])
+	}
 }

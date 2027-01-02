@@ -10274,6 +10274,9 @@ func commentEventFields(c db.Comment) map[string]any {
 // createAgentComment saves and publishes a comment on an agent's behalf. ok is
 // false when nothing was saved. It never starts an agent: see CommentTriggers.
 func (s *TaskService) createAgentComment(ctx context.Context, issueID, agentID pgtype.UUID, content, commentType string, parentID, sourceTaskID pgtype.UUID) (ok bool) {
+	// Masked here as well as by the callers, and before saveAgentComment cuts it:
+	// a cut through a credential would leave a part no rule recognizes.
+	content = redact.Text(content)
 	return s.saveAgentComment(ctx, db.CreateCommentParams{
 		ID:           dbid.NewV7(),
 		IssueID:      issueID,
