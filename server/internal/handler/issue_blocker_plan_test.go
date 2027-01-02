@@ -374,3 +374,88 @@ func TestEffectiveIssueBlockerSkipsSiblingsWithoutStage(t *testing.T) {
 		}
 	}
 }
+
+// 9046 and the list queries write out the branches of effective_issue_blocker,
+// each filtered by the issue. They must keep answering what the view answers.
+func TestInlinedBlockerReadsMatchView(t *testing.T) {
+	if testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := t.Context()
+	_, conn := blockerPlanFixture(t)
+	for _, direction := range []string{"up", "down"} {
+		sql, err := os.ReadFile("../../migrations/9046_issue_has_open_blockers_inline." + direction + ".sql")
+		if err != nil {
+			t.Fatal(err)
+		}
+		statement := strings.Replace(string(sql), "FUNCTION issue_has_open_blockers", "FUNCTION "+direction+"_has_open_blockers", 1)
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			t.Fatalf("%s: %v", direction, err)
+		}
+	}
+	// Every issue, plus one looked up in a workspace it does not belong to.
+	var blocked, differ int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FILTER (WHERE after), count(*) FILTER (WHERE before IS DISTINCT FROM after)
+		FROM (SELECT down_has_open_blockers(workspace_id, id) AS before, up_has_open_blockers(workspace_id, id) AS after FROM issue
+		      UNION ALL SELECT down_has_open_blockers(md5('ws-4')::uuid, md5('issue-3-33')::uuid), up_has_open_blockers(md5('ws-4')::uuid, md5('issue-3-33')::uuid)) r`).Scan(&blocked, &differ); err != nil {
+		t.Fatal(err)
+	}
+	if blocked == 0 || differ != 0 {
+		t.Errorf("issue_has_open_blockers: %d issues blocked, %d answers changed; want some and none", blocked, differ)
+	}
+
+	capture := &blockerListQuery{DBTX: conn}
+	q := db.New(capture)
+	var ws pgtype.UUID
+	if err := conn.QueryRow(ctx, `SELECT md5('ws-3')::uuid`).Scan(&ws); err != nil {
+		t.Fatal(err)
+	}
+	dependents := map[string]int{}
+	for n := 1; n <= 100; n++ {
+		var id pgtype.UUID
+		if err := conn.QueryRow(ctx, `SELECT md5($1)::uuid`, fmt.Sprintf("issue-3-%d", n)).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := conn.Query(ctx, `SELECT i.number || ' ' || b.via FROM effective_issue_blocker b JOIN issue i ON i.id = b.issue_id
+			WHERE b.workspace_id = $1 AND b.blocker_issue_id = $2 ORDER BY b.via, i.number`, ws, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := q.ListIssueDependents(ctx, db.ListIssueDependentsParams{WorkspaceID: ws, IssueID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := []string{}
+		for _, row := range list {
+			got = append(got, fmt.Sprintf("%d %s", row.Number, row.Via))
+			dependents[row.Via]++
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("issue %d blocks %q, the view says %q", n, got, want)
+		}
+	}
+	if dependents["manual"] == 0 || dependents["stage"] == 0 {
+		t.Errorf("fixture covers dependents %v, want both kinds", dependents)
+	}
+
+	// The shape: neither query nor the migrated function goes through the view.
+	shapes := map[string]string{"ListIssueDependents": capture.sql}
+	if _, err := q.ListIssueBlockers(ctx, db.ListIssueBlockersParams{}); err != nil {
+		t.Fatal(err)
+	}
+	shapes["ListIssueBlockers"] = capture.sql
+	var function string
+	if err := testPool.QueryRow(ctx, `SELECT pg_get_functiondef('public.issue_has_open_blockers(uuid,uuid)'::regprocedure)`).Scan(&function); err != nil {
+		t.Fatal(err)
+	}
+	shapes["issue_has_open_blockers"] = function
+	for name, sql := range shapes {
+		if _, body, _ := strings.Cut(sql, "SELECT"); strings.Contains(body, "effective_issue_blocker") {
+			t.Errorf("%s reads effective_issue_blocker instead of filtering each branch:\n%s", name, sql)
+		}
+	}
+}

@@ -13,6 +13,7 @@ import { api } from "@multica/core/api";
 import {
   chatKeys,
   isTaskMessageTaskId,
+  fetchTaskMessages,
   taskMessagesOptions,
 } from "@multica/core/chat/queries";
 import { ISSUE_REALTIME_FALLBACK_POLL_MS } from "@multica/core/issues/queries";
@@ -291,8 +292,7 @@ function LiveTranscriptDialog({
   useEffect(() => {
     if (!isTaskMessageTaskId(task.id)) return;
     let cancelled = false;
-    api
-      .listTaskMessages(task.id)
+    fetchTaskMessages(queryClient, task.id)
       .then((msgs) => {
         if (cancelled) return;
         queryClient.setQueryData<TaskMessagePayload[]>(
@@ -329,7 +329,7 @@ function LiveTranscriptDialog({
       }
       missedWhileHidden = false;
       try {
-        const msgs = await api.listTaskMessages(task.id);
+        const msgs = await fetchTaskMessages(queryClient, task.id);
         if (!cancelled) {
           queryClient.setQueryData<TaskMessagePayload[]>(
             chatKeys.taskMessages(task.id),

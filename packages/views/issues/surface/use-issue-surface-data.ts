@@ -194,7 +194,12 @@ export function useIssueSurfaceData({
   loadProjects: boolean;
 }): IssueSurfaceData {
   const ganttIssuesQuery = useQuery({
-    ...issueSurfaceGanttOptions(wsId, projectId ?? "", queryPlan),
+    ...issueSurfaceGanttOptions(
+      wsId,
+      projectId ?? "",
+      queryPlan,
+      Object.values(propertyFilters).some((values) => values.length > 0),
+    ),
     enabled: usesGantt,
   });
   const projectsQuery = useQuery({

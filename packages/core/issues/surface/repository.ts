@@ -12,10 +12,12 @@ export function issueSurfaceGanttOptions(
   wsId: string,
   projectId: string,
   plan: IssueSurfaceQueryPlan,
+  withProperties = false,
 ) {
   return projectGanttIssuesOptions(
     wsId,
     projectId,
     plan.queryFilter.assignee_types,
+    withProperties,
   );
 }

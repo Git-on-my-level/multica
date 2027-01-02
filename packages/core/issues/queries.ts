@@ -26,12 +26,15 @@ import type { SidebarIssuesRequest } from "./sidebar-list";
 import { ALL_STATUSES } from "./config";
 import { issueColumnCategory } from "./status-category";
 
+/** Runs per request when the timeline view reads an issue's history. */
+export const ISSUE_TASKS_PAGE_SIZE = 50;
+
 export function issueTasksOptions(issueId: string, includeDescendants = false, view: "timeline" | "history" = "timeline") {
   const key = includeDescendants ? issueKeys.subtreeTasks(issueId) : issueKeys.tasks(issueId);
   return queryOptions({
     queryKey: view === "history" ? [...key, "history"] : key,
     queryFn: () => view === "timeline"
-      ? api.listTasksByIssue(issueId, includeDescendants, { view })
+      ? api.listTasksByIssue(issueId, includeDescendants, { view, pageSize: ISSUE_TASKS_PAGE_SIZE })
       : api.listTasksByIssue(issueId, includeDescendants),
     enabled: !!issueId,
     staleTime: 30_000,
@@ -204,11 +207,13 @@ export const issueKeys = {
     wsId: string,
     projectId: string,
     assigneeTypes?: IssueAssigneeType[],
+    withProperties = false,
   ) =>
     [
       ...issueKeys.projectGanttAll(wsId),
       projectId,
       assigneeTypes ?? null,
+      withProperties,
     ] as const,
   /** Every sidebar issue list — prefix for cross-list refresh. */
   sidebarAll: (wsId: string) => [...issueKeys.all(wsId), "sidebar"] as const,
@@ -368,11 +373,11 @@ export function flattenIssueBuckets(data: ListIssuesCache) {
  * One request for the list's first page, grouped into the category buckets
  * here. Every reader of this cache looks an issue up by id and none pages a
  * bucket, so one shared window serves them all. Each bucket's `total` is its
- * own row count. A custom status the server did not resolve falls back to
+ * own row count, so the server is asked not to count. A custom status the server did not resolve falls back to
  * `issueColumnCategory`'s bucket, so no row is dropped.
  */
 async function fetchFirstPages(filter: MyIssuesFilter = {}, sort?: IssueSortParam): Promise<ListIssuesCache> {
-  const res = await api.listIssues({ limit: ISSUE_PAGE_SIZE, offset: 0, ...sort, ...filter });
+  const res = await api.listIssues({ limit: ISSUE_PAGE_SIZE, offset: 0, include_total: false, ...sort, ...filter });
   const byStatus: ListIssuesCache["byStatus"] = {};
   for (const category of PAGINATED_CATEGORIES) {
     const issues = res.issues.filter((issue) => issueColumnCategory(issue) === category);
@@ -494,6 +499,7 @@ export const PROJECT_GANTT_MAX_ISSUES = 10_000;
 async function fetchProjectGanttIssues(
   projectId: string,
   assigneeTypes?: IssueAssigneeType[],
+  withProperties = false,
 ) {
   const issues = [];
   let offset = 0;
@@ -501,6 +507,7 @@ async function fetchProjectGanttIssues(
     const res = await api.listIssues({
       project_id: projectId,
       scheduled: true,
+      ...(withProperties ? {} : { omit_body: true }),
       ...(assigneeTypes?.length ? { assignee_types: assigneeTypes } : {}),
       limit: PROJECT_GANTT_PAGE_LIMIT,
       offset,
@@ -537,10 +544,13 @@ export function projectGanttIssuesOptions(
   // The page's assignee-type tab narrows the Gantt exactly like every
   // other mode — same scope, same single mapping upstream.
   assigneeTypes?: IssueAssigneeType[],
+  // The Gantt draws no custom property, but its filters run on the client: a
+  // property filter needs the values, and everything else leaves them out.
+  withProperties = false,
 ) {
   return queryOptions({
-    queryKey: issueKeys.projectGantt(wsId, projectId, assigneeTypes),
-    queryFn: () => fetchProjectGanttIssues(projectId, assigneeTypes),
+    queryKey: issueKeys.projectGantt(wsId, projectId, assigneeTypes, withProperties),
+    queryFn: () => fetchProjectGanttIssues(projectId, assigneeTypes, withProperties),
   });
 }
 

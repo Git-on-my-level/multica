@@ -228,3 +228,64 @@ func TestIssueListFacetsAndSearchReadFromReplica(t *testing.T) {
 		})
 	}
 }
+
+// include_total=false and omit_body=1 each drop one part of the list read and
+// nothing else: filters still apply to the real columns.
+func TestIssueListOptionalReads(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	projectID := dbfx.Project(t, fmt.Sprintf("Optional list reads %d", time.Now().UnixNano()))
+	const propertyID = "7f0f4a52-5c2f-4f0a-9a53-0a4f6f0f8a11"
+	matching := dbfx.Issue(t, "matching", testutil.Cols{
+		"project_id": projectID, "metadata": `{"lane":"fast"}`, "properties": `{"` + propertyID + `":"yes"}`,
+	})
+	dbfx.Issue(t, "other", testutil.Cols{"project_id": projectID})
+	metadata := "&metadata=" + url.QueryEscape(`{"lane":"fast"}`)
+	properties := "&properties=" + url.QueryEscape(`{"`+propertyID+`":["yes"]}`)
+
+	for _, tc := range []struct {
+		name, query      string
+		issues, total    int
+		counted, hasBody bool
+	}{
+		{"default", "", 2, 2, true, true},
+		{"include_total=true", "&include_total=true", 2, 2, true, true},
+		{"no total", "&include_total=false", 2, 0, false, true},
+		{"no body", "&omit_body=1", 2, 2, true, false},
+		{"no body, filtered by metadata", "&omit_body=1" + metadata, 1, 1, true, false},
+		{"no body, filtered by property", "&omit_body=1" + properties, 1, 1, true, false},
+		{"neither", "&omit_body=1&include_total=false" + metadata, 1, 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replica := &statementRecordingReplica{Pool: testPool}
+			h := *testHandler
+			h.ReadSelector = dbreader.New(h.Queries, replica, &readRouteRecorder{})
+			var page struct {
+				Issues []map[string]any `json:"issues"`
+				Total  *int             `json:"total"`
+			}
+			testutil.Call(t, h.ListIssues, newRequest(http.MethodGet, "/api/issues?workspace_id="+testWorkspaceID+"&project_id="+projectID+tc.query, nil)).Want(http.StatusOK).JSON(&page)
+			if len(page.Issues) != tc.issues || page.Total == nil || *page.Total != tc.total {
+				t.Fatalf("got %d issues, total %v; want %d of %d", len(page.Issues), page.Total, tc.issues, tc.total)
+			}
+			if counted := slices.ContainsFunc(replica.ran(), func(sql string) bool { return strings.Contains(sql, "COUNT(*)") }); counted != tc.counted {
+				t.Errorf("counted = %v, want %v", counted, tc.counted)
+			}
+			for _, issue := range page.Issues {
+				metadata, _ := issue["metadata"].(map[string]any)
+				properties, _ := issue["properties"].(map[string]any)
+				if metadata == nil || properties == nil || issue["title"] == "" {
+					t.Errorf("issue lost a required key: %+v", issue)
+				}
+				wantKeys := 0
+				if tc.hasBody && issue["id"] == matching {
+					wantKeys = 1
+				}
+				if len(metadata) != wantKeys || len(properties) != wantKeys {
+					t.Errorf("issue %v: metadata %v, properties %v; want %d keys in each", issue["title"], metadata, properties, wantKeys)
+				}
+			}
+		})
+	}
+}

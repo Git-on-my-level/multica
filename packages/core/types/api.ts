@@ -203,6 +203,10 @@ export interface ListIssuesParams {
  blocked?: boolean;
   limit?: number;
   offset?: number;
+  /** `false` skips the count: `total` is then 0. Defaults to true. */
+  include_total?: boolean;
+  /** Leaves `metadata`, `current_state` and `properties` empty on every issue. */
+  omit_body?: boolean;
   workspace_id?: string;
   /** Flat-table quick search. Matches issue title words or an exact issue number. */
   q?: string;

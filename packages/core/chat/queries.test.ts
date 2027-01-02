@@ -9,7 +9,9 @@ import type { ChatMessage, ChatMessagesPage, ChatSession } from "../types/chat";
 import {
   chatKeys,
   chatMessagesPageOptions,
+  completeTaskMessageSeq,
   countUnreadChatSessions,
+  fetchTaskMessages,
   holdChatSession,
   isTaskMessageTaskId,
   isTaskMessageTimelineHeld,
@@ -41,6 +43,46 @@ describe("taskMessagesOptions", () => {
 
     expect(isTaskMessageTaskId(taskId)).toBe(false);
     expect(taskMessagesOptions(taskId).enabled).toBe(false);
+  });
+});
+
+describe("incremental task message reads", () => {
+  const taskId = "4a2e8d1c-7f9b-4e2a-9c1d-123456789abc";
+
+  it("trusts a cached log only up to its first hole or hidden call", () => {
+    expect(completeTaskMessageSeq(undefined)).toBeUndefined();
+    expect(completeTaskMessageSeq([])).toBeUndefined();
+    expect(completeTaskMessageSeq([msg(1), msg(2)])).toBe(2);
+    expect(completeTaskMessageSeq([msg(1), msg(2), msg(5)])).toBe(2);
+    expect(completeTaskMessageSeq([msg(4), msg(5)])).toBeUndefined();
+    expect(completeTaskMessageSeq([msg(1), { ...msg(2), details_hidden: true }, msg(3)])).toBe(1);
+  });
+
+  it("asks for what follows the unbroken part and fills the hole", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const listTaskMessages = vi.fn().mockResolvedValue([msg(3), msg(4), msg(5)]);
+    setApiInstance({ listTaskMessages } as unknown as ApiClient);
+    const options = taskMessagesOptions(taskId);
+    // Seq 5 arrived live after a reconnect that missed 3 and 4.
+    qc.setQueryData(options.queryKey, [msg(1), msg(2), msg(5)]);
+
+    await qc.fetchQuery({ ...options, staleTime: 0 });
+
+    expect(listTaskMessages).toHaveBeenCalledWith(taskId, { since: 2 });
+    expect(qc.getQueryData<TaskMessagePayload[]>(options.queryKey)?.map((m) => m.seq)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("returns the whole log even when the cache entry goes away mid-request", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const key = chatKeys.taskMessages(taskId);
+    setApiInstance({
+      listTaskMessages: vi.fn(async () => {
+        qc.removeQueries({ queryKey: key });
+        return [msg(2)];
+      }),
+    } as unknown as ApiClient);
+    qc.setQueryData(key, [msg(1)]);
+    await expect(fetchTaskMessages(qc, taskId)).resolves.toEqual([msg(1), msg(2)]);
   });
 });
 

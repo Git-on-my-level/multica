@@ -2387,3 +2387,50 @@ func TestPropertyContainsPrefilterKeepsResultsExact(t *testing.T) {
 		})
 	}
 }
+
+// 9048: the jsonb_path_ops index cannot answer properties ? key. The default
+// operator class can, beside the containment the other index still serves.
+func TestIssuePropertiesOpsIndexAnswersKeyExistence(t *testing.T) {
+	if testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := t.Context()
+	var valid bool
+	if err := testPool.QueryRow(ctx, `SELECT bool_and(i.indisvalid) AND count(*) = 2 FROM pg_index i
+		WHERE i.indexrelid IN ('public.idx_issue_properties_ops'::regclass, 'public.idx_issue_properties_gin'::regclass)`).Scan(&valid); err != nil || !valid {
+		t.Fatalf("both property indexes valid = %v, err=%v", valid, err)
+	}
+	propertyID := uuid.NewString()
+	issueID := dbfx.Issue(t, "carries the property", testutil.Cols{"properties": `{"` + propertyID + `":1}`})
+	dbfx.Issue(t, "carries another", testutil.Cols{"properties": `{"` + uuid.NewString() + `":1}`})
+
+	tx, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	// The shared table is small, so rule the sequential scan out: what is under
+	// test is whether an index can answer the operator at all.
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+		t.Fatal(err)
+	}
+	const query = `SELECT id::text FROM issue WHERE properties ? $1::text`
+	rows, err := tx.Query(ctx, "EXPLAIN (COSTS OFF) "+query, propertyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(plan, "\n"), "Index Scan on idx_issue_properties_ops") {
+		t.Errorf("key lookup does not use idx_issue_properties_ops:\n%s", strings.Join(plan, "\n"))
+	}
+	rows, err = tx.Query(ctx, query, propertyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := pgx.CollectRows(rows, pgx.RowTo[string]); err != nil || len(got) != 1 || got[0] != issueID {
+		t.Errorf("issues carrying the property = %v, err=%v; want %s", got, err, issueID)
+	}
+}

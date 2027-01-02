@@ -2039,7 +2039,7 @@ describe("useUpdateIssue — star prompt moment", () => {
     await waitFor(() => {
       expect(useStarPromptStore.getState().moment).toMatchObject({ agentId: "agent-1" });
     });
-    expect(listTasksByIssue).toHaveBeenCalledWith("issue-1", false, { view: "timeline" });
+    expect(listTasksByIssue).toHaveBeenCalledWith("issue-1", false, { view: "timeline", pageSize: 50 });
   });
 
   it("excludes agent issues that only have cancelled, failed, or no runs", async () => {

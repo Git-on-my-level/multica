@@ -90,10 +90,18 @@ describe("run transcript cache lifecycle", () => {
 
   it("backfills every open even when a cancelled run has an Infinity-fresh cache", async () => {
     state.qc.setQueryData(key, [message(1)]);
-    vi.mocked(api.listTaskMessages).mockResolvedValue([message(1), message(2)]);
+    vi.mocked(api.listTaskMessages).mockResolvedValue([message(2)]);
     open();
     await expectRows([1, 2]);
-    expect(api.listTaskMessages).toHaveBeenCalledWith(taskId, { signal: expect.any(AbortSignal) });
+    expect(api.listTaskMessages).toHaveBeenCalledWith(taskId, { signal: expect.any(AbortSignal), since: 1 });
+  });
+
+  it("reads from the first hole when a live frame landed past it", async () => {
+    state.qc.setQueryData(key, [message(1), message(4)]);
+    vi.mocked(api.listTaskMessages).mockResolvedValue([message(2), message(3), message(4)]);
+    open();
+    await expectRows([1, 2, 3, 4]);
+    expect(api.listTaskMessages).toHaveBeenCalledWith(taskId, { signal: expect.any(AbortSignal), since: 1 });
   });
 
   it("backfills a warm cache when the task lookup resolves after the screen mounts", async () => {
