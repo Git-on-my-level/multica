@@ -26,6 +26,8 @@ func TestWaitForDaemonStartup(t *testing.T) {
 		responses []string
 		wantReady bool
 		wantError bool
+		// wantStarting expects the still-starting error, not the no-response one.
+		wantStarting bool
 	}{
 		{name: "no port record", profile: "startup", wantError: true},
 		{name: "stale port record", profile: "startup", recordPID: pid + 1,
@@ -33,7 +35,7 @@ func TestWaitForDaemonStartup(t *testing.T) {
 		{name: "no health response", profile: "startup", recordPID: pid,
 			responses: []string{"unavailable"}, wantError: true},
 		{name: "starting", profile: "startup", recordPID: pid,
-			responses: []string{`{"status":"starting","profile":"startup","pid":12345}`}},
+			responses: []string{`{"status":"starting","profile":"startup","pid":12345}`}, wantError: true, wantStarting: true},
 		{name: "running", profile: "startup", recordPID: pid,
 			responses: []string{`{"status":"running","profile":"startup","pid":12345}`}, wantReady: true},
 		{name: "starting with wrong profile", profile: "startup", recordPID: pid,
@@ -51,11 +53,11 @@ func TestWaitForDaemonStartup(t *testing.T) {
 		{name: "running with wrong PID", profile: "startup", recordPID: pid,
 			responses: []string{`{"status":"running","profile":"startup","pid":12346}`}, wantError: true},
 		{name: "default profile starting", recordPID: pid,
-			responses: []string{`{"status":"starting","profile":"","pid":12345}`}},
+			responses: []string{`{"status":"starting","profile":"","pid":12345}`}, wantError: true, wantStarting: true},
 		{name: "default profile running", recordPID: pid,
 			responses: []string{`{"status":"running","profile":"","pid":12345}`}, wantReady: true},
 		{name: "starting then temporary health failure", profile: "startup", recordPID: pid,
-			responses: []string{`{"status":"starting","profile":"startup","pid":12345}`, "unavailable"}},
+			responses: []string{`{"status":"starting","profile":"startup","pid":12345}`, "unavailable"}, wantError: true, wantStarting: true},
 		{name: "starting then running", profile: "startup", recordPID: pid,
 			responses: []string{`{"status":"starting","profile":"startup","pid":12345}`, `{"status":"running","profile":"startup","pid":12345}`}, wantReady: true},
 	}
@@ -91,23 +93,22 @@ func TestWaitForDaemonStartup(t *testing.T) {
 			if len(tc.responses) > 1 {
 				timeout = 500 * time.Millisecond
 			}
-			stderr := captureStderr(t)
-			defer stderr.restore()
 			// An open channel models a child that stays alive. No daemon is
 			// launched or signalled; all health endpoints belong to this test.
 			ready, err := waitForDaemonStartup(make(chan error), pid, tc.profile, timeout, logs, "")
-			out := stderr.read()
 			if ready != tc.wantReady || (err != nil) != tc.wantError {
 				t.Fatalf("waitForDaemonStartup = (%v, %v), want ready=%v error=%v", ready, err, tc.wantReady, tc.wantError)
 			}
 			if tc.wantError {
-				for _, hint := range []string{"timed out", timeout.String(), logs.logPath, logs.errLogPath} {
+				hints := []string{"timed out", timeout.String(), logs.logPath, logs.errLogPath}
+				if tc.wantStarting {
+					hints = []string{"still starting", timeout.String(), logs.logPath}
+				}
+				for _, hint := range hints {
 					if !strings.Contains(err.Error(), hint) {
 						t.Errorf("error %q missing %q", err, hint)
 					}
 				}
-			} else if !tc.wantReady && !strings.Contains(out, "Daemon is still starting") {
-				t.Errorf("stderr = %q, want slow-start warning", out)
 			}
 			if tc.recordPID != pid && requests.Load() != 0 {
 				t.Errorf("probed a stale port record %d times", requests.Load())
