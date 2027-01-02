@@ -666,9 +666,10 @@ func TestChildDoneAndConditionRuleWakeOnce(t *testing.T) {
 	}
 }
 
-// The system rule shares runaway protection: past the hourly limit it pauses
-// with a visible reason instead of starting another run.
-func TestChildDoneRateLimitPausesRule(t *testing.T) {
+// The system rule shares runaway protection: the stage that reaches the hourly
+// limit still wakes the parent, in a run that can be claimed, and the rule
+// pauses with a visible reason after it.
+func TestChildDoneAtHourlyCapStillWakesOnce(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 	agentID := handlerTestAgentID(t)
 	setIssueAssigneeDirect(t, fx.parent.ID, "agent", agentID)
@@ -687,11 +688,19 @@ func TestChildDoneRateLimitPausesRule(t *testing.T) {
 	updateChildStatus(t, fx.child.ID, "done")
 
 	var paused pgtype.Text
-	var enabled bool
-	dbfx.QueryRow(t, `SELECT paused_reason, enabled FROM issue_wakeup WHERE issue_id = $1 AND system_rule = 'child_done'`, fx.parent.ID).Scan(&paused, &enabled)
-	if paused.String != "rate" || enabled {
-		t.Fatalf("rule paused=%q enabled=%v, want paused for rate", paused.String, enabled)
+	var enabled, claimable bool
+	dbfx.QueryRow(t, `SELECT paused_reason, enabled, disabled_at IS NULL FROM issue_wakeup WHERE issue_id = $1 AND system_rule = 'child_done'`, fx.parent.ID).Scan(&paused, &enabled, &claimable)
+	if paused.String != "rate" || enabled || !claimable {
+		t.Fatalf("rule paused=%q enabled=%v claimable=%v, want paused for rate with its last run claimable", paused.String, enabled, claimable)
 	}
+	if got := countPendingTasksForAgent(t, fx.parent.ID, agentID); got != 1 {
+		t.Fatalf("close at the cap left %d pending runs, want 1", got)
+	}
+	// The paused rule starts nothing more.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'completed', completed_at = now() WHERE issue_id = $1`, fx.parent.ID)
+	updateChildStatus(t, fx.child.ID, "in_progress")
+	updateChildStatus(t, fx.child.ID, "done")
+	runWakeupTick(t)
 	if got := countPendingTasksForAgent(t, fx.parent.ID, agentID); got != 0 {
 		t.Fatalf("a paused rule started %d runs", got)
 	}

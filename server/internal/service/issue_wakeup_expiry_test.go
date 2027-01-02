@@ -188,3 +188,77 @@ func TestIssueWakeupPastAbsoluteDeadlineCannotBeEnabled(t *testing.T) {
 		t.Fatalf("re-enabled past its deadline: %v", err)
 	}
 }
+
+// The hourly and loop protections and a full trigger count stop a rule, but not
+// the wake for its missed deadline: that is the last thing the rule reports, so
+// it still starts one claimable run.
+func TestDeadlineWakeSurvivesHourlyCap(t *testing.T) {
+	expire := func(t *testing.T, f principalFixture, s *IssueWakeupService, w db.IssueWakeup) db.IssueWakeup {
+		t.Helper()
+		f.Exec(t, "UPDATE issue_wakeup SET expires_at=now()-interval '1 second' WHERE id=$1", w.ID)
+		return wakeTick(t, f, s, w.ID)
+	}
+	check := func(t *testing.T, f principalFixture, s *IssueWakeupService, got db.IssueWakeup, pausedReason string) {
+		t.Helper()
+		if n := f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE context->>'wakeup_id'=$1 AND status='queued' AND handoff_note LIKE '%wakeup.timeout%'", util.UUIDToString(got.ID)); n != 1 {
+			t.Fatalf("deadline queued %d runs, want 1", n)
+		}
+		if got.Enabled || !got.TimedOutAt.Valid || got.DisabledAt.Valid || got.PausedReason.String != pausedReason {
+			t.Fatalf("rule after its deadline: enabled=%t timed_out_at=%v disabled_at=%v reason=%q, want reason %q", got.Enabled, got.TimedOutAt, got.DisabledAt, got.PausedReason.String, pausedReason)
+		}
+		// Nothing later reaches the ended rule.
+		runs := wakeRuns(t, f, got.ID)
+		finishWakeupRuns(t, f, got.ID)
+		f.Comment(t, util.UUIDToString(got.IssueID), "late")
+		wakeTick(t, f, s, got.ID)
+		if n := wakeRuns(t, f, got.ID); n != runs {
+			t.Fatalf("ended rule started %d more runs", n-runs)
+		}
+	}
+	fillHour := func(t *testing.T, f principalFixture, w db.IssueWakeup, agent string) {
+		t.Helper()
+		for range wakeupHourlyRunLimit {
+			f.Task(t, agent, testutil.Cols{"issue_id": w.IssueID, "status": "completed", "context": `{"wakeup_id":"` + util.UUIDToString(w.ID) + `"}`,
+				"runtime_id": testutil.Raw("(SELECT runtime_id FROM agent WHERE id='" + agent + "')")})
+		}
+	}
+	rule := WakeupInput{Kind: "event", Mode: "continuous", EventTypes: []string{"comment.created"}, Instruction: "follow up", ExpiresInSeconds: 3600, OnTimeout: "wake"}
+
+	t.Run("hourly cap", func(t *testing.T) {
+		f, s, issue, agent := conditionFixture(t)
+		in := rule
+		in.AgentID = agent
+		w := wakeCreate(t, f, s, issue, in)
+		fillHour(t, f, w, agent)
+		check(t, f, s, expire(t, f, s, w), wakeupPausedRate)
+	})
+	// The deadline passed while another run was waiting to start, so its input
+	// is dispatched by a later pass, when the rule has already ended.
+	t.Run("hourly cap after waiting", func(t *testing.T) {
+		f, s, issue, agent := conditionFixture(t)
+		in := rule
+		in.AgentID = agent
+		w := wakeCreate(t, f, s, issue, in)
+		fillHour(t, f, w, agent)
+		waiting := wakeWaitingRun(t, f, issue, agent, f.UserID)
+		if got := expire(t, f, s, w); got.Enabled || f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE context->>'wakeup_id'=$1 AND status='queued'", util.UUIDToString(w.ID)) != 0 {
+			t.Fatal("deadline did not wait for the run that can take it along")
+		}
+		f.Exec(t, "UPDATE agent_task_queue SET status='cancelled',completed_at=now() WHERE id=$1", waiting)
+		check(t, f, s, wakeTick(t, f, s, w.ID), wakeupPausedRate)
+	})
+	t.Run("joined run filled the trigger count", func(t *testing.T) {
+		f, s, issue, agent := conditionFixture(t)
+		in := rule
+		in.AgentID, in.MaxFires = agent, 1
+		w := wakeCreate(t, f, s, issue, in)
+		waiting := wakeWaitingRun(t, f, issue, agent, f.UserID)
+		f.Comment(t, util.UUIDToString(issue), "trigger")
+		wakeTick(t, f, s, w.ID)
+		if wakeClaim(t, f, s, waiting) == "" {
+			t.Fatal("rule did not join the waiting run")
+		}
+		wakeStart(t, f, waiting)
+		check(t, f, s, expire(t, f, s, w), "")
+	})
+}

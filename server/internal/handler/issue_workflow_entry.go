@@ -213,9 +213,11 @@ func (h *Handler) agentRunOnIssue(r *http.Request, actorType string, issue db.Is
 // handedToAgent names the agent a write hands the issue to: its new agent
 // assignee, the leader of its new squad assignee, or a workflow step's
 // handler even when that handler already owned the issue. Empty when the
-// write leaves the issue with whoever had it.
-func (h *Handler) handedToAgent(ctx context.Context, prev db.Issue, params db.UpdateIssueParams, handoff bool) string {
-	if !params.AssigneeID.Valid {
+// write leaves the issue with whoever had it, or starts no run that would
+// deliver the change: the caller suppressed it, or the same write adds
+// blockers, which are stored after the issue's events are captured.
+func (h *Handler) handedToAgent(ctx context.Context, prev db.Issue, params db.UpdateIssueParams, handoff, suppress, blockersAdded bool) string {
+	if suppress || blockersAdded || !params.AssigneeID.Valid {
 		return ""
 	}
 	if !handoff && params.AssigneeType == prev.AssigneeType && params.AssigneeID == prev.AssigneeID {

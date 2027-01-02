@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 )
 
@@ -160,5 +162,69 @@ func TestUpdateIssueReassignToAgentKeepsOldTaskAndEnqueuesNew(t *testing.T) {
 	}
 	if got := queuedTaskCountFor(t, issueID, newAgent); got != 1 {
 		t.Fatalf("new assignee must get exactly one run enqueued, got %d queued tasks", got)
+	}
+}
+
+// Assigning an issue skips the new assignee's own event wakeups only when the
+// assignment starts a run that delivers the change. When it starts none, the
+// wakeup keeps the change.
+func TestAssignWhileBlockedCapturesAssigneeWakeup(t *testing.T) {
+	agent := createHandlerTestAgent(t, "AssignWhileBlocked", []byte("[]"))
+	cases := []struct {
+		name         string
+		status       string
+		blocked      bool // before the assignment
+		triage       bool
+		update       map[string]any
+		addBlocker   bool // by the assigning write itself
+		wantReceipts int
+		wantTasks    int
+	}{
+		{name: "blocked", status: "todo", blocked: true, wantReceipts: 1},
+		{name: "unblocked", status: "todo", wantTasks: 1},
+		{name: "suppressed", status: "todo", update: map[string]any{"suppress_run": true}, wantReceipts: 1},
+		{name: "blocked by the same write", status: "todo", addBlocker: true, wantReceipts: 1},
+		{name: "backlog", status: "backlog", wantReceipts: 1},
+		{name: "triage", status: "todo", triage: true, wantReceipts: 1},
+	}
+	writes := map[string]func(t *testing.T, id string, updates map[string]any){
+		"single": func(t *testing.T, id string, updates map[string]any) {
+			updateIssueForTest(t, id, updates).Want(http.StatusOK)
+		},
+		"batch": func(t *testing.T, id string, updates map[string]any) {
+			testutil.Call(t, testHandler.BatchUpdateIssues, newRequest("POST", "/api/issues/batch-update?workspace_id="+testWorkspaceID, map[string]any{
+				"issue_ids": []string{id}, "updates": updates,
+			})).Want(http.StatusOK)
+		},
+	}
+	for path, write := range writes {
+		for _, tc := range cases {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				prerequisite := blockerTestIssue(t, map[string]any{"status": "todo"})
+				body := map[string]any{"status": tc.status}
+				if tc.blocked {
+					body["blocked_by"] = []string{prerequisite.ID}
+				}
+				issue := blockerTestIssue(t, body)
+				if tc.triage {
+					dbfx.Exec(t, "UPDATE issue SET triage_state='pending' WHERE id=$1", issue.ID)
+				}
+				rule := createRule(t, issue.ID, agent, pgtype.UUID{}, service.WakeupInput{Kind: "event", Mode: "continuous", EventTypes: []string{"issue.assignee_changed"}, Instruction: "Follow the assignment"})
+				updates := map[string]any{"assignee_type": "agent", "assignee_id": agent}
+				for k, v := range tc.update {
+					updates[k] = v
+				}
+				if tc.addBlocker {
+					updates["blocked_by"] = []string{prerequisite.ID}
+				}
+				write(t, issue.ID, updates)
+				if n := dbfx.Count(t, "SELECT count(*) FROM issue_wakeup_receipt WHERE wakeup_id=$1 AND processed_at IS NULL", rule); n != tc.wantReceipts {
+					t.Errorf("captured %d receipts, want %d", n, tc.wantReceipts)
+				}
+				if n := queuedTaskCountFor(t, issue.ID, agent); n != tc.wantTasks {
+					t.Errorf("queued %d runs, want %d", n, tc.wantTasks)
+				}
+			})
+		}
 	}
 }

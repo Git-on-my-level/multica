@@ -4972,7 +4972,7 @@ func (h *Handler) updateIssue(w http.ResponseWriter, r *http.Request, requireWai
 
 	// The agent this write hands the issue to gets the change as its own run,
 	// not also through its event wakeups.
-	writeCtx := withWakeupHandedTo(r.Context(), h.handedToAgent(r.Context(), prevIssue, params, handoff != nil))
+	writeCtx := withWakeupHandedTo(r.Context(), h.handedToAgent(r.Context(), prevIssue, params, handoff != nil, req.SuppressRun, len(blockers.add) > 0))
 	var issue db.Issue
 	attachmentsChanged := false
 	if preparingReturn {
@@ -6023,7 +6023,7 @@ func (h *Handler) BatchUpdateIssues(w http.ResponseWriter, r *http.Request) {
 
 		writeCtx := r.Context()
 		if hasFieldUpdate {
-			writeCtx = withWakeupHandedTo(writeCtx, h.handedToAgent(r.Context(), prevIssue, params, handoff != nil))
+			writeCtx = withWakeupHandedTo(writeCtx, h.handedToAgent(r.Context(), prevIssue, params, handoff != nil, req.Updates.SuppressRun, len(blockers.add) > 0))
 		}
 		var issue db.Issue
 		labelsChanged, propertiesChanged := false, false

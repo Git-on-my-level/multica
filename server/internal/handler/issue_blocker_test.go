@@ -585,3 +585,55 @@ func TestIssueBlockerRemovalRequiresBlockerVisibility(t *testing.T) {
 		})
 	}
 }
+
+// A release that arrives while the assignee already has a run on the issue is
+// not answered by that run: a run waiting to start takes the release along when
+// it is claimed, and one already claimed or started gets a follow-up.
+func TestBlockersDoneStaysPendingWhileAssigneeRunIsInFlight(t *testing.T) {
+	agent := handlerTestAgentID(t)
+	for _, status := range []string{"running", "queued", "dispatched"} {
+		t.Run(status, func(t *testing.T) {
+			prerequisite := blockerTestIssue(t, map[string]any{"status": "todo"})
+			issue := blockerTestIssue(t, map[string]any{"status": "todo", "assignee_type": "agent", "assignee_id": agent, "blocked_by": []string{prerequisite.ID}})
+			cols := testutil.Cols{"issue_id": issue.ID, "runtime_id": testRuntimeID, "status": status, "originator_user_id": testUserID, "accountable_user_id": testUserID}
+			if status != "queued" {
+				cols["dispatched_at"] = testutil.Raw("now()")
+			}
+			if status == "running" {
+				cols["started_at"] = testutil.Raw("now()")
+			}
+			inFlight := dbfx.Task(t, agent, cols)
+			releases := func(where string) int {
+				t.Helper()
+				return dbfx.Count(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND context->>'wakeup_system'='blockers_done'"+where, issue.ID)
+			}
+			receipts := func(where string) int {
+				t.Helper()
+				return dbfx.Count(t, "SELECT count(*) FROM issue_wakeup_receipt r JOIN issue_wakeup w ON w.id=r.wakeup_id WHERE w.issue_id=$1 AND w.system_rule='blockers_done' AND r.event_type='condition.met'"+where, issue.ID)
+			}
+
+			updateIssueForTest(t, prerequisite.ID, map[string]any{"status": "done"}).Want(http.StatusOK)
+			runWakeupTick(t)
+			runWakeupTick(t)
+			switch status {
+			case "running", "dispatched":
+				if n := releases(" AND status='queued'"); n != 1 {
+					t.Fatalf("release behind a %s run queued %d runs, want 1", status, n)
+				}
+			case "queued":
+				if n := releases(""); n != 0 {
+					t.Fatalf("release queued %d runs next to one waiting to start, want 0", n)
+				}
+				if n := receipts(" AND r.processed_at IS NULL"); n != 1 {
+					t.Fatalf("pending releases = %d, want 1", n)
+				}
+				if notes := claimRun(t, inFlight, true); !strings.Contains(notes, service.BlockersDoneInstruction) {
+					t.Fatalf("claimed run did not take the release along: %q", notes)
+				}
+			}
+			if n := receipts(" AND r.processed_at IS NOT NULL AND r.task_id IS NULL"); n != 0 {
+				t.Fatalf("%d releases were consumed without a run", n)
+			}
+		})
+	}
+}

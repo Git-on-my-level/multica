@@ -1398,7 +1398,8 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 	}
 	if len(taken) > 0 {
 		// A once rule has fired, and one at its cap stops after this firing,
-		// as after a run of its own; later inputs are dropped with it.
+		// as after a run of its own; later inputs are dropped with it. A missed
+		// deadline is not one of them: it still wakes the agent below.
 		switch {
 		case w.Mode == "once":
 			if err = q.DiscardWakeupReceipts(ctx, w.ID); err != nil {
@@ -1413,7 +1414,7 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 				}
 			}
 			return commit()
-		case w.Enabled && w.MaxFires.Valid && w.FireCount >= w.MaxFires.Int32:
+		case w.Enabled && w.MaxFires.Valid && w.FireCount >= w.MaxFires.Int32 && !hasTimeoutReceipt(receipts):
 			if err = q.DiscardWakeupReceipts(ctx, w.ID); err != nil {
 				return err
 			}
@@ -1574,6 +1575,7 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 		}
 	}
 	var chain []string
+	pauseAfter := ""
 	if !taskExists {
 		var loop bool
 		if chain, loop, err = wakeupChain(ctx, q, w, receipts); err != nil {
@@ -1594,7 +1596,11 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 					reason = wakeupPausedRate
 				}
 			}
-			if reason != "" {
+			if reason != "" && (timedOut || hasTimeoutReceipt(receipts)) {
+				// The deadline has ended the rule, so this last run cannot feed
+				// a burst or loop, and nothing would report the deadline again.
+				pauseAfter = reason
+			} else if reason != "" {
 				if err = q.PauseIssueWakeup(ctx, db.PauseIssueWakeupParams{ID: w.ID, PausedReason: pgtype.Text{String: reason, Valid: true}, BlockRuns: true}); err != nil {
 					return err
 				}
@@ -1671,6 +1677,14 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 				return err
 			}
 		}
+		if pauseAfter != "" {
+			if err = q.PauseIssueWakeup(ctx, db.PauseIssueWakeupParams{ID: w.ID, PausedReason: pgtype.Text{String: pauseAfter, Valid: true}, BlockRuns: false}); err != nil {
+				return err
+			}
+			if err = note(wakeupActivityPaused, map[string]any{"reason": pauseAfter, "limit": wakeupHourlyRunLimit}); err != nil {
+				return err
+			}
+		}
 		// The run that reaches the cap is legitimate; the rule stops after it.
 		if enabled && w.MaxFires.Valid && w.FireCount+1 >= w.MaxFires.Int32 {
 			if err = q.PauseIssueWakeup(ctx, db.PauseIssueWakeupParams{ID: w.ID, PausedReason: pgtype.Text{String: wakeupPausedMaxFires, Valid: true}, BlockRuns: false}); err != nil {
@@ -1687,6 +1701,11 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 	s.Tasks.broadcastTaskEvent(ctx, protocol.EventTaskQueued, task)
 	s.Tasks.NotifyTaskEnqueued(ctx, task)
 	return nil
+}
+
+// hasTimeoutReceipt reports whether the inputs include a missed deadline.
+func hasTimeoutReceipt(receipts []db.IssueWakeupReceipt) bool {
+	return slices.ContainsFunc(receipts, func(r db.IssueWakeupReceipt) bool { return r.EventType == wakeupTimeoutEventType })
 }
 
 func qCleanupMissingWakeup(ctx context.Context, tx pgx.Tx, id pgtype.UUID) error {
