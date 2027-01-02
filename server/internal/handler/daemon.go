@@ -7953,6 +7953,52 @@ const familyActiveRunCap = 20
 // callers parse positionally.
 const HeaderActiveRunsTruncated = "X-Active-Runs-Truncated"
 
+// HeaderTaskRunsNextCursor carries the before value of the next page when a
+// caller asked ListTasksByIssue for pages. It is a header so the body stays the
+// array installed clients read. created_at in the body is cut to seconds, so a
+// caller cannot build the cursor from the last row.
+const HeaderTaskRunsNextCursor = "X-Task-Runs-Next-Cursor"
+
+const maxTaskRunsPageLimit = 100
+
+// taskRunsPage is the page ListTasksByIssue was asked for. A zero limit means
+// the whole history.
+type taskRunsPage struct {
+	limit           int
+	beforeCreatedAt pgtype.Timestamptz
+	beforeID        pgtype.UUID
+}
+
+func parseTaskRunsPage(w http.ResponseWriter, r *http.Request) (taskRunsPage, bool) {
+	// An infinite upper bound lets the first page use the same indexed
+	// comparison as the later ones.
+	page := taskRunsPage{
+		beforeCreatedAt: pgtype.Timestamptz{InfinityModifier: pgtype.Infinity, Valid: true},
+		beforeID:        pgtype.UUID{Valid: true},
+	}
+	rawLimit, rawBefore := r.URL.Query().Get("limit"), r.URL.Query().Get("before")
+	if rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return page, false
+		}
+		page.limit = min(n, maxTaskRunsPageLimit)
+	}
+	if rawBefore != "" {
+		if page.limit == 0 {
+			writeError(w, http.StatusBadRequest, "before requires limit")
+			return page, false
+		}
+		page.beforeCreatedAt, page.beforeID = parseTranscriptCursor(rawBefore)
+		if !page.beforeCreatedAt.Valid || !page.beforeID.Valid {
+			writeError(w, http.StatusBadRequest, "invalid before cursor")
+			return page, false
+		}
+	}
+	return page, true
+}
+
 // ActiveRunSummary is one in-flight run as the coordination read reports it:
 // which issue, which agent, what state, since when, and the task id to follow
 // up with `multica issue run-messages`.
@@ -7990,6 +8036,11 @@ type ActiveRunSummary struct {
 //     asked.
 //   - scope=subtree — full execution history for this issue and all descendants.
 //     Unlike family, it never includes ancestors or siblings and is not capped.
+//
+// limit pages either history, newest first: at most maxTaskRunsPageLimit runs,
+// with HeaderTaskRunsNextCursor set while older ones remain. before is that
+// header's value, sent back with the next request. The family read has its own
+// cap and ignores both.
 func (h *Handler) ListTasksByIssue(w http.ResponseWriter, r *http.Request) {
 	issueID := chi.URLParam(r, "id")
 	issue, ok := h.loadIssueForUser(w, r, issueID)
@@ -8073,11 +8124,58 @@ func (h *Handler) ListTasksByIssue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	page, ok := parseTaskRunsPage(w, r)
+	if !ok {
+		return
+	}
+
 	var tasks []db.AgentTaskQueue
 	var err error
 	type issueLabel struct{ identifier, title string }
 	labels := make(map[string]issueLabel)
-	if view == "timeline" {
+	setLabel := func(issueID pgtype.UUID, prefix string, number int32, title string) {
+		if scope == "subtree" {
+			labels[uuidToString(issueID)] = issueLabel{identifier: service.IssueIdentifier(prefix, number), title: title}
+		}
+	}
+	if page.limit > 0 {
+		params := db.ListIssueTaskPageParams{
+			RootIssueID: issue.ID, WorkspaceID: issue.WorkspaceID,
+			IncludeDescendants: scope == "subtree", ActiveOnly: activeOnly,
+			BeforeCreatedAt: page.beforeCreatedAt, BeforeID: page.beforeID,
+			// One row beyond the page tells whether another page follows.
+			PageLimit: int32(page.limit + 1),
+		}
+		readPage := func(ctx context.Context, q *db.Queries) ([]db.AgentTaskQueue, error) {
+			if view == "timeline" {
+				rows, err := q.ListIssueTimelineTaskPage(ctx, db.ListIssueTimelineTaskPageParams(params))
+				out := make([]db.AgentTaskQueue, len(rows))
+				for i, row := range rows {
+					out[i] = timelineTask(db.ListIssueTimelineTasksRow(row))
+					setLabel(row.IssueID, row.IssuePrefix, row.IssueNumber, row.IssueTitle)
+				}
+				return out, err
+			}
+			rows, err := q.ListIssueTaskPage(ctx, params)
+			out := make([]db.AgentTaskQueue, len(rows))
+			for i, row := range rows {
+				out[i] = row.AgentTaskQueue
+				setLabel(row.AgentTaskQueue.IssueID, row.IssuePrefix, row.IssueNumber, row.IssueTitle)
+			}
+			return out, err
+		}
+		// Match the whole-history reads below. Only the single-issue history may lag.
+		if activeOnly || scope == "subtree" {
+			tasks, err = readPage(r.Context(), h.Queries)
+		} else {
+			tasks, err = dbreader.Read(r.Context(), h.ReadSelector, dbreader.BusinessIssueTaskRuns, dbreader.EventualConsistency, readPage)
+		}
+		if len(tasks) > page.limit {
+			tasks = tasks[:page.limit]
+			last := tasks[len(tasks)-1]
+			w.Header().Set(HeaderTaskRunsNextCursor, transcriptCursor(last.CreatedAt.Time, last.ID))
+		}
+	} else if view == "timeline" {
 		params := db.ListIssueTimelineTasksParams{
 			RootIssueID: issue.ID, WorkspaceID: issue.WorkspaceID,
 			ActiveOnly: activeOnly, IncludeDescendants: scope == "subtree",
@@ -8095,11 +8193,7 @@ func (h *Handler) ListTasksByIssue(w http.ResponseWriter, r *http.Request) {
 		tasks = make([]db.AgentTaskQueue, len(rows))
 		for i, row := range rows {
 			tasks[i] = timelineTask(row)
-			if scope == "subtree" {
-				labels[uuidToString(row.IssueID)] = issueLabel{
-					identifier: service.IssueIdentifier(row.IssuePrefix, row.IssueNumber), title: row.IssueTitle,
-				}
-			}
+			setLabel(row.IssueID, row.IssuePrefix, row.IssueNumber, row.IssueTitle)
 		}
 	} else if scope == "subtree" {
 		rows, queryErr := h.Queries.ListTasksByIssueSubtree(r.Context(), db.ListTasksByIssueSubtreeParams{
@@ -8108,9 +8202,7 @@ func (h *Handler) ListTasksByIssue(w http.ResponseWriter, r *http.Request) {
 		err = queryErr
 		for _, row := range rows {
 			tasks = append(tasks, row.AgentTaskQueue)
-			labels[uuidToString(row.AgentTaskQueue.IssueID)] = issueLabel{
-				identifier: service.IssueIdentifier(row.IssuePrefix, row.IssueNumber), title: row.IssueTitle,
-			}
+			setLabel(row.AgentTaskQueue.IssueID, row.IssuePrefix, row.IssueNumber, row.IssueTitle)
 		}
 	} else if activeOnly {
 		tasks, err = h.Queries.ListActiveTasksByIssue(r.Context(), issue.ID)
@@ -8151,8 +8243,8 @@ func (h *Handler) ListTasksByIssue(w http.ResponseWriter, r *http.Request) {
 	// paying the full-history cost this filter exists to remove — and pay it
 	// for a column that is near-empty on runs that have not finished.
 	if !activeOnly {
-		if scope == "subtree" {
-			h.hydrateSubtreeTaskUsage(r.Context(), tasks, resp)
+		if scope == "subtree" || page.limit > 0 {
+			h.hydrateListedTaskUsage(r.Context(), tasks, resp)
 		} else {
 			h.hydrateTaskUsage(r.Context(), issue.ID, resp)
 		}
@@ -8173,8 +8265,8 @@ func (h *Handler) ListTasksByIssue(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// Usage is fetched only for the authorized, visible subtree runs in one batch.
-func (h *Handler) hydrateSubtreeTaskUsage(ctx context.Context, tasks []db.AgentTaskQueue, resp []AgentTaskResponse) {
+// Usage is fetched only for the authorized, visible runs being returned, in one batch.
+func (h *Handler) hydrateListedTaskUsage(ctx context.Context, tasks []db.AgentTaskQueue, resp []AgentTaskResponse) {
 	if len(tasks) == 0 {
 		return
 	}

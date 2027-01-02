@@ -116,6 +116,7 @@ var corsExposedHeaders = append([]string{
 	handler.HeaderTimelineTruncated,
 	handler.HeaderActiveRunsTruncated,
 	handler.HeaderAgentTasksNextCursor,
+	handler.HeaderTaskRunsNextCursor,
 	handler.HeaderDashboardHistoryLimit,
 }, middleware.APIRateLimitHeaders()...)
 

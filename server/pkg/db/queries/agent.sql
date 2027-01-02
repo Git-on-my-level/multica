@@ -4864,6 +4864,101 @@ WHERE NOT sqlc.arg(active_only)::boolean
    OR atq.status IN ('queued', 'dispatched', 'waiting_local_directory', 'running')
 ORDER BY atq.created_at DESC, atq.id;
 
+-- name: ListIssueTaskPage :many
+-- One page of ListTasksByIssue, or of ListTasksByIssueSubtree with
+-- include_descendants. Each issue contributes at most a page from
+-- idx_agent_task_queue_issue_created, and only the rows of the final page are
+-- read whole. Unused assignee fallbacks are left out here rather than after
+-- the read, so a page is never short; keep that predicate in sync with
+-- visibleTaskHistory. An infinite before_created_at reads the first page.
+WITH RECURSIVE subtree(id) AS (
+    SELECT root.id FROM issue root
+    WHERE root.id = sqlc.arg(root_issue_id) AND root.workspace_id = sqlc.arg(workspace_id)
+    UNION
+    SELECT child.id FROM issue child
+    JOIN subtree parent ON child.parent_issue_id = parent.id
+    WHERE child.workspace_id = sqlc.arg(workspace_id) AND @include_descendants::boolean
+), page AS (
+    SELECT run.id, run.created_at
+    FROM subtree
+    CROSS JOIN LATERAL (
+        SELECT q.id, q.created_at
+        FROM agent_task_queue q
+        WHERE q.issue_id = subtree.id
+          AND (q.created_at, q.id) < (sqlc.arg(before_created_at)::timestamptz, sqlc.arg(before_id)::uuid)
+          AND (NOT sqlc.arg(active_only)::boolean
+               OR q.status IN ('queued', 'dispatched', 'waiting_local_directory', 'running'))
+          AND NOT (
+              q.escalation_for_task_id IS NOT NULL
+              AND q.started_at IS NULL
+              AND q.status IN ('deferred', 'cancelled')
+          )
+        ORDER BY q.created_at DESC, q.id DESC
+        LIMIT sqlc.arg(page_limit)::int
+    ) run
+    ORDER BY run.created_at DESC, run.id DESC
+    LIMIT sqlc.arg(page_limit)::int
+)
+SELECT sqlc.embed(atq), i.title AS issue_title, i.number AS issue_number, w.issue_prefix
+FROM page
+JOIN agent_task_queue atq ON atq.id = page.id
+JOIN issue i ON i.id = atq.issue_id
+JOIN workspace w ON w.id = i.workspace_id
+ORDER BY page.created_at DESC, page.id DESC;
+
+-- name: ListIssueTimelineTaskPage :many
+-- One page of ListIssueTimelineTasks, picked as in ListIssueTaskPage.
+WITH RECURSIVE subtree(id) AS (
+    SELECT root.id FROM issue root
+    WHERE root.id = sqlc.arg(root_issue_id) AND root.workspace_id = sqlc.arg(workspace_id)
+    UNION
+    SELECT child.id FROM issue child
+    JOIN subtree parent ON child.parent_issue_id = parent.id
+    WHERE child.workspace_id = sqlc.arg(workspace_id) AND @include_descendants::boolean
+), page AS (
+    SELECT run.id, run.created_at
+    FROM subtree
+    CROSS JOIN LATERAL (
+        SELECT q.id, q.created_at
+        FROM agent_task_queue q
+        WHERE q.issue_id = subtree.id
+          AND (q.created_at, q.id) < (sqlc.arg(before_created_at)::timestamptz, sqlc.arg(before_id)::uuid)
+          AND (NOT sqlc.arg(active_only)::boolean
+               OR q.status IN ('queued', 'dispatched', 'waiting_local_directory', 'running'))
+          AND NOT (
+              q.escalation_for_task_id IS NOT NULL
+              AND q.started_at IS NULL
+              AND q.status IN ('deferred', 'cancelled')
+          )
+        ORDER BY q.created_at DESC, q.id DESC
+        LIMIT sqlc.arg(page_limit)::int
+    ) run
+    ORDER BY run.created_at DESC, run.id DESC
+    LIMIT sqlc.arg(page_limit)::int
+)
+SELECT atq.id, atq.agent_id, atq.issue_id, atq.status, atq.priority,
+       atq.dispatched_at, atq.started_at, atq.completed_at,
+       CASE WHEN jsonb_typeof(atq.result->'comment') = 'string'
+            THEN jsonb_build_object('comment', atq.result->'comment')
+       END::jsonb AS result,
+       atq.error, atq.created_at, atq.context, atq.runtime_id, atq.work_dir,
+       atq.trigger_comment_id, atq.chat_session_id, atq.autopilot_run_id,
+       atq.attempt, atq.max_attempts, atq.parent_task_id, atq.failure_reason,
+       atq.trigger_summary, atq.is_leader_task, atq.squad_id, atq.escalation_for_task_id,
+       atq.originator_user_id, atq.coalesced_comment_ids, atq.delivered_comment_ids,
+       atq.originator_source, atq.delegated_from_task_id, atq.retry_of_task_id,
+       atq.rerun_of_task_id, atq.rule_version_id, atq.trigger_evidence_kind,
+       atq.trigger_evidence_ref_id, atq.accountable_user_id, atq.branch_name,
+       atq.durable_work_dir, atq.cancelled_by_type, atq.cancelled_by_id,
+       atq.cancelled_by_name, atq.usage_squad_id, atq.doc_id, atq.doc_thread_id,
+       atq.doc_comment_id, atq.transcript_purged_at, atq.transcript_purged_by,
+       i.title AS issue_title, i.number AS issue_number, w.issue_prefix
+FROM page
+JOIN agent_task_queue atq ON atq.id = page.id
+JOIN issue i ON i.id = atq.issue_id
+JOIN workspace w ON w.id = i.workspace_id
+ORDER BY page.created_at DESC, page.id DESC;
+
 -- name: RefreshAgentStatusFromTasks :one
 -- Persisted agent.status has no queued/resource-wait bucket. Keep dispatched
 -- as working because the daemon is actively preparing that task, but do not

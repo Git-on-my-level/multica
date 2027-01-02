@@ -2109,20 +2109,30 @@ func (h *Handler) ListIssues(w http.ResponseWriter, r *http.Request) {
 	offsetRef := addArg(int64(offset))
 	limitRef := addArg(int64(limit))
 
+	// omit_body=1 also leaves out the two JSON bags, for callers that draw
+	// neither. Filters and sorts still read the real columns.
+	metadataColumn, propertiesColumn := "i.metadata", "i.properties"
+	if omitBody := r.URL.Query().Get("omit_body"); omitBody == "1" || omitBody == "true" {
+		metadataColumn, propertiesColumn = "NULL::jsonb AS metadata", "NULL::jsonb AS properties"
+	}
 	// description is selected as NULL: the list does not return it (the detail
 	// read does), so the column of up to 64k characters per issue is never
 	// read. The key stays in the row because installed clients require it.
 	query := fmt.Sprintf(`SELECT i.id, i.workspace_id, i.title, NULL::text AS description, i.status, i.priority,
        i.assignee_type, i.assignee_id, i.creator_type, i.creator_id, i.requester_user_id,
-       i.parent_issue_id, i.position, i.start_date, i.due_date, i.created_at, i.updated_at, i.last_activity_at, i.number, i.project_id, i.metadata, i.stage, i.properties,
+       i.parent_issue_id, i.position, i.start_date, i.due_date, i.created_at, i.updated_at, i.last_activity_at, i.number, i.project_id, %s, i.stage, %s,
 	   i.revision, i.duplicate_of_issue_id
 FROM issue i
 WHERE %s
 ORDER BY %s
-LIMIT %s OFFSET %s`, whereSql, orderBy, limitRef, offsetRef)
+LIMIT %s OFFSET %s`, metadataColumn, propertiesColumn, whereSql, orderBy, limitRef, offsetRef)
 
-	// Get the true total count for pagination awareness.
-	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM issue i WHERE %s`, whereSql)
+	// Get the true total count for pagination awareness. A caller that never
+	// reads it sends include_total=false and gets total 0.
+	countQuery := ""
+	if r.URL.Query().Get("include_total") != "false" {
+		countQuery = fmt.Sprintf(`SELECT COUNT(*) FROM issue i WHERE %s`, whereSql)
+	}
 	// Count query uses the same args minus the OFFSET and LIMIT params (last two added).
 	countArgs := args[:filterArgCount]
 	// The page and its count may briefly lag a commit. Access was resolved on
@@ -2177,6 +2187,7 @@ type issueListPage struct {
 
 var errIssueListCount = errors.New("count issues")
 
+// readIssueListPage reads the page and, unless countQuery is empty, its total.
 func readIssueListPage(ctx context.Context, q db.DBTX, query string, args []any, countQuery string, countArgs []any) (issueListPage, error) {
 	var page issueListPage
 	rows, err := q.Query(ctx, query, args...)
@@ -2221,6 +2232,9 @@ func readIssueListPage(ctx context.Context, q db.DBTX, query string, args []any,
 		return page, fmt.Errorf("rows: %w", err)
 	}
 	rows.Close()
+	if countQuery == "" {
+		return page, nil
+	}
 	if err := q.QueryRow(ctx, countQuery, countArgs...).Scan(&page.total); err != nil {
 		return page, fmt.Errorf("%w: %w", errIssueListCount, err)
 	}
