@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
@@ -583,7 +585,7 @@ func TestChatSupplementDaemonRecoveryRetainsRetryInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	dbfx.Exec(t, `UPDATE agent_runtime SET metadata = jsonb_build_object('capabilities', jsonb_build_array($2::text)) WHERE id = $1`, task.RuntimeID, protocol.DaemonCapabilitySameSessionRetryV1)
-	failed, retried, err := testHandler.TaskService.RecoverOrphanedTasksForRuntime(t.Context(), task.RuntimeID)
+	failed, retried, err := testHandler.TaskService.RecoverOrphanedTasksForRuntime(t.Context(), task.RuntimeID, pgtype.Timestamptz{})
 	if err != nil || len(failed) != 1 || failed[0].ID != task.ID || retried != 1 {
 		t.Fatalf("orphan recovery returned %d failures, %d retries, err=%v", len(failed), retried, err)
 	}
@@ -628,7 +630,7 @@ func TestChatOrphanRecoveryWithoutCompatibleDaemonWritesFailureBeforeSuccessorCl
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		failed, retried, err := svc.RecoverOrphanedTasksForRuntime(ctx, parent.RuntimeID)
+		failed, retried, err := svc.RecoverOrphanedTasksForRuntime(ctx, parent.RuntimeID, pgtype.Timestamptz{})
 		result <- recoveryResult{failed, retried, err}
 	}()
 	defer func() { cancel(); <-done }()
@@ -833,5 +835,95 @@ func TestChatSupplementStartupOrderExpiresOnPromotion(t *testing.T) {
 	testutil.Call(t, testHandler.StartTask, req).Want(http.StatusOK)
 	if sent := sendChatGuidance(t, sessionID, body); !sent.Steered || sent.TaskID != early.TaskID {
 		t.Fatalf("old order leaked into next turn: %+v", sent)
+	}
+}
+
+// failChatLockTxStarter fails the session lock of one task, so that task's
+// recovery transaction rolls back while every other one proceeds.
+type failChatLockTxStarter struct {
+	pool   *pgxpool.Pool
+	taskID pgtype.UUID
+}
+
+func (s failChatLockTxStarter) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return failChatLockTx{Tx: tx, taskID: s.taskID}, nil
+}
+
+type failChatLockTx struct {
+	pgx.Tx
+	taskID pgtype.UUID
+}
+
+var errInjectedChatLock = errors.New("injected chat session lock failure")
+
+type failedRow struct{}
+
+func (failedRow) Scan(...any) error { return errInjectedChatLock }
+
+func (tx failChatLockTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if strings.HasPrefix(sql, "-- name: LockChatSessionForTask :one") && args[0] == tx.taskID {
+		return failedRow{}
+	}
+	return tx.Tx.QueryRow(ctx, sql, args...)
+}
+
+func TestChatOrphanRecoveryContinuesPastFailedSession(t *testing.T) {
+	_, taskA, _ := newChatSupplementFixture(t, true)
+	_, taskB, _ := newChatSupplementFixture(t, true)
+	// Recovery visits a runtime's chat tasks in ID order; fail the first.
+	first, second := min(taskA, taskB), max(taskA, taskB)
+	firstTask, err := testHandler.Queries.GetAgentTask(t.Context(), parseUUID(first))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbfx.Exec(t, `UPDATE agent_task_queue SET runtime_id=$2 WHERE id=$1`, second, firstTask.RuntimeID)
+
+	broken := service.NewTaskService(testHandler.Queries, failChatLockTxStarter{pool: testPool, taskID: firstTask.ID}, nil, events.New())
+	failed, _, err := broken.RecoverOrphanedTasksForRuntime(t.Context(), firstTask.RuntimeID, pgtype.Timestamptz{})
+	if !errors.Is(err, errInjectedChatLock) {
+		t.Fatalf("recovery error = %v, want the injected failure", err)
+	}
+	if len(failed) != 1 || failed[0].ID != parseUUID(second) || failed[0].FailureReason.String != "runtime_recovery" {
+		t.Fatalf("recovered %d tasks, want only the second session's as runtime_recovery", len(failed))
+	}
+	var status string
+	dbfx.QueryRow(t, `SELECT status FROM agent_task_queue WHERE id=$1`, first).Scan(&status)
+	if status != "running" {
+		t.Fatalf("task whose recovery failed = %q, want running", status)
+	}
+
+	failed, _, err = testHandler.TaskService.RecoverOrphanedTasksForRuntime(t.Context(), firstTask.RuntimeID, pgtype.Timestamptz{})
+	if err != nil || len(failed) != 1 || failed[0].ID != firstTask.ID {
+		t.Fatalf("second recovery returned %d tasks, err=%v; want the remaining session", len(failed), err)
+	}
+}
+
+func TestRecoverOrphansRequestBefore(t *testing.T) {
+	_, taskID, _ := newChatSupplementFixture(t, true)
+	var runtimeID string
+	dbfx.QueryRow(t, `SELECT runtime_id::text FROM agent_task_queue WHERE id=$1`, taskID).Scan(&runtimeID)
+	recoverOrphans := func(body any) *testutil.Response {
+		t.Helper()
+		return testutil.Call(t, testHandler.RecoverOrphanedTasks, withURLParam(newOwnerDaemonRequest(http.MethodPost, "/recover-orphans", body), "runtimeId", runtimeID))
+	}
+	recoverOrphans(map[string]any{"before": "yesterday"}).Want(http.StatusBadRequest)
+	for _, tc := range []struct {
+		body map[string]any
+		want int
+	}{
+		{map[string]any{"before": time.Now().Add(-time.Hour).Format(time.RFC3339Nano)}, 0},
+		{map[string]any{}, 1},
+	} {
+		var got struct {
+			Orphaned int `json:"orphaned"`
+		}
+		recoverOrphans(tc.body).Want(http.StatusOK).JSON(&got)
+		if got.Orphaned != tc.want {
+			t.Fatalf("recover-orphans %v orphaned = %d, want %d", tc.body, got.Orphaned, tc.want)
+		}
 	}
 }

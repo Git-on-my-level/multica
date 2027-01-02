@@ -379,6 +379,24 @@ type multiProviderRegisterFixture struct {
 	// upsert behavior.
 	providerToID map[string]string
 	idCounter    int
+	// recoveries are the recover-orphans calls received, in order.
+	// recoverStatus scripts the response per runtime ID; once used, an entry is
+	// dropped and later calls succeed.
+	recoveries    []orphanRecoveryCall
+	recoverStatus map[string]int
+}
+
+type orphanRecoveryCall struct {
+	runtimeID string
+	before    string
+}
+
+func (fx *multiProviderRegisterFixture) takeRecoveries() []orphanRecoveryCall {
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	calls := fx.recoveries
+	fx.recoveries = nil
+	return calls
 }
 
 func newMultiProviderRegisterFixture(t *testing.T, providers map[string]string) *multiProviderRegisterFixture {
@@ -419,7 +437,22 @@ func newMultiProviderRegisterFixture(t *testing.T, providers map[string]string) 
 				Repos:    []RepoData{},
 			})
 		case strings.HasSuffix(r.URL.Path, "/recover-orphans"):
-			w.WriteHeader(http.StatusOK)
+			var body struct {
+				Before string `json:"before"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			rid := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/daemon/runtimes/"), "/recover-orphans")
+			fx.mu.Lock()
+			fx.recoveries = append(fx.recoveries, orphanRecoveryCall{runtimeID: rid, before: body.Before})
+			status, scripted := fx.recoverStatus[rid]
+			delete(fx.recoverStatus, rid)
+			fx.mu.Unlock()
+			if !scripted {
+				status = http.StatusOK
+			}
+			w.WriteHeader(status)
+		case r.URL.Path == "/api/daemon/workspaces":
+			_ = json.NewEncoder(w).Encode([]WorkspaceInfo{{ID: "ws-1", Name: "one"}})
 		default:
 			w.WriteHeader(http.StatusOK)
 		}
@@ -495,6 +528,54 @@ func TestHandleRuntimeGone_PartialWorkspaceRecoveryKeepsSibling(t *testing.T) {
 	}
 	if _, ok := d.runtimeIndex["rt-codex-1"]; !ok {
 		t.Fatalf("rt-codex-1 dropped from runtimeIndex during partial recovery")
+	}
+	// The surviving codex runtime may be executing tasks right now: recovering
+	// its "orphans" would fail those live runs.
+	recovered := fx.takeRecoveries()
+	if len(recovered) != 1 || recovered[0].runtimeID != fx.providerToID["claude"] {
+		t.Fatalf("recover-orphans calls = %+v, want only the newly minted claude runtime %q", recovered, fx.providerToID["claude"])
+	}
+}
+
+// A failed recover-orphans call is repeated by the next workspace sync, for the
+// failed runtime only and with its original cutoff: by then this daemon is
+// running tasks of its own on the same runtimes.
+func TestSyncWorkspacesRetriesOnlyFailedOrphanRecovery(t *testing.T) {
+	previousSchedule := recoverOrphansRetrySchedule
+	recoverOrphansRetrySchedule = nil
+	t.Cleanup(func() { recoverOrphansRetrySchedule = previousSchedule })
+
+	fx := newMultiProviderRegisterFixture(t, map[string]string{
+		"claude": "rt-claude-1",
+		"codex":  "rt-codex-1",
+	})
+	fx.recoverStatus = map[string]int{"rt-claude-1": http.StatusInternalServerError}
+	runSync := func() []orphanRecoveryCall {
+		t.Helper()
+		if err := fx.daemon.syncWorkspacesFromAPI(context.Background(), false); err != nil {
+			t.Fatalf("sync workspaces: %v", err)
+		}
+		return fx.takeRecoveries()
+	}
+
+	var cutoff string
+	first := runSync()
+	for _, call := range first {
+		if call.runtimeID == "rt-claude-1" {
+			cutoff = call.before
+		}
+	}
+	if len(first) != 2 || cutoff == "" {
+		t.Fatalf("first sync recoveries = %+v, want both runtimes with a cutoff", first)
+	}
+	if _, err := time.Parse(time.RFC3339, cutoff); err != nil {
+		t.Fatalf("cutoff %q is not RFC3339: %v", cutoff, err)
+	}
+	if got := runSync(); len(got) != 1 || got[0] != (orphanRecoveryCall{runtimeID: "rt-claude-1", before: cutoff}) {
+		t.Fatalf("second sync recoveries = %+v, want only rt-claude-1 with cutoff %s", got, cutoff)
+	}
+	if got := runSync(); len(got) != 0 {
+		t.Fatalf("third sync recoveries = %+v, want none after success", got)
 	}
 }
 

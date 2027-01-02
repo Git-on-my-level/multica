@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/featureflags"
 	"github.com/multica-ai/multica/server/internal/middleware"
@@ -2146,7 +2147,7 @@ func TestProjectWorkbench_DaemonRestartRecovery_ClearAndRebindSameLeadSuppresses
 			if c.clearAndRebindSame {
 				// Step 1 of RecoverOrphanedTasks: daemon restart marks T1 failed
 				// with runtime_recovery before retry scheduling runs.
-				failedRows, _, err := h.TaskService.RecoverOrphanedTasksForRuntime(ctx, parseUUID(rtA))
+				failedRows, _, err := h.TaskService.RecoverOrphanedTasksForRuntime(ctx, parseUUID(rtA), pgtype.Timestamptz{})
 				if err != nil {
 					t.Fatalf("RecoverOrphanedTasksForRuntime: %v", err)
 				}

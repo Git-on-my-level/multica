@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"math/rand"
 	"net"
 	"net/http"
@@ -629,10 +630,16 @@ type Daemon struct {
 	terminalReportNow    func() time.Time
 	terminalReportMu     sync.Mutex
 	terminalReportFlight map[string]struct{}
+	// terminalReportMemory holds reports that reached neither the server nor the
+	// disk outbox, oldest first. Guarded by terminalReportMu.
+	terminalReportMemory []terminalTaskReport
 
 	mu           sync.Mutex
 	workspaces   map[string]*workspaceState
 	runtimeIndex map[string]Runtime // runtimeID -> Runtime for provider lookups
+	// pendingOrphanRecovery maps a runtime whose recover-orphans call failed to
+	// the cutoff captured before its first attempt. Guarded by mu.
+	pendingOrphanRecovery map[string]time.Time
 	// profileLaunchSpecs maps a custom runtime profile_id -> the absolute
 	// executable path plus fixed launch args resolved for that profile
 	// (MUL-3284). Populated in registerRuntimesForWorkspace when a profile's
@@ -2236,21 +2243,34 @@ func (d *Daemon) untrackedRuntimeIDs(ids []string) []string {
 }
 
 func (d *Daemon) reregisterWorkspaceAfterRuntimeGone(ctx context.Context, workspaceID string) error {
-	var newIDs []string
+	// mintedIDs are the registered runtimes this workspace did not already
+	// track, i.e. the ones that replaced a deleted row.
+	var mintedIDs []string
 	// Send, apply and clean up as one ordered step — see workspaceRegisterLock.
 	err := d.withWorkspaceRegisterLock(workspaceID, func() error {
+		known := make(map[string]struct{})
+		d.mu.Lock()
+		if ws, ok := d.workspaces[workspaceID]; ok {
+			for _, rid := range ws.runtimeIDs {
+				known[rid] = struct{}{}
+			}
+		}
+		d.mu.Unlock()
+
 		resp, profileSig, preserve, err := d.registerRuntimesForWorkspaceLocked(ctx, workspaceID)
 		if err != nil {
 			return fmt.Errorf("register runtimes: %w", err)
 		}
 
-		ids, droppedIDs, ok := d.applyRegisterResponseInPlace(workspaceID, resp, profileSig, preserve)
+		newIDs, droppedIDs, ok := d.applyRegisterResponseInPlace(workspaceID, resp, profileSig, preserve)
 		if !ok {
 			return fmt.Errorf("workspace %s no longer tracked", workspaceID)
 		}
-		newIDs = ids
 
 		for _, rid := range newIDs {
+			if _, tracked := known[rid]; !tracked {
+				mintedIDs = append(mintedIDs, rid)
+			}
 			d.logger.Info("re-registered runtime after server-side deletion",
 				"workspace_id", workspaceID, "runtime_id", rid)
 		}
@@ -2273,17 +2293,60 @@ func (d *Daemon) reregisterWorkspaceAfterRuntimeGone(ctx context.Context, worksp
 	// This is intentionally scoped to the runtime_gone recovery: the
 	// runtimes were truly gone server-side, so anything still in
 	// dispatched/running/waiting_local_directory on those rows is an orphan
-	// that needs to be failed-and-retried. The drift-refresh path (which
-	// also feeds applyRegisterResponseInPlace) deliberately skips this step
-	// because its surviving runtime IDs may still be actively executing
-	// tasks for the user (MUL-3332).
-	for _, rid := range newIDs {
-		if err := d.client.RecoverOrphans(ctx, rid); err != nil {
-			d.logger.Warn("recover-orphans after re-register failed",
-				"runtime_id", rid, "error", err)
-		}
-	}
+	// that needs to be failed-and-retried. Sibling runtimes that survived the
+	// re-register are excluded, and the drift-refresh path (which also feeds
+	// applyRegisterResponseInPlace) deliberately skips this step, because
+	// surviving runtime IDs may still be actively executing tasks for the
+	// user (MUL-3332).
+	d.recoverOrphans(ctx, mintedIDs)
 	return nil
+}
+
+// recoverOrphans reports the tasks a previous owner left on runtimeIDs. The
+// cutoff is taken once for the whole batch, so a slow call for one runtime
+// cannot move a later runtime's cutoff past tasks this process has started. A
+// failed runtime keeps its cutoff for retryPendingOrphanRecovery.
+func (d *Daemon) recoverOrphans(ctx context.Context, runtimeIDs []string) {
+	now := time.Now()
+	for _, rid := range runtimeIDs {
+		before := now
+		d.mu.Lock()
+		if pending, ok := d.pendingOrphanRecovery[rid]; ok {
+			before = pending
+		}
+		d.mu.Unlock()
+		d.recoverOrphansBefore(ctx, rid, before)
+	}
+}
+
+func (d *Daemon) recoverOrphansBefore(ctx context.Context, runtimeID string, before time.Time) {
+	err := d.client.RecoverOrphans(ctx, runtimeID, before)
+	d.mu.Lock()
+	if err == nil {
+		delete(d.pendingOrphanRecovery, runtimeID)
+	} else {
+		if d.pendingOrphanRecovery == nil {
+			d.pendingOrphanRecovery = make(map[string]time.Time)
+		}
+		d.pendingOrphanRecovery[runtimeID] = before
+	}
+	d.mu.Unlock()
+	if err != nil {
+		d.logger.Warn("recover-orphans failed; retrying on the next workspace sync",
+			"runtime_id", runtimeID, "error", err)
+	}
+}
+
+// retryPendingOrphanRecovery repeats only the calls that failed, each with its
+// original cutoff. Once the runtime heartbeats again no server sweep would fail
+// those tasks, so without this they stay running until the daemon restarts.
+func (d *Daemon) retryPendingOrphanRecovery(ctx context.Context) {
+	d.mu.Lock()
+	pending := maps.Clone(d.pendingOrphanRecovery)
+	d.mu.Unlock()
+	for rid, before := range pending {
+		d.recoverOrphansBefore(ctx, rid, before)
+	}
 }
 
 // runtimeSetWatcher is a tiny pub/sub for runtime-set changes. It exists
@@ -5247,6 +5310,7 @@ func noUsableAgentCLIMessage(unusable map[string]string) string {
 // not lost. Normal timers and workspace-change hints pass false and make no
 // runtime-profile requests. Workspaces the user has left are cleaned up.
 func (d *Daemon) syncWorkspacesFromAPI(ctx context.Context, reconcile bool) error {
+	d.retryPendingOrphanRecovery(ctx)
 	return d.syncWorkspaces(ctx, reconcile, d.client.ListWorkspaces)
 }
 
@@ -5423,11 +5487,7 @@ func (d *Daemon) syncWorkspaces(ctx context.Context, reconcile bool, listWorkspa
 		// running on these runtimes. Without this, an issue can stay stuck
 		// at in_progress until the slow heartbeat sweeper or the in-flight
 		// task timeout (2.5h) kicks in.
-		for _, rid := range runtimeIDs {
-			if err := d.client.RecoverOrphans(ctx, rid); err != nil {
-				d.logger.Warn("recover-orphans failed", "runtime_id", rid, "error", err)
-			}
-		}
+		d.recoverOrphans(ctx, runtimeIDs)
 
 		d.logger.Info("watching workspace", "workspace_id", id, "name", name, "runtimes", len(runtimeIDs), "repos", len(resp.Repos))
 		registered++
@@ -7937,7 +7997,8 @@ func (d *Daemon) reportTaskResult(ctx context.Context, taskID string, result Tas
 // removes a persisted copy only after a successful response. A crash after the
 // server commit but before local acknowledgement merely replays the same
 // idempotent terminal request. If persistence itself fails, the direct request
-// still runs so a healthy server is not held hostage by the local disk.
+// still runs so a healthy server is not held hostage by the local disk, and a
+// report that then fails to send is kept in memory for the replay loop.
 //
 // It deliberately preserves context values while discarding cancellation and
 // parent deadlines: daemon shutdown cancels the root context before pollLoop's
@@ -7953,12 +8014,13 @@ func (d *Daemon) reportTerminalTask(parentCtx context.Context, report terminalTa
 	}
 	defer release()
 
-	persisted := false
+	persisted, superseded := false, false
 	if d.terminalReports != nil {
 		if err := d.terminalReports.enqueue(report); err != nil {
 			// Durability is an availability improvement, not a prerequisite for
 			// the online callback. A read-only/full disk must not turn a request
 			// that the server could accept right now into a stuck task.
+			superseded = errors.Is(err, errTerminalReportConflict)
 			d.logger.Error("persist terminal task report; continuing with direct delivery",
 				"task", report.taskID,
 				"kind", report.kind,
@@ -7978,7 +8040,10 @@ func (d *Daemon) reportTerminalTask(parentCtx context.Context, report terminalTa
 			item := pendingTerminalTaskReport{fileName: terminalReportFileName(report.taskID), report: report}
 			quarantined = d.handleTerminalReportDeliveryError(ctx, item, err)
 		}
-		if persisted && !quarantined {
+		if !persisted && !superseded {
+			d.rememberTerminalReport(report)
+		}
+		if !superseded && !quarantined {
 			d.signalTerminalReportReplay()
 		}
 		return err

@@ -83,6 +83,10 @@ func (d *Daemon) claimRecoveryHeldTaskIDs() (held []string, ok bool) {
 		}
 	}
 
+	for _, report := range d.rememberedTerminalReports() {
+		seen[report.taskID] = struct{}{}
+	}
+
 	held = make([]string, 0, len(seen))
 	for id := range seen {
 		held = append(held, id)

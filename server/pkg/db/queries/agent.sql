@@ -2391,16 +2391,43 @@ RETURNING *;
 -- grace), so a task delivered near the end of the window can still start; this
 -- query only differs in the reason it records, and the sweeper runs it first. Rows with NULL first_dispatched_at (dispatched before the
 -- column existed) are left to FailStaleTasks.
-UPDATE agent_task_queue
+--
+-- Bounded per tick, oldest first, like ExpireStaleQueuedTasks: settlement runs in
+-- the caller's transaction, so an unbounded batch would hold its row locks. Rows
+-- another transaction has locked are skipped until the next tick.
+WITH victims AS (
+    SELECT id FROM agent_task_queue
+    WHERE status = 'dispatched'
+      AND started_at IS NULL
+      AND first_dispatched_at < now() - make_interval(secs => @delivery_window_secs::double precision)
+      AND dispatched_at < now() - make_interval(secs => @dispatch_timeout_secs::double precision)
+      AND (prepare_lease_expires_at IS NULL OR prepare_lease_expires_at < now())
+      -- Missing runtime (NULL id or row gone) yields no row, so the task fails.
+      -- A scalar subquery, unlike EXISTS, cannot become a hashed SubPlan, so
+      -- generic plans also look the runtime up by primary key.
+      AND COALESCE((
+        SELECT r.status = 'online'
+          OR COALESCE(r.last_seen_at, r.updated_at) <
+             now() - make_interval(secs => @runtime_reconnect_grace_secs::double precision)
+        FROM agent_runtime r
+        WHERE r.id = agent_task_queue.runtime_id
+      ), true)
+    ORDER BY first_dispatched_at ASC
+    LIMIT @max_per_tick::int
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE agent_task_queue t
 SET status = 'failed', completed_at = now(),
     error = 'task could not be delivered to its runtime',
     failure_reason = 'timeout',
     prepare_lease_expires_at = NULL
-WHERE status = 'dispatched'
-  AND started_at IS NULL
-  AND first_dispatched_at < now() - make_interval(secs => @delivery_window_secs::double precision)
-  AND dispatched_at < now() - make_interval(secs => @dispatch_timeout_secs::double precision)
-  AND (prepare_lease_expires_at IS NULL OR prepare_lease_expires_at < now())
+FROM victims v
+WHERE t.id = v.id
+  AND t.status = 'dispatched'
+  AND t.started_at IS NULL
+  AND t.first_dispatched_at < now() - make_interval(secs => @delivery_window_secs::double precision)
+  AND t.dispatched_at < now() - make_interval(secs => @dispatch_timeout_secs::double precision)
+  AND (t.prepare_lease_expires_at IS NULL OR t.prepare_lease_expires_at < now())
   -- Missing runtime (NULL id or row gone) yields no row, so the task fails.
   -- A scalar subquery, unlike EXISTS, cannot become a hashed SubPlan, so
   -- generic plans also look the runtime up by primary key.
@@ -2409,9 +2436,9 @@ WHERE status = 'dispatched'
       OR COALESCE(r.last_seen_at, r.updated_at) <
          now() - make_interval(secs => @runtime_reconnect_grace_secs::double precision)
     FROM agent_runtime r
-    WHERE r.id = agent_task_queue.runtime_id
+    WHERE r.id = t.runtime_id
   ), true)
-RETURNING *;
+RETURNING t.*;
 
 -- name: ExtendAgentTaskPrepareLease :one
 -- Keeps a dispatched task protected while the daemon resolves/cache/materializes
@@ -2695,8 +2722,10 @@ WHERE id = $1
 
 -- name: ListOrphanedChatTasksForRuntime :many
 SELECT * FROM agent_task_queue
-WHERE runtime_id = $1 AND chat_session_id IS NOT NULL
+WHERE runtime_id = @runtime_id AND chat_session_id IS NOT NULL
   AND status IN ('dispatched', 'running', 'waiting_local_directory')
+  AND (sqlc.narg('before')::timestamptz IS NULL
+       OR COALESCE(started_at, dispatched_at, created_at) < sqlc.narg('before')::timestamptz)
 ORDER BY id;
 
 -- name: RecoverOrphanedTasksForRuntime :many
@@ -2708,6 +2737,8 @@ ORDER BY id;
 -- died — without us, the row would sit waiting forever. The NULL chat session
 -- selects the non-chat batch. For chat, the caller already holds the session
 -- lock and recovers only the task observed in its startup snapshot.
+-- A non-NULL before limits recovery to work that began before that instant, so a
+-- delayed retry of this call cannot fail tasks the live daemon has since started.
 UPDATE agent_task_queue
 SET status = 'failed',
     completed_at = now(),
@@ -2723,6 +2754,8 @@ SET status = 'failed',
 WHERE runtime_id = @runtime_id AND status IN ('dispatched', 'running', 'waiting_local_directory')
   AND chat_session_id IS NOT DISTINCT FROM sqlc.narg('chat_session_id')::uuid
   AND (sqlc.narg('task_id')::uuid IS NULL OR id = sqlc.narg('task_id')::uuid)
+  AND (sqlc.narg('before')::timestamptz IS NULL
+       OR COALESCE(started_at, dispatched_at, created_at) < sqlc.narg('before')::timestamptz)
 RETURNING *;
 
 -- name: FailStaleTasks :many
@@ -2769,38 +2802,74 @@ RETURNING *;
 -- of this task can exceed the dispatch / running timeouts without being
 -- "stuck". If the daemon dies, RecoverOrphanedTasksForRuntime reclaims
 -- those rows at restart.
-UPDATE agent_task_queue
+--
+-- Bounded per tick, oldest first, like ExpireStaleQueuedTasks: settlement runs in
+-- the caller's transaction, so an unbounded batch would hold its row locks. Rows
+-- another transaction has locked are skipped until the next tick.
+WITH victims AS (
+    SELECT id FROM agent_task_queue
+    WHERE (
+        status = 'dispatched'
+        AND dispatched_at < now() - make_interval(secs => @dispatch_timeout_secs::double precision)
+        AND (prepare_lease_expires_at IS NULL OR prepare_lease_expires_at < now())
+        AND COALESCE((
+          SELECT r.status = 'online'
+            OR COALESCE(r.last_seen_at, r.updated_at) <
+               now() - make_interval(secs => @runtime_reconnect_grace_secs::double precision)
+          FROM agent_runtime r
+          WHERE r.id = agent_task_queue.runtime_id
+        ), true)
+      )
+       OR (
+        status = 'running'
+        AND started_at < now() - make_interval(secs => @running_timeout_secs::double precision)
+        AND NOT COALESCE((
+          SELECT r.status = 'online'
+               OR COALESCE(r.last_seen_at, r.updated_at) >=
+                 now() - make_interval(secs => @runtime_reconnect_grace_secs::double precision)
+          FROM agent_runtime r
+          WHERE r.id = agent_task_queue.runtime_id
+        ), false)
+      )
+    ORDER BY COALESCE(started_at, dispatched_at) ASC
+    LIMIT @max_per_tick::int
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE agent_task_queue t
 SET status = 'failed', completed_at = now(),
     error = CASE
-        WHEN status = 'dispatched' THEN 'task preparation timed out before task start'
+        WHEN t.status = 'dispatched' THEN 'task preparation timed out before task start'
         ELSE 'task timed out'
     END,
     failure_reason = 'timeout',
     prepare_lease_expires_at = NULL
-WHERE (
-    status = 'dispatched'
-    AND dispatched_at < now() - make_interval(secs => @dispatch_timeout_secs::double precision)
-    AND (prepare_lease_expires_at IS NULL OR prepare_lease_expires_at < now())
-    AND COALESCE((
-      SELECT r.status = 'online'
-        OR COALESCE(r.last_seen_at, r.updated_at) <
-           now() - make_interval(secs => @runtime_reconnect_grace_secs::double precision)
-      FROM agent_runtime r
-      WHERE r.id = agent_task_queue.runtime_id
-    ), true)
-  )
-   OR (
-    status = 'running'
-    AND started_at < now() - make_interval(secs => @running_timeout_secs::double precision)
-    AND NOT COALESCE((
-      SELECT r.status = 'online'
-           OR COALESCE(r.last_seen_at, r.updated_at) >=
+FROM victims v
+WHERE t.id = v.id
+  AND ((
+      t.status = 'dispatched'
+      AND t.dispatched_at < now() - make_interval(secs => @dispatch_timeout_secs::double precision)
+      AND (t.prepare_lease_expires_at IS NULL OR t.prepare_lease_expires_at < now())
+      AND COALESCE((
+        SELECT r.status = 'online'
+          OR COALESCE(r.last_seen_at, r.updated_at) <
              now() - make_interval(secs => @runtime_reconnect_grace_secs::double precision)
-      FROM agent_runtime r
-      WHERE r.id = agent_task_queue.runtime_id
-    ), false)
+        FROM agent_runtime r
+        WHERE r.id = t.runtime_id
+      ), true)
+    )
+     OR (
+      t.status = 'running'
+      AND t.started_at < now() - make_interval(secs => @running_timeout_secs::double precision)
+      AND NOT COALESCE((
+        SELECT r.status = 'online'
+             OR COALESCE(r.last_seen_at, r.updated_at) >=
+               now() - make_interval(secs => @runtime_reconnect_grace_secs::double precision)
+        FROM agent_runtime r
+        WHERE r.id = t.runtime_id
+      ), false)
+    )
   )
-RETURNING *;
+RETURNING t.*;
 
 -- name: ExpireStaleQueuedTasks :many
 -- Expire queued work only when the task has waited beyond reconnect grace AND

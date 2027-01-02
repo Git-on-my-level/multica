@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -27,13 +28,29 @@ import (
 // restarts mid-task": the runtime heartbeat sweeper takes up to 75s + the
 // in-process task timeout (2.5h) to notice such tasks; the daemon itself
 // knows the moment it comes back up, so we let it report orphan recovery.
+//
+// The optional before timestamp limits recovery to work that began earlier, so
+// a daemon can retry a failed call after it has started new tasks. Daemons that
+// omit it recover everything in flight on the runtime.
 func (h *Handler) RecoverOrphanedTasks(w http.ResponseWriter, r *http.Request) {
 	runtimeID := chi.URLParam(r, "runtimeId")
 	if _, ok := h.requireDaemonRuntimeAccess(w, r, runtimeID); !ok {
 		return
 	}
 
-	rows, retried, err := h.TaskService.RecoverOrphanedTasksForRuntime(r.Context(), parseUUID(runtimeID))
+	var req struct {
+		Before *time.Time `json:"before"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	var before pgtype.Timestamptz
+	if req.Before != nil {
+		before = pgtype.Timestamptz{Time: *req.Before, Valid: true}
+	}
+
+	rows, retried, err := h.TaskService.RecoverOrphanedTasksForRuntime(r.Context(), parseUUID(runtimeID), before)
 	if err != nil {
 		slog.Warn("recover-orphans failed", "runtime_id", runtimeID, "error", err)
 		writeError(w, http.StatusInternalServerError, "recover orphans failed")

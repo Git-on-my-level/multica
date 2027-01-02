@@ -294,6 +294,7 @@ func TestSweepStaleTasksBroadcastsWithWorkspaceID(t *testing.T) {
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0, // 1 second — our task is 3 hours old
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("FailStaleTasks query failed: %v", err)
@@ -398,6 +399,7 @@ func TestSweepStaleTasksReconcileAgentStatus(t *testing.T) {
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("FailStaleTasks failed: %v", err)
@@ -473,6 +475,7 @@ func TestSweepDispatchedStaleTask(t *testing.T) {
 		// RuntimeStaleSecs only affects the running branch — irrelevant for
 		// this dispatched-timeout test, but wired for API consistency.
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("FailStaleTasks failed: %v", err)
@@ -567,6 +570,7 @@ func TestSweepDispatchedTaskWaitsThroughReconnectGrace(t *testing.T) {
 		DispatchTimeoutSecs:       1.0,
 		RunningTimeoutSecs:        9000.0,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("FailStaleTasks failed: %v", err)
@@ -606,6 +610,7 @@ func TestSweepDispatchedRecoveryDeadlineAndDuplicate(t *testing.T) {
 			DispatchTimeoutSecs:       1,
 			RunningTimeoutSecs:        9000,
 			RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+			MaxPerTick:                500,
 		})
 		if err != nil {
 			t.Fatalf("FailStaleTasks with active lease: %v", err)
@@ -634,6 +639,7 @@ func TestSweepDispatchedRecoveryDeadlineAndDuplicate(t *testing.T) {
 			DispatchTimeoutSecs:       1,
 			RunningTimeoutSecs:        9000,
 			RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+			MaxPerTick:                500,
 		}
 		queries := db.New(testPool)
 		failed, err := queries.FailStaleTasks(ctx, params)
@@ -704,6 +710,7 @@ func TestSweepDispatchedStartRaceHasOneWinner(t *testing.T) {
 				DispatchTimeoutSecs:       1,
 				RunningTimeoutSecs:        9000,
 				RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+				MaxPerTick:                500,
 			})
 			sweepErr <- err
 		}()
@@ -757,6 +764,7 @@ func TestSweepRunningTaskSkippedWhenRuntimeFresh(t *testing.T) {
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("FailStaleTasks failed: %v", err)
@@ -792,6 +800,7 @@ func TestSweepRunningTaskWaitsThroughReconnectGrace(t *testing.T) {
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("FailStaleTasks failed: %v", err)
@@ -840,6 +849,7 @@ func TestSweepRunningTaskOnOnlineRuntimeIgnoresLastSeenAge(t *testing.T) {
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("FailStaleTasks failed: %v", err)
@@ -868,6 +878,7 @@ func TestSweepRunningTaskKilledBeyondReconnectGrace(t *testing.T) {
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("FailStaleTasks failed: %v", err)
@@ -1298,6 +1309,7 @@ func TestSweepResetsInProgressIssueToTodo(t *testing.T) {
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("FailStaleTasks failed: %v", err)
@@ -1415,6 +1427,7 @@ func TestSweepKeepsInProgressIssueWhenRetryEnqueued(t *testing.T) {
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("FailStaleTasks failed: %v", err)
@@ -1502,6 +1515,7 @@ func TestSweepDoesNotResetIssueAlreadyInReview(t *testing.T) {
 		DispatchTimeoutSecs:       300.0,
 		RunningTimeoutSecs:        1.0,
 		RuntimeReconnectGraceSecs: defaultRuntimeReconnectGrace.Seconds(),
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("FailStaleTasks failed: %v", err)

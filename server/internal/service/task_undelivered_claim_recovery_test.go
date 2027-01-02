@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -186,6 +187,7 @@ func TestUndeliveredDispatchedTasks_FailAfterDeliveryWindow(t *testing.T) {
 		DeliveryWindowSecs:        DispatchDeliveryWindow.Seconds(),
 		DispatchTimeoutSecs:       dispatchTimeout.Seconds(),
 		RuntimeReconnectGraceSecs: 600,
+		MaxPerTick:                500,
 	})
 	if err != nil {
 		t.Fatalf("fail undelivered: %v", err)
@@ -258,6 +260,7 @@ func TestUndeliveredDispatchedTasks_RuntimeLiveness(t *testing.T) {
 				DeliveryWindowSecs:        DispatchDeliveryWindow.Seconds(),
 				DispatchTimeoutSecs:       dispatchTimeout.Seconds(),
 				RuntimeReconnectGraceSecs: reconnectGrace.Seconds(),
+				MaxPerTick:                500,
 			})
 			if err != nil {
 				t.Fatalf("fail undelivered: %v", err)
@@ -441,5 +444,163 @@ func TestReclaimStaleDispatched_StopsAfterDeliveryWindow(t *testing.T) {
 	}
 	if want := taskIDStrings(dispatched[:1]); !slices.Equal(taskIDStrings(got), want) {
 		t.Fatalf("stale reclaim returned %v, want only the in-window task %v", taskIDStrings(got), want)
+	}
+}
+
+// boundedSweepFixture returns a service running inside a transaction that is
+// never committed, with three dispatched tasks. Sweeps are not
+// workspace-scoped, so a small per-tick bound is only deterministic when no
+// other package can see these rows; aging them by years puts them ahead of
+// everyone else's.
+func boundedSweepFixture(t *testing.T) (context.Context, pgx.Tx, *TaskService, []db.AgentTaskQueue) {
+	t.Helper()
+	ctx := context.Background()
+	pool := newTaskClaimRacePool(t)
+	rt1, rt2 := batchClaimFixture(t, ctx, pool)
+	tasks := dispatchAllBatchFixtureTasks(t, ctx, NewTaskService(db.New(pool), pool, nil, events.New()),
+		[]pgtype.UUID{util.MustParseUUID(rt1), util.MustParseUUID(rt2)})
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(ctx) })
+	return ctx, tx, NewTaskService(db.New(tx), tx, nil, events.New()), tasks
+}
+
+func taskStatuses(t *testing.T, ctx context.Context, tx pgx.Tx, ids []pgtype.UUID) map[string]int {
+	t.Helper()
+	rows, err := tx.Query(ctx, `SELECT status FROM agent_task_queue WHERE id = ANY($1)`, ids)
+	if err != nil {
+		t.Fatalf("read statuses: %v", err)
+	}
+	statuses, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatalf("read statuses: %v", err)
+	}
+	counts := map[string]int{}
+	for _, status := range statuses {
+		counts[status]++
+	}
+	return counts
+}
+
+func TestFailUndeliveredDispatchedTasks_BoundedPerTick(t *testing.T) {
+	ctx, tx, svc, tasks := boundedSweepFixture(t)
+	ids := []pgtype.UUID{tasks[0].ID, tasks[1].ID, tasks[2].ID}
+	for i, id := range ids {
+		if _, err := tx.Exec(ctx, `UPDATE agent_task_queue
+			SET dispatched_at = now() - interval '9 years', prepare_lease_expires_at = NULL,
+			    first_dispatched_at = now() - interval '10 years' + make_interval(days => $2)
+			WHERE id = $1`, id, i); err != nil {
+			t.Fatalf("age task: %v", err)
+		}
+	}
+	params := db.FailUndeliveredDispatchedTasksParams{
+		DeliveryWindowSecs: DispatchDeliveryWindow.Seconds(), DispatchTimeoutSecs: 300,
+		RuntimeReconnectGraceSecs: 600, MaxPerTick: 2,
+	}
+	failed, err := svc.FailUndeliveredDispatchedTasks(ctx, params)
+	if err != nil {
+		t.Fatalf("fail undelivered: %v", err)
+	}
+	if want := taskIDStrings(tasks[:2]); !slices.Equal(taskIDStrings(failed), want) {
+		t.Fatalf("failed %v, want the two oldest %v", taskIDStrings(failed), want)
+	}
+	if got := taskStatuses(t, ctx, tx, ids); got["failed"] != 2 || got["dispatched"] != 1 {
+		t.Fatalf("statuses = %v, want 2 failed and 1 dispatched", got)
+	}
+	if _, err := svc.FailUndeliveredDispatchedTasks(ctx, params); err != nil {
+		t.Fatalf("second tick: %v", err)
+	}
+	if got := taskStatuses(t, ctx, tx, ids); got["failed"] != 3 {
+		t.Fatalf("statuses after second tick = %v, want 3 failed", got)
+	}
+}
+
+func TestFailStaleTasks_BoundedPerTick(t *testing.T) {
+	ctx, tx, svc, tasks := boundedSweepFixture(t)
+	ids := []pgtype.UUID{tasks[0].ID, tasks[1].ID, tasks[2].ID}
+	for i, id := range ids {
+		if _, err := tx.Exec(ctx, `UPDATE agent_task_queue
+			SET status = 'running', prepare_lease_expires_at = NULL,
+			    started_at = now() - interval '10 years' + make_interval(days => $2)
+			WHERE id = $1`, id, i); err != nil {
+			t.Fatalf("age task: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE agent_runtime SET status = 'offline', last_seen_at = now() - interval '9 years'
+			WHERE id = $1`, tasks[i].RuntimeID); err != nil {
+			t.Fatalf("age runtime: %v", err)
+		}
+	}
+	// The oldest running task of all, but its runtime is still heartbeating.
+	var liveRuntime, liveTask pgtype.UUID
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO agent_runtime (workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at, visibility, owner_id)
+		SELECT workspace_id, daemon_id, 'Batch live', runtime_mode, 'batch_provider_live', 'online', device_info, metadata, now(), visibility, owner_id
+		FROM agent_runtime WHERE id = $1 RETURNING id`, tasks[0].RuntimeID).Scan(&liveRuntime); err != nil {
+		t.Fatalf("create live runtime: %v", err)
+	}
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, dispatched_at, started_at)
+		VALUES ($1, $2, $3, 'running', 0, now() - interval '11 years', now() - interval '11 years')
+		RETURNING id`, tasks[0].AgentID, liveRuntime, tasks[0].IssueID).Scan(&liveTask); err != nil {
+		t.Fatalf("create live task: %v", err)
+	}
+
+	params := db.FailStaleTasksParams{
+		DispatchTimeoutSecs: 300, RunningTimeoutSecs: 9000, RuntimeReconnectGraceSecs: 600, MaxPerTick: 2,
+	}
+	failed, err := svc.FailStaleTasks(ctx, params)
+	if err != nil {
+		t.Fatalf("fail stale: %v", err)
+	}
+	if want := taskIDStrings(tasks[:2]); !slices.Equal(taskIDStrings(failed), want) {
+		t.Fatalf("failed %v, want the two oldest %v", taskIDStrings(failed), want)
+	}
+	if got := taskStatuses(t, ctx, tx, ids); got["failed"] != 2 || got["running"] != 1 {
+		t.Fatalf("statuses = %v, want 2 failed and 1 running", got)
+	}
+	if _, err := svc.FailStaleTasks(ctx, params); err != nil {
+		t.Fatalf("second tick: %v", err)
+	}
+	if got := taskStatuses(t, ctx, tx, append(ids, liveTask)); got["failed"] != 3 || got["running"] != 1 {
+		t.Fatalf("statuses after second tick = %v, want 3 failed and the live task running", got)
+	}
+}
+
+// A delayed recover-orphans retry carries the cutoff of its first attempt, so it
+// settles what the previous daemon lost and leaves newer runs alone.
+func TestRecoverOrphanedTasksForRuntime_HonorsBefore(t *testing.T) {
+	ctx, tx, svc, tasks := boundedSweepFixture(t)
+	orphan, live := tasks[0], tasks[1]
+	cutoff := time.Now()
+	for id, started := range map[pgtype.UUID]time.Time{orphan.ID: cutoff.Add(-time.Minute), live.ID: cutoff.Add(time.Minute)} {
+		// Both were dispatched before the cutoff: the start time decides.
+		if _, err := tx.Exec(ctx, `UPDATE agent_task_queue
+			SET status = 'running', runtime_id = $2, dispatched_at = $3, started_at = $4 WHERE id = $1`,
+			id, orphan.RuntimeID, cutoff.Add(-time.Hour), started); err != nil {
+			t.Fatalf("start task: %v", err)
+		}
+	}
+	// Keep the fixture's third task off this runtime.
+	if _, err := tx.Exec(ctx, `UPDATE agent_task_queue SET status = 'queued' WHERE id = $1`, tasks[2].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	failed, _, err := svc.RecoverOrphanedTasksForRuntime(ctx, orphan.RuntimeID, pgtype.Timestamptz{Time: cutoff, Valid: true})
+	if err != nil {
+		t.Fatalf("recover with cutoff: %v", err)
+	}
+	if len(failed) != 1 || failed[0].ID != orphan.ID || failed[0].FailureReason.String != "runtime_recovery" {
+		t.Fatalf("recovered %v, want only %s as runtime_recovery", taskIDStrings(failed), util.UUIDToString(orphan.ID))
+	}
+	if got := taskStatuses(t, ctx, tx, []pgtype.UUID{live.ID}); got["running"] != 1 {
+		t.Fatalf("task started after the cutoff = %v, want running", got)
+	}
+
+	// Without a cutoff, as older daemons call it, everything in flight is an orphan.
+	failed, _, err = svc.RecoverOrphanedTasksForRuntime(ctx, orphan.RuntimeID, pgtype.Timestamptz{})
+	if err != nil || len(failed) != 1 || failed[0].ID != live.ID {
+		t.Fatalf("recover without cutoff = %v, %v; want %s", taskIDStrings(failed), err, util.UUIDToString(live.ID))
 	}
 }

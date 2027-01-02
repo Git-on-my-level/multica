@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -99,13 +100,13 @@ func TestMuseAppInfrastructureRecoveryPolicies(t *testing.T) {
 				wantReason := "runtime_recovery"
 				switch path {
 				case "restart":
-					rows, _, err = testHandler.TaskService.RecoverOrphanedTasksForRuntime(t.Context(), parseUUID(runtimeID))
+					rows, _, err = testHandler.TaskService.RecoverOrphanedTasksForRuntime(t.Context(), parseUUID(runtimeID), pgtype.Timestamptz{})
 				case "offline":
 					wantReason = "runtime_offline"
 					rows, err = testHandler.TaskService.FailTasksForOfflineRuntimes(t.Context(), db.FailTasksForOfflineRuntimesParams{ReconnectGraceSecs: 60, MaxPerTick: 10000})
 				case "timeout":
 					wantReason = "timeout"
-					rows, err = testHandler.TaskService.FailStaleTasks(t.Context(), db.FailStaleTasksParams{DispatchTimeoutSecs: 60, RunningTimeoutSecs: 60, RuntimeReconnectGraceSecs: 60})
+					rows, err = testHandler.TaskService.FailStaleTasks(t.Context(), db.FailStaleTasksParams{DispatchTimeoutSecs: 60, RunningTimeoutSecs: 60, RuntimeReconnectGraceSecs: 60, MaxPerTick: 500})
 				}
 				if err != nil {
 					t.Fatal(err)
