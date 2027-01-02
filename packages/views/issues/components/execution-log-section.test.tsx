@@ -332,7 +332,7 @@ describe("subtree execution log", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Include sub-issues" }));
     expect(screen.getByRole("status", { name: "Loading runs..." })).toBeInTheDocument();
     expect(screen.queryByTestId("execution-log-spend")).not.toBeInTheDocument();
-    expect(list).toHaveBeenCalledWith("issue-1", true, { view: "timeline" });
+    expect(list).toHaveBeenCalledWith("issue-1", true, { view: "timeline", pageSize: 50 });
     await act(async () => { rejectRequest(new Error("unavailable")); });
     const retry = await screen.findByRole("button", { name: "Could not load runs. Retry" });
     list.mockResolvedValue([makeTask({ id: "deep", issue_id: "deep-issue", issue_identifier: "MUL-9" })]);
