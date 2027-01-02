@@ -1311,10 +1311,10 @@ class ApiClient {
    *  use-chat-session-realtime.ts). */
   async listTaskMessages(
     taskId: string,
-    opts?: { signal?: AbortSignal },
+    { since, ...opts }: { signal?: AbortSignal; since?: number } = {},
   ): Promise<TaskMessagePayload[]> {
     return this.fetchValidated(
-      `/api/tasks/${taskId}/messages`,
+      `/api/tasks/${taskId}/messages${since === undefined ? "" : `?since=${since}`}`,
       TaskMessageListSchema,
       EMPTY_TASK_MESSAGE_LIST,
       { ...opts, endpoint: "GET /api/tasks/:id/messages" },

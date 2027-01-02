@@ -67,6 +67,7 @@ func TestRouterCORSContract(t *testing.T) {
 			handler.HeaderTimelineTruncated,
 			handler.HeaderActiveRunsTruncated,
 			handler.HeaderAgentTasksNextCursor,
+			handler.HeaderTaskRunsNextCursor,
 			handler.HeaderDashboardHistoryLimit,
 		} {
 			if !headerListContains(rec.Header().Get("Access-Control-Expose-Headers"), want) {

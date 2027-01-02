@@ -190,15 +190,15 @@ describe("TranscriptButton", () => {
       msg(1, "Bash"),
       msg(2, "Read"),
     ]);
-    listTaskMessages.mockResolvedValue([msg(1, "Bash"), msg(2, "Read")]);
+    listTaskMessages.mockResolvedValue([msg(3, "Edit")]);
 
     renderWith(qc, <TranscriptButton task={baseTask} agentName="Codex" isLive />);
 
     fireEvent.click(screen.getByRole("button", { name: "View transcript" }));
 
-    await waitFor(() =>
-      expect(listTaskMessages).toHaveBeenCalledWith(LIVE_TASK_ID),
-    );
+    // Only what the cache lacks is read, and it joins what is already shown.
+    await waitFor(() => expect(screen.getAllByTestId("event")).toHaveLength(3));
+    expect(listTaskMessages).toHaveBeenCalledWith(LIVE_TASK_ID, { since: 2 });
   });
 
   it("live mode: subscribes to an issue run and backfills once the subscription is confirmed", async () => {

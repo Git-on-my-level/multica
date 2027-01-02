@@ -3,11 +3,16 @@ package handler
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"os"
+	"reflect"
 	"sort"
 	"testing"
 
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/testutil"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 // GET /api/issues/{id}/task-runs answers three different questions depending on
@@ -625,5 +630,139 @@ func TestListTasksByIssueFamilyScopePayloadStaysLean(t *testing.T) {
 		if _, ok := raw[0][key]; !ok && key != "started_at" {
 			t.Errorf("family row missing %q", key)
 		}
+	}
+}
+
+// limit opts a caller into pages; the cursor walk returns every visible run
+// once, newest first, with usage only on the runs that carry it.
+func TestListTasksByIssuePagesOnRequest(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newFamilyFixture(t)
+	runAt := func(issueID, status, at string, over testutil.Cols) string {
+		cols := testutil.Cols{"issue_id": issueID, "status": status, "runtime_id": handlerTestRuntimeID(t), "created_at": at}
+		for k, v := range over {
+			cols[k] = v
+		}
+		return dbfx.Task(t, f.agentID, cols)
+	}
+	// Two runs share a created_at, and all three fall in one second, which is
+	// as fine as created_at in the response gets.
+	oldest := runAt(f.parentID, "completed", "2026-01-01T00:00:00.100001Z", nil)
+	tied := []string{
+		runAt(f.parentID, "completed", "2026-01-01T00:00:00.5Z", nil),
+		runAt(f.parentID, "running", "2026-01-01T00:00:00.5Z", nil),
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(tied)))
+	// An unused fallback is hidden from history and must not take a page slot.
+	runAt(f.parentID, "cancelled", "2026-01-01T00:00:00.3Z", testutil.Cols{"escalation_for_task_id": oldest})
+	childRun := runAt(f.childA, "completed", "2026-01-01T00:00:00.2Z", nil)
+	dbfx.Exec(t, `INSERT INTO task_usage (task_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+		VALUES ($1, 'openai', 'page-test-model', 100, 50, 0, 0)`, oldest)
+	dbfx.Cleanup(t, `DELETE FROM task_usage WHERE task_id = $1`, oldest)
+
+	walk := func(query string) (pages [][]string) {
+		t.Helper()
+		before := ""
+		for len(pages) < 10 {
+			resp := runsResponse(t, f.parentID, query+before).Want(http.StatusOK)
+			var runs []AgentTaskResponse
+			resp.JSON(&runs)
+			ids := make([]string, len(runs))
+			for i, run := range runs {
+				ids[i] = run.ID
+				wantUsage := 0
+				if run.ID == oldest {
+					wantUsage = 1
+				}
+				if len(run.Usage) != wantUsage {
+					t.Errorf("%s: run %s has %d usage rows, want %d", query, run.ID, len(run.Usage), wantUsage)
+				}
+			}
+			pages = append(pages, ids)
+			cursor := resp.Header().Get(HeaderTaskRunsNextCursor)
+			if cursor == "" {
+				return pages
+			}
+			before = "&before=" + url.QueryEscape(cursor)
+		}
+		t.Fatalf("%s: cursor walk did not end", query)
+		return nil
+	}
+	own := []string{tied[0], tied[1], oldest}
+	for _, tc := range []struct {
+		query string
+		want  [][]string
+	}{
+		{"limit=2", [][]string{own[:2], own[2:]}},
+		{"limit=2&view=timeline", [][]string{own[:2], own[2:]}},
+		// An exact fit ends without an empty page.
+		{"limit=3", [][]string{own}},
+		{"limit=1", [][]string{own[:1], own[1:2], own[2:]}},
+		{"limit=2&scope=subtree", [][]string{own[:2], {childRun, oldest}}},
+		{"limit=3&scope=subtree&view=timeline", [][]string{{own[0], own[1], childRun}, {oldest}}},
+	} {
+		if got := walk(tc.query); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: pages = %v, want %v", tc.query, got, tc.want)
+		}
+	}
+	for _, run := range runsRequest(t, f.parentID, "limit=2&scope=subtree") {
+		if run.IssueIdentifier == "" || run.IssueTitle == "" {
+			t.Errorf("paged subtree run is missing its issue: %+v", run)
+		}
+	}
+	if got := runsRequest(t, f.parentID, "limit=2&active=true"); len(got) != 1 || got[0].Status != "running" {
+		t.Errorf("active page = %+v, want the running one", got)
+	}
+
+	// Without limit the whole history still comes back, with no cursor.
+	full := runsResponse(t, f.parentID, "").Want(http.StatusOK)
+	var runs []AgentTaskResponse
+	full.JSON(&runs)
+	if got, want := taskIDs(runs), sortedCopy(own...); !sameIDs(got, want) || full.Header().Get(HeaderTaskRunsNextCursor) != "" {
+		t.Errorf("unpaged history = %v (cursor %q), want %v and none", got, full.Header().Get(HeaderTaskRunsNextCursor), want)
+	}
+
+	for _, query := range []string{"limit=0", "limit=x", "limit=2&before=x", "before=" + url.QueryEscape("2026-01-01T00:00:00Z|"+oldest)} {
+		runsResponse(t, f.parentID, query).Want(http.StatusBadRequest)
+	}
+}
+
+func TestListTasksByIssuePageCaps(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newFamilyFixture(t)
+	dbfx.Exec(t, `INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, comment_thread_id)
+		SELECT $1, $2, $3, 'running', gen_random_uuid() FROM generate_series(1, $4::int)`,
+		f.agentID, handlerTestRuntimeID(t), f.childA, maxTaskRunsPageLimit+1)
+	dbfx.Cleanup(t, testutil.DeleteTasksWhere("issue_id = $1"), f.childA)
+
+	if got := len(runsRequest(t, f.childA, "limit=500")); got != maxTaskRunsPageLimit {
+		t.Errorf("limit=500 returned %d runs, want the %d maximum", got, maxTaskRunsPageLimit)
+	}
+	if got := len(familyRequest(t, f.childA, "scope=family&limit=100")); got != familyActiveRunCap {
+		t.Errorf("family read returned %d runs, want its own cap of %d", got, familyActiveRunCap)
+	}
+}
+
+// A reader that holds the start of a run's log asks for the rest by seq.
+func TestListTaskMessagesSinceReturnsTail(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newFamilyFixture(t)
+	taskID := f.task(t, f.childA, "running")
+	dbfx.Exec(t, `INSERT INTO task_message (task_id, seq, type, tool, output)
+		VALUES ($1, 1, 'tool_use', 'Bash', NULL), ($1, 2, 'tool_result', 'Bash', 'two'), ($1, 3, 'tool_result', 'Bash', 'three')`, taskID)
+	dbfx.Cleanup(t, `DELETE FROM task_message WHERE task_id = $1`, taskID)
+
+	req := withURLParam(newRequest(http.MethodGet, "/api/tasks/"+taskID+"/messages?since=1", nil), "taskId", taskID)
+	req = req.WithContext(middleware.SetMemberContext(req.Context(), testWorkspaceID, db.Member{}))
+	var tail []protocol.TaskMessagePayload
+	testutil.Call(t, testHandler.ListTaskMessagesByUser, req).Want(http.StatusOK).JSON(&tail)
+	if len(tail) != 2 || tail[0].Seq != 2 || tail[0].Output != "two" || tail[1].Seq != 3 || tail[1].Output != "three" {
+		t.Fatalf("since=1 = %+v, want seqs 2 and 3 with their output", tail)
 	}
 }

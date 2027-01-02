@@ -70,7 +70,7 @@ describe("execution log in the issue sidebar", () => {
   it("waits for the sub-issue runs when the saved choice includes them", async () => {
     useExecutionLogStore.setState({ includeSubIssues: true });
     const { listRuns, answerRuns } = renderSidebar({ subIssues: [child] });
-    expect(listRuns).toHaveBeenCalledExactlyOnceWith("issue-1", true, { view: "timeline" });
+    expect(listRuns).toHaveBeenCalledExactlyOnceWith("issue-1", true, { view: "timeline", pageSize: 50 });
     expect(shown("execution_log")).toBe(false);
     expect(shown("metadata")).toBe(false);
     await answerRuns();

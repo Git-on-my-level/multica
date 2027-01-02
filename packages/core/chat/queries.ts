@@ -382,6 +382,36 @@ export function myChatWakeupsOptions(wsId: string) {
 }
 
 /**
+ * The seq a cached log is complete up to, or undefined when it must be read
+ * whole. Live frames can land past a hole (a reconnect, or frames written
+ * before the subscription), so this is the end of the unbroken run from the
+ * first message, not the highest seq held. A call held without its details also
+ * ends it: a reader allowed them gets the full copy from the server.
+ */
+export function completeTaskMessageSeq(
+  messages: readonly TaskMessagePayload[] | undefined,
+): number | undefined {
+  let seq = 0;
+  for (const message of messages ?? []) {
+    if (message.seq !== seq + 1 || message.details_hidden) break;
+    seq = message.seq;
+  }
+  return seq || undefined;
+}
+
+/**
+ * Reads what a task's cached log is missing and returns the log whole. The
+ * cached part is joined here rather than left to `structuralSharing`, so the
+ * result is complete even if the entry is dropped while the request runs.
+ */
+export async function fetchTaskMessages(qc: QueryClient, taskId: string): Promise<TaskMessagePayload[]> {
+  const cached = qc.getQueryData<TaskMessagePayload[]>(chatKeys.taskMessages(taskId));
+  const since = completeTaskMessageSeq(cached);
+  if (since === undefined) return api.listTaskMessages(taskId);
+  return unionTaskMessagesBySeq(cached, await api.listTaskMessages(taskId, { since }));
+}
+
+/**
  * Timeline for a single task — rendered by both the live chat view (while a
  * task is running) and AssistantMessage (for completed tasks). WS
  * `task:message` events seed this cache in real time via useRealtimeSync.
@@ -389,7 +419,7 @@ export function myChatWakeupsOptions(wsId: string) {
 export function taskMessagesOptions(taskId: string) {
   return queryOptions({
     queryKey: chatKeys.taskMessages(taskId),
-    queryFn: () => api.listTaskMessages(taskId),
+    queryFn: ({ client }) => fetchTaskMessages(client, taskId),
     enabled: isTaskMessageTaskId(taskId),
     staleTime: Infinity,
     // Every write to this cache — this fetch, a backfill, or a realtime batch —

@@ -2286,6 +2286,8 @@ export class ApiClient {
     if (params?.blocked) search.set("blocked", "true");
     if (params?.limit) search.set("limit", String(params.limit));
     if (params?.offset) search.set("offset", String(params.offset));
+    if (params?.include_total === false) search.set("include_total", "false");
+    if (params?.omit_body) search.set("omit_body", "1");
     if (params?.workspace_id) search.set("workspace_id", params.workspace_id);
     if (params?.q?.trim()) search.set("q", params.q.trim());
     if (params?.status) search.set("status", params.status);
@@ -4320,8 +4322,10 @@ export class ApiClient {
     return this.fetch(`/api/agent-run-counts`);
   }
 
-  async listTaskMessages(taskId: string): Promise<TaskMessagePayload[]> {
-    const raw = await this.fetch<unknown>(`/api/tasks/${taskId}/messages`);
+  /** `since` returns only the messages after that seq. */
+  async listTaskMessages(taskId: string, options?: { since?: number }): Promise<TaskMessagePayload[]> {
+    const query = options?.since === undefined ? "" : `?since=${options.since}`;
+    const raw = await this.fetch<unknown>(`/api/tasks/${taskId}/messages${query}`);
     return parseWithFallback<TaskMessagePayload[]>(raw, TaskMessageListSchema, [], {
       endpoint: "GET /api/tasks/:id/messages",
     });
@@ -4355,15 +4359,35 @@ export class ApiClient {
     ).usage;
   }
 
-  async listTasksByIssue(issueId: string, includeDescendants = false, options?: { view: "timeline" }): Promise<AgentTask[]> {
-    const search = new URLSearchParams();
-    if (includeDescendants) search.set("scope", "subtree");
-    if (options?.view) search.set("view", options.view);
-    const query = search.size ? `?${search}` : "";
-    const raw = await this.fetch<unknown>(`/api/issues/${issueId}/task-runs${query}`);
-    return parseWithFallback<AgentTask[]>(raw, AgentTaskListSchema, [], {
-      endpoint: "GET /api/issues/:id/task-runs",
-    });
+  /**
+   * An issue's whole run history. With `pageSize` it is read in pages of that
+   * size, so no single response carries a long history; callers still get every
+   * run, since spend totals, run counts and comment links need all of them. A
+   * server without paging ignores the parameters and answers in one response.
+   */
+  async listTasksByIssue(
+    issueId: string,
+    includeDescendants = false,
+    options?: { view?: "timeline"; pageSize?: number },
+  ): Promise<AgentTask[]> {
+    const tasks: AgentTask[] = [];
+    let before: string | null = null;
+    for (;;) {
+      const search = new URLSearchParams();
+      if (includeDescendants) search.set("scope", "subtree");
+      if (options?.view) search.set("view", options.view);
+      if (options?.pageSize) search.set("limit", String(options.pageSize));
+      if (before) search.set("before", before);
+      const query = search.size ? `?${search}` : "";
+      const response = await this.fetchRaw(`/api/issues/${issueId}/task-runs${query}`);
+      const raw: unknown = await response.json();
+      tasks.push(...parseWithFallback<AgentTask[]>(raw, AgentTaskListSchema, [], {
+        endpoint: "GET /api/issues/:id/task-runs",
+      }));
+      const next: string | null = response.headers.get("X-Task-Runs-Next-Cursor");
+      if (!options?.pageSize || !next || next === before) return tasks;
+      before = next;
+    }
   }
 
   async retryTaskSupplement(issueId: string, taskId: string, commentId: string): Promise<void> {

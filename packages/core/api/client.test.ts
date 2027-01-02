@@ -1410,6 +1410,54 @@ describe("ApiClient", () => {
     expect(String(fetch.mock.calls[1]?.[0])).toBe("https://api.example.test/api/issues/issue-1/task-runs");
   });
 
+  it("reads every page of an issue's runs and ends at the last cursor", async () => {
+    const cursor = "2026-09-24T01:02:03.123456Z|00000000-0000-0000-0000-000000000001";
+    const page = (id: string, next?: string) => new Response(
+      JSON.stringify([{ id, status: "completed" }]),
+      { headers: next ? { "X-Task-Runs-Next-Cursor": next } : {} },
+    );
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(page("task-2", cursor))
+      .mockResolvedValueOnce(page("task-1"));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+
+    const tasks = await client.listTasksByIssue("issue-1", false, { view: "timeline", pageSize: 50 });
+
+    expect(tasks.map((task) => task.id)).toEqual(["task-2", "task-1"]);
+    const requests = fetchMock.mock.calls.map(([url]) => Object.fromEntries(new URL(url as string).searchParams));
+    expect(requests).toEqual([
+      { view: "timeline", limit: "50" },
+      { view: "timeline", limit: "50", before: cursor },
+    ]);
+  });
+
+  it("takes an older server's unpaged run history as complete", async () => {
+    const runs = Array.from({ length: 60 }, (_, i) => ({ id: `task-${i}`, status: "completed" }));
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(runs)));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+    await expect(client.listTasksByIssue("issue-1", false, { pageSize: 50 })).resolves.toHaveLength(60);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends the optional list and transcript parameters only when asked", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) =>
+      new Response(url.includes("/messages") ? "[]" : JSON.stringify({ issues: [], total: 0 })));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+    await client.listIssues({ limit: 5, include_total: false, omit_body: true });
+    await client.listIssues({ limit: 5, include_total: true });
+    await client.listTaskMessages("task-1", { since: 7 });
+    await client.listTaskMessages("task-1");
+    expect(fetchMock.mock.calls.map(([url]) => String(url).replace("https://api.example.test", ""))).toEqual([
+      "/api/issues?limit=5&include_total=false&omit_body=1",
+      "/api/issues?limit=5",
+      "/api/tasks/task-1/messages?since=7",
+      "/api/tasks/task-1/messages",
+    ]);
+  });
+
   it("preserves planned and delivered comment coverage from issue task runs", async () => {
     vi.stubGlobal(
       "fetch",

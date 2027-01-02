@@ -393,7 +393,7 @@ describe("IssueAgentHeaderChip", () => {
     await waitFor(() => {
       expect(screen.getAllByTestId("event")).toHaveLength(1);
     });
-    expect(listTaskMessages).toHaveBeenCalledWith(LIVE_TASK_ID);
+    expect(listTaskMessages).toHaveBeenCalledWith(LIVE_TASK_ID, { since: 1 });
 
     mockState.tasks = [];
     rerender(

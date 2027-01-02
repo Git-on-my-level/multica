@@ -1,8 +1,11 @@
 -- name: ListIssueBlockers :many
--- The view is read once per issue (MUL-11540). Matched against the array, the
+-- Blockers are read once per issue (MUL-11540). Matched against the array, the
 -- generic plan of a cached statement found the stage branch's issues by
 -- scanning the workspace's whole idx_issue_workspace_position range. With one
--- issue id at a time, every branch looks the issue up by key. OFFSET 0 keeps
+-- issue id at a time, every branch looks the issue up by key. The branches are
+-- those of effective_issue_blocker, each filtered by the issue itself: keep
+-- them in step with the view, including that a manual edge the stages already
+-- imply reads only as the stage relation. OFFSET 0 keeps
 -- the planner from flattening the subquery into a join over every blocker and
 -- sub-issue in the workspace; DISTINCT keeps ANY's handling of a repeated id.
 -- A single issue reads through ListIssueBlockersForIssue instead.
@@ -10,8 +13,19 @@ SELECT b.issue_id,i.id,i.number,i.title,i.status,i.project_id,COALESCE(p.visibil
  (i.status IN ('done','cancelled') OR EXISTS(SELECT 1 FROM issue_status s WHERE s.workspace_id=i.workspace_id AND s.key=i.status AND s.category IN ('done','closed'))) AS closed
 FROM (SELECT DISTINCT unnest(sqlc.arg('issue_ids')::uuid[])) AS t(issue_id)
 CROSS JOIN LATERAL (
- SELECT e.* FROM effective_issue_blocker e
- WHERE e.workspace_id = sqlc.arg('workspace_id') AND e.issue_id = t.issue_id
+ SELECT m.issue_id,m.blocker_issue_id,'manual'::text AS via
+ FROM issue_blocker m
+ WHERE m.workspace_id = sqlc.arg('workspace_id') AND m.issue_id = t.issue_id
+ AND NOT EXISTS(SELECT 1 FROM issue c JOIN issue s ON s.workspace_id=c.workspace_id
+  AND s.parent_issue_id=c.parent_issue_id AND s.stage<c.stage
+  WHERE c.workspace_id = sqlc.arg('workspace_id') AND c.id = t.issue_id AND s.id=m.blocker_issue_id
+  AND c.stage IS NOT NULL AND s.stage IS NOT NULL)
+ UNION ALL
+ SELECT c.id,s.id,'stage'::text
+ FROM issue c JOIN issue s ON s.workspace_id=c.workspace_id
+  AND s.parent_issue_id=c.parent_issue_id AND s.stage<c.stage
+ WHERE c.workspace_id = sqlc.arg('workspace_id') AND c.id = t.issue_id
+ AND c.parent_issue_id IS NOT NULL AND c.stage IS NOT NULL AND s.stage IS NOT NULL
  OFFSET 0
 ) b
 JOIN issue i ON i.id=b.blocker_issue_id AND i.workspace_id=sqlc.arg('workspace_id')
@@ -31,12 +45,27 @@ WHERE b.workspace_id = sqlc.arg('workspace_id') AND b.issue_id = sqlc.arg('issue
 ORDER BY b.via,i.number;
 
 -- name: ListIssueDependents :many
--- The reverse of ListIssueBlockers: the issues that wait on one issue.
+-- The reverse of ListIssueBlockers: the issues that wait on one issue. Each
+-- branch of effective_issue_blocker is filtered by the blocker itself.
 SELECT i.id,i.number,i.title,i.status,i.project_id,COALESCE(p.visibility='private',false)::boolean AS private,b.via,
  (i.status IN ('done','cancelled') OR EXISTS(SELECT 1 FROM issue_status s WHERE s.workspace_id=i.workspace_id AND s.key=i.status AND s.category IN ('done','closed'))) AS closed
-FROM effective_issue_blocker b JOIN issue i ON i.id=b.issue_id AND i.workspace_id=b.workspace_id
-LEFT JOIN project p ON p.id=i.project_id AND p.workspace_id=i.workspace_id
-WHERE b.workspace_id = sqlc.arg('workspace_id') AND b.blocker_issue_id = sqlc.arg('issue_id')
+FROM (
+ SELECT m.issue_id,'manual'::text AS via
+ FROM issue_blocker m
+ WHERE m.workspace_id = sqlc.arg('workspace_id') AND m.blocker_issue_id = sqlc.arg('issue_id')
+ AND NOT EXISTS(SELECT 1 FROM issue c JOIN issue s ON s.workspace_id=c.workspace_id
+  AND s.parent_issue_id=c.parent_issue_id AND s.stage<c.stage
+  WHERE c.workspace_id = sqlc.arg('workspace_id') AND c.id=m.issue_id AND s.id = sqlc.arg('issue_id')
+  AND c.stage IS NOT NULL AND s.stage IS NOT NULL)
+ UNION ALL
+ SELECT c.id,'stage'::text
+ FROM issue s JOIN issue c ON c.workspace_id=s.workspace_id
+  AND c.parent_issue_id=s.parent_issue_id AND s.stage<c.stage
+ WHERE s.workspace_id = sqlc.arg('workspace_id') AND s.id = sqlc.arg('issue_id')
+ AND s.parent_issue_id IS NOT NULL AND s.stage IS NOT NULL AND c.stage IS NOT NULL
+) b
+JOIN issue i ON i.id=b.issue_id AND i.workspace_id = sqlc.arg('workspace_id')
+LEFT JOIN project p ON p.id=i.project_id AND p.workspace_id = sqlc.arg('workspace_id')
 ORDER BY b.via,i.number;
 
 -- name: HasOpenIssueBlockers :one

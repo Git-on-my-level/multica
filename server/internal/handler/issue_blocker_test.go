@@ -585,3 +585,54 @@ func TestIssueBlockerRemovalRequiresBlockerVisibility(t *testing.T) {
 		})
 	}
 }
+
+// Three sub-issues in stages 1-3, where the last also has a manual edge to the
+// first: the list, the detail and the reverse read each name a blocker once.
+func TestIssueBlockerThreeStagesListEachBlockerOnce(t *testing.T) {
+	projectID := dbfx.Project(t, "staged siblings "+uuid.NewString())
+	parent := blockerTestIssue(t, map[string]any{"status": "todo", "project_id": projectID})
+	staged := func(stage int, blockedBy ...string) IssueResponse {
+		return blockerTestIssue(t, map[string]any{"status": "todo", "project_id": projectID, "parent_issue_id": parent.ID, "stage": stage, "blocked_by": blockedBy})
+	}
+	first := staged(1)
+	second := staged(2)
+	third := staged(3, first.ID)
+
+	summary := func(refs []IssueBlockerResponse) string {
+		out := make([]string, len(refs))
+		for i, ref := range refs {
+			out[i] = ref.ID + " " + ref.Via
+		}
+		return strings.Join(out, ", ")
+	}
+	var page struct {
+		Issues []IssueResponse `json:"issues"`
+	}
+	testutil.Call(t, testHandler.ListIssues, newRequest("GET", "/api/issues?workspace_id="+testWorkspaceID+"&project_id="+projectID, nil)).Want(http.StatusOK).JSON(&page)
+	listed := map[string]string{}
+	for _, issue := range page.Issues {
+		listed[issue.ID] = summary(issue.BlockedBy)
+	}
+	for _, tc := range []struct {
+		name, id, blockedBy, blocking string
+	}{
+		{"parent", parent.ID, "", ""},
+		{"first", first.ID, "", second.ID + " stage, " + third.ID + " stage"},
+		{"second", second.ID, first.ID + " stage", third.ID + " stage"},
+		{"third", third.ID, first.ID + " stage, " + second.ID + " stage", ""},
+	} {
+		if got := listed[tc.id]; got != tc.blockedBy {
+			t.Errorf("%s in the list waits on %q, want %q", tc.name, got, tc.blockedBy)
+		}
+		var detail IssueResponse
+		testutil.Call(t, testHandler.GetIssue, withURLParam(newRequest("GET", "/api/issues/"+tc.id, nil), "id", tc.id)).Want(http.StatusOK).JSON(&detail)
+		if got := summary(detail.BlockedBy); got != tc.blockedBy {
+			t.Errorf("%s waits on %q, want %q", tc.name, got, tc.blockedBy)
+		}
+		if detail.Blocking == nil {
+			t.Errorf("%s: detail has no blocking list", tc.name)
+		} else if got := summary(*detail.Blocking); got != tc.blocking {
+			t.Errorf("%s blocks %q, want %q", tc.name, got, tc.blocking)
+		}
+	}
+}

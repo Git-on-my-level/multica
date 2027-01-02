@@ -562,7 +562,7 @@ describe("IssueActionsDropdown", () => {
 
     fireEvent.click(screen.getByTestId("trigger"));
     await waitFor(() => {
-      expect(listTasksByIssueMock).toHaveBeenCalledWith("issue-1", false, { view: "timeline" });
+      expect(listTasksByIssueMock).toHaveBeenCalledWith("issue-1", false, { view: "timeline", pageSize: 50 });
     });
     fireEvent.click(await screen.findByText("Copy local working directory path"));
 

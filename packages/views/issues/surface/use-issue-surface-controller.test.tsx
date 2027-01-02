@@ -677,6 +677,35 @@ describe("useIssueSurfaceController", () => {
     expect(result.current.isEmpty).toBe(false);
   });
 
+  it("loads property values in gantt mode only while a property filter needs them", async () => {
+    // The real endpoint leaves the bag empty under omit_body; matching the
+    // filter against that would hide every issue.
+    listIssues.mockImplementation(async (params) => ({
+      issues: [{
+        ...makeIssue({ id: "issue-1", status: "todo" }),
+        start_date: "2026-05-01",
+        properties: (params?.omit_body ? {} : { "prop-1": "option-1" }) as Issue["properties"],
+      }],
+      total: 1,
+    }));
+    const store = getIssueSurfaceViewStore("project:p1").getState();
+    const { result } = renderHook(
+      () =>
+        useIssueSurfaceController({
+          scope: { type: "project", projectId: "p1" },
+          modes: ["gantt"],
+        }),
+      { wrapper: makeWrapper(qc, "project:p1") },
+    );
+    await waitFor(() => expect(result.current.filteredGanttIssues).toHaveLength(1));
+    expect(listIssues.mock.lastCall?.[0]).toMatchObject({ scheduled: true, omit_body: true });
+
+    act(() => store.togglePropertyFilter("prop-1", "option-1"));
+    await waitFor(() => expect(listIssues.mock.lastCall?.[0]).not.toHaveProperty("omit_body"));
+    await waitFor(() => expect(result.current.filteredGanttIssues).toHaveLength(1));
+    act(() => store.togglePropertyFilter("prop-1", "option-1"));
+  });
+
   it.each([
     ["list", "filter"],
     ["list", "flat search"],

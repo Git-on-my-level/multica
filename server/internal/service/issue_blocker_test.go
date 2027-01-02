@@ -401,3 +401,45 @@ func TestUnparkingStatusDoesNotRetroactivelyTriggerBlockersOrStages(t *testing.T
 		})
 	}
 }
+
+// The startup backfill arms at most 100 issues per tick and is done only once a
+// pass comes up short.
+func TestIssueBlockerBackfillRunsInBatches(t *testing.T) {
+	f, s, _, _ := wakeFixture(t)
+	ctx := t.Context()
+	const waiting = 101
+	// One pair of staged sub-issues per parent; the second waits on the first.
+	f.Cleanup(t, "DELETE FROM issue WHERE workspace_id=$1 AND title LIKE 'backfill %'", f.WorkspaceID)
+	f.Cleanup(t, "DELETE FROM issue_wakeup WHERE workspace_id=$1", f.WorkspaceID)
+	f.Exec(t, `INSERT INTO issue(id,workspace_id,title,status,priority,creator_type,creator_id,position,number)
+ SELECT md5($1||'-'||n)::uuid,$1::uuid,'backfill parent','todo','none','member',$2,0,10000+n FROM generate_series(1,$3::int) n`, f.WorkspaceID, f.UserID, waiting)
+	// Without statistics on a fresh database, each row's triggers pick slow plans.
+	f.Exec(t, "ANALYZE issue, issue_blocker, issue_status, issue_wakeup")
+	f.Exec(t, `INSERT INTO issue(workspace_id,title,status,priority,creator_type,creator_id,position,number,parent_issue_id,stage)
+ SELECT $1::uuid,'backfill stage '||stage,'todo','none','member',$2,0,10000+stage*1000+n,md5($1||'-'||n)::uuid,stage
+ FROM generate_series(1,$3::int) n,generate_series(1,2) stage`, f.WorkspaceID, f.UserID, waiting)
+	// The issue triggers armed them; the backfill is for issues that predate those.
+	f.Exec(t, "DELETE FROM issue_wakeup WHERE workspace_id=$1", f.WorkspaceID)
+
+	armed := func() int {
+		return f.Count(t, "SELECT count(*) FROM issue_wakeup WHERE workspace_id=$1 AND system_rule='blockers_done'", f.WorkspaceID)
+	}
+	if err := s.backfillBlockerRules(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := armed(); n > 100 || s.blockersBackfilled.Load() {
+		t.Fatalf("first pass armed %d issues, finished=%v; want at most 100 and another pass", n, s.blockersBackfilled.Load())
+	}
+	// Other packages' issues may share the passes, so run until it reports done.
+	for range 50 {
+		if s.blockersBackfilled.Load() {
+			break
+		}
+		if err := s.backfillBlockerRules(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := armed(); n != waiting || !s.blockersBackfilled.Load() {
+		t.Fatalf("backfill armed %d issues, finished=%v; want %d", n, s.blockersBackfilled.Load(), waiting)
+	}
+}

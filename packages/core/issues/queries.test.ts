@@ -477,7 +477,8 @@ describe("issueListOptions", () => {
     await fetchList();
 
     expect(listIssues).toHaveBeenCalledTimes(1);
-    expect(listIssues).toHaveBeenCalledWith({ limit: ISSUE_PAGE_SIZE, offset: 0 });
+    // Each bucket counts its own rows, so the server is asked not to count.
+    expect(listIssues).toHaveBeenCalledWith({ limit: ISSUE_PAGE_SIZE, offset: 0, include_total: false });
   });
 
   it("puts each issue in its own category's bucket only", async () => {
@@ -549,10 +550,24 @@ describe("projectGanttIssuesOptions", () => {
     expect(listIssues).toHaveBeenCalledWith({
       project_id: PROJECT_ID,
       scheduled: true,
+      omit_body: true,
       limit: PROJECT_GANTT_PAGE_LIMIT,
       offset: 0,
     });
     expect(data).toHaveLength(2);
+  });
+
+  it("reads property values, under their own cache key, when a property filter needs them", async () => {
+    const listIssues = vi
+      .fn<(params?: ListIssuesParams) => Promise<ListIssuesResponse>>()
+      .mockResolvedValue({ issues: [makeIssue(1)], total: 1 });
+    installFakeApi(listIssues);
+
+    const filtered = projectGanttIssuesOptions(WS_ID, PROJECT_ID, undefined, true);
+    await qc.fetchQuery(filtered);
+
+    expect(listIssues.mock.calls[0]![0]).not.toHaveProperty("omit_body");
+    expect(filtered.queryKey).not.toEqual(projectGanttIssuesOptions(WS_ID, PROJECT_ID).queryKey);
   });
 
   it("loops through pages until total is satisfied (no silent truncation)", async () => {

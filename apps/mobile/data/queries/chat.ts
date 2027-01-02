@@ -71,27 +71,57 @@ export const pendingChatTaskOptions = (sessionId: string | null) =>
     staleTime: Infinity,
   });
 
+function mergeTaskMessages(
+  existing: TaskMessagePayload[] | undefined,
+  incoming: TaskMessagePayload[],
+): TaskMessagePayload[] {
+  const bySeq = new Map((existing ?? []).map((m) => [m.seq, m]));
+  let changed = !existing;
+  for (const message of incoming) {
+    if (bySeq.get(message.seq) !== message) changed = true;
+    bySeq.set(message.seq, message);
+  }
+  if (!changed) return existing!;
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+/**
+ * The seq a cached log is complete up to, or undefined when it must be read
+ * whole. Mirrors `completeTaskMessageSeq` in `packages/core/chat/queries.ts`:
+ * live frames can land past a hole, and a call held without its details may
+ * have a full copy on the server.
+ */
+export function completeTaskMessageSeq(
+  messages: readonly TaskMessagePayload[] | undefined,
+): number | undefined {
+  let seq = 0;
+  for (const message of messages ?? []) {
+    if (message.seq !== seq + 1 || message.details_hidden) break;
+    seq = message.seq;
+  }
+  return seq || undefined;
+}
+
 export const taskMessagesOptions = (taskId: string | null | undefined) =>
   queryOptions({
     queryKey: chatKeys.taskMessages(taskId ?? ""),
-    queryFn: ({ signal }) => api.listTaskMessages(taskId!, { signal }),
+    queryFn: async ({ client, signal }) => {
+      const cached = client.getQueryData<TaskMessagePayload[]>(chatKeys.taskMessages(taskId!));
+      const since = completeTaskMessageSeq(cached);
+      if (since === undefined) return api.listTaskMessages(taskId!, { signal });
+      const tail = await api.listTaskMessages(taskId!, { signal, since });
+      // Join the cached part here: the entry can be dropped while this runs.
+      return mergeTaskMessages(cached, tail);
+    },
     enabled: isTaskMessageTaskId(taskId),
     staleTime: Infinity,
     // A backfill can snapshot before a live frame is persisted. Keep both
     // sets of seqs so its later response cannot erase the realtime tail.
-    structuralSharing: (previous, incoming) => {
-      const existing = previous as TaskMessagePayload[] | undefined;
-      const bySeq = new Map(
-        (existing ?? []).map((m) => [m.seq, m]),
-      );
-      let changed = !existing;
-      for (const message of incoming as TaskMessagePayload[]) {
-        if (bySeq.get(message.seq) !== message) changed = true;
-        bySeq.set(message.seq, message);
-      }
-      if (!changed) return existing!;
-      return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
-    },
+    structuralSharing: (previous, incoming) =>
+      mergeTaskMessages(
+        previous as TaskMessagePayload[] | undefined,
+        incoming as TaskMessagePayload[],
+      ),
   });
 
 export const runTranscriptMessagesOptions = (taskId: string | null | undefined) =>
