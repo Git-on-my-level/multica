@@ -802,6 +802,7 @@ describe("WSClient task subscriptions", () => {
     ws.setAuth("tok", "acme");
     ws.connect();
     expect(new URL(FakeWebSocket.lastUrl!).searchParams.get("task_messages")).toBe("subscribed");
+    expect(new URL(FakeWebSocket.lastUrl!).searchParams.get("task_message_batches")).toBe("1");
     ws.disconnect();
   });
 
