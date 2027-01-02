@@ -1576,18 +1576,9 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 	}
 	if !taskExists {
 		if capErr := s.Tasks.guardBlockedRunCap(ctx, q, issue.ID, humanWake); errors.Is(capErr, ErrBlockedRunCap) {
-			if timedOut {
-				// The deadline ends the rule, so there is no later try.
-				if err = q.DiscardWakeupReceipts(ctx, w.ID); err != nil {
-					return err
-				}
-				if err = q.AdvanceIssueWakeup(ctx, db.AdvanceIssueWakeupParams{ID: w.ID, Enabled: false, LastError: wakeupLastError(capErr)}); err != nil {
-					return err
-				}
-				if err = markTimedOut(); err != nil {
-					return err
-				}
-			} else if err = deferCappedWakeup(ctx, q, w, next, now, capErr); err != nil {
+			// A rule at its deadline stays on and holds its inputs too. It ends, and
+			// its timeline says so, in the pass that starts the run.
+			if err = deferCappedWakeup(ctx, q, w, next, now, capErr); err != nil {
 				return err
 			}
 			return commit()
