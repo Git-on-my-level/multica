@@ -1460,3 +1460,61 @@ func TestUnparkingStatusDoesNotRetroactivelyTriggerDelegatedFailureRecovery(t *t
 		t.Fatalf("pre-toggle recovery tasks after post-toggle sweep = %d, want 0", n)
 	}
 }
+
+type failBeginTxStarter struct{ err error }
+
+func (s failBeginTxStarter) Begin(context.Context) (pgx.Tx, error) { return nil, s.err }
+
+// A retry that errors is undecided, not declined: resetting the issue to todo
+// would lose the run. A later call must still be able to create the retry.
+func TestHandleFailedTasksRetryErrorKeepsIssueInProgress(t *testing.T) {
+	f, svc := seedDelegatedFailureFixture(t)
+	ctx := context.Background()
+	fx := dbfx.New(f.pool, f.workspaceID, f.userID)
+	fx.Exec(t, `UPDATE agent_runtime SET metadata=$2 WHERE id=$1`, f.runtimeID, sameSessionRetryCapabilities)
+	fx.Exec(t, `UPDATE issue SET status='in_progress' WHERE id=$1`, f.workerIssue)
+	exhausted := f.insertOrphanedWorkerTask(t, 2, 2)
+	retryable := f.insertOrphanedWorkerTask(t, 1, 2)
+	fx.Cleanup(t, `DELETE FROM agent_task_queue WHERE parent_task_id = $1`, retryable.ID)
+	issueStatus := func() (status string) {
+		t.Helper()
+		if err := f.pool.QueryRow(ctx, `SELECT status FROM issue WHERE id=$1`, f.workerIssue).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		return status
+	}
+
+	// The exhausted sibling comes first: it must not reset the shared issue
+	// ahead of the unresolved retry either.
+	broken := NewTaskService(svc.Queries, failBeginTxStarter{errors.New("injected begin failure")}, nil, events.New())
+	if retried := broken.HandleFailedTasks(ctx, []db.AgentTaskQueue{exhausted, retryable}); retried != 0 {
+		t.Fatalf("HandleFailedTasks retried = %d, want 0", retried)
+	}
+	if got := issueStatus(); got != "in_progress" {
+		t.Fatalf("issue status after a retry error = %q, want in_progress", got)
+	}
+
+	if retried := svc.HandleFailedTasks(ctx, []db.AgentTaskQueue{retryable}); retried != 1 {
+		t.Fatalf("HandleFailedTasks retried = %d, want 1", retried)
+	}
+	var children int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM agent_task_queue WHERE parent_task_id=$1`, retryable.ID).Scan(&children); err != nil {
+		t.Fatal(err)
+	}
+	if got := issueStatus(); children != 1 || got != "in_progress" {
+		t.Fatalf("after recovery: children=%d status=%q, want 1 and in_progress", children, got)
+	}
+}
+
+// One transient error is absorbed by the second attempt within the same call.
+func TestHandleFailedTasksRetriesTransientRetryErrorOnce(t *testing.T) {
+	f, svc := seedDelegatedFailureFixture(t)
+	fx := dbfx.New(f.pool, f.workspaceID, f.userID)
+	fx.Exec(t, `UPDATE agent_runtime SET metadata=$2 WHERE id=$1`, f.runtimeID, sameSessionRetryCapabilities)
+	retryable := f.insertOrphanedWorkerTask(t, 1, 2)
+	fx.Cleanup(t, `DELETE FROM agent_task_queue WHERE parent_task_id = $1`, retryable.ID)
+	flaky := NewTaskService(svc.Queries, &failNthBeginTxStarter{inner: f.pool, failOn: 1}, nil, events.New())
+	if retried := flaky.HandleFailedTasks(t.Context(), []db.AgentTaskQueue{retryable}); retried != 1 {
+		t.Fatalf("HandleFailedTasks retried = %d, want 1", retried)
+	}
+}

@@ -152,7 +152,7 @@ func TestRetryEligibleDaemonShutdownTransitions(t *testing.T) {
 					}
 				} else {
 					fx.Exec(t, `UPDATE agent_task_queue SET session_id = NULLIF($2, ''), work_dir = '/tmp/existing-work' WHERE id = $1`, parentUUID, tc.session)
-					lost, retried, err := svc.RecoverOrphanedTasksForRuntime(ctx, util.MustParseUUID(runtime))
+					lost, retried, err := svc.RecoverOrphanedTasksForRuntime(ctx, util.MustParseUUID(runtime), pgtype.Timestamptz{})
 					if err != nil || len(lost) != 1 {
 						t.Fatalf("recover orphan: %v, %v", lost, err)
 					}
@@ -281,7 +281,7 @@ func TestRetryEligibleDaemonShutdownPreservesUnlaunchedChild(t *testing.T) {
 	fx.Cleanup(t, `DELETE FROM agent_task_queue WHERE parent_task_id=$1`, dispatched)
 
 	svc := NewTaskService(db.New(pool), pool, nil, events.New())
-	lost, retried, err := svc.RecoverOrphanedTasksForRuntime(ctx, util.MustParseUUID(runtime))
+	lost, retried, err := svc.RecoverOrphanedTasksForRuntime(ctx, util.MustParseUUID(runtime), pgtype.Timestamptz{})
 	if err != nil || len(lost) != 1 || lost[0].Error.String != "daemon restarted before task launch" {
 		t.Fatalf("unlaunched task misclassified: %v, %v", lost, err)
 	}

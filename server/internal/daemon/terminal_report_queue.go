@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/multica-ai/multica/server/pkg/protocol"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -219,6 +221,10 @@ func ensureTerminalReportDir(dir string) error {
 	return nil
 }
 
+// errTerminalReportConflict means the outbox already holds a different report for
+// the task. The original wins; the newcomer must not be replayed against it.
+var errTerminalReportConflict = errors.New("terminal report conflicts with the original pending payload")
+
 func (s *terminalReportStore) enqueue(report terminalTaskReport) error {
 	record, err := persistedTerminalReport(report, time.Now())
 	if err != nil {
@@ -241,7 +247,7 @@ func (s *terminalReportStore) enqueue(report terminalTaskReport) error {
 			return fmt.Errorf("existing terminal report %s is invalid: %w", name, decodeErr)
 		}
 		if existingReport != report {
-			return fmt.Errorf("terminal report for task %s conflicts with the original pending payload", report.taskID)
+			return fmt.Errorf("%w: task %s", errTerminalReportConflict, report.taskID)
 		}
 		return nil
 	} else if !errors.Is(readErr, os.ErrNotExist) {
@@ -718,13 +724,75 @@ func (d *Daemon) handleTerminalReportDeliveryError(ctx context.Context, item pen
 	return true
 }
 
-// replayPendingTerminalReports makes one delivery attempt per queued report.
+// rememberTerminalReport keeps a report the disk outbox could not take. Like the
+// outbox, the first report for a task wins.
+func (d *Daemon) rememberTerminalReport(report terminalTaskReport) {
+	d.terminalReportMu.Lock()
+	defer d.terminalReportMu.Unlock()
+	for _, held := range d.terminalReportMemory {
+		if held.taskID == report.taskID {
+			return
+		}
+	}
+	d.terminalReportMemory = append(d.terminalReportMemory, report)
+}
+
+func (d *Daemon) rememberedTerminalReports() []terminalTaskReport {
+	d.terminalReportMu.Lock()
+	defer d.terminalReportMu.Unlock()
+	return slices.Clone(d.terminalReportMemory)
+}
+
+// replayPendingTerminalReports makes one delivery attempt per undelivered
+// report: first those held only in memory, which a restart would lose, then the
+// disk outbox.
+func (d *Daemon) replayPendingTerminalReports(ctx context.Context) (pending, delivered int) {
+	memoryPending, memoryDelivered := d.replayRememberedTerminalReports(ctx)
+	diskPending, diskDelivered := d.replayPersistedTerminalReports(ctx)
+	return memoryPending + diskPending, memoryDelivered + diskDelivered
+}
+
+func (d *Daemon) replayRememberedTerminalReports(ctx context.Context) (pending, delivered int) {
+	reports := d.rememberedTerminalReports()
+	var sent atomic.Int64
+	var g errgroup.Group
+	g.SetLimit(terminalReportReplayWorkers)
+	for _, report := range reports {
+		g.Go(func() error {
+			if ctx.Err() != nil {
+				return nil
+			}
+			release, ok := d.beginTerminalReportDelivery(report.taskID)
+			if !ok {
+				return nil
+			}
+			defer release()
+			if err := d.sendTerminalTaskReport(ctx, report, nil); err != nil {
+				d.logger.Warn("in-memory terminal report remains queued",
+					"task", report.taskID, "kind", report.kind, "error", err)
+				return nil
+			}
+			d.terminalReportMu.Lock()
+			d.terminalReportMemory = slices.DeleteFunc(d.terminalReportMemory, func(held terminalTaskReport) bool {
+				return held.taskID == report.taskID
+			})
+			d.terminalReportMu.Unlock()
+			sent.Add(1)
+			return nil
+		})
+	}
+	_ = g.Wait()
+	delivered = int(sent.Load())
+	return len(reports) - delivered, delivered
+}
+
+// replayPersistedTerminalReports makes one delivery attempt per queued report.
 // A small fixed worker pool avoids one dead endpoint blocking every later task
 // for the HTTP client's full timeout while still bounding reconnect pressure.
 // The caller owns the outer backoff; each pending item gets exactly one HTTP
 // attempt. The one-time fail compensation after quarantine uses the normal
 // bounded terminal schedule because there will be no later replay for it.
-func (d *Daemon) replayPendingTerminalReports(ctx context.Context) (pending, delivered int) {
+func (d *Daemon) replayPersistedTerminalReports(ctx context.Context) (pending, delivered int) {
 	if d.terminalReports == nil {
 		return 0, 0
 	}

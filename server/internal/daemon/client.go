@@ -985,10 +985,18 @@ func (c *Client) PinTaskSession(ctx context.Context, taskID, sessionID, workDir 
 
 // RecoverOrphans tells the server to fail any dispatched/running tasks the
 // previous daemon process for this runtime left behind. The server will
-// auto-retry eligible tasks.
-func (c *Client) RecoverOrphans(ctx context.Context, runtimeID string) error {
-	return c.postJSON(ctx, fmt.Sprintf("/api/daemon/runtimes/%s/recover-orphans", runtimeID), map[string]any{}, nil)
+// auto-retry eligible tasks. Only work that began before the given time is
+// recovered, which is what makes retrying the call safe once this daemon has
+// started tasks of its own.
+func (c *Client) RecoverOrphans(ctx context.Context, runtimeID string, before time.Time) error {
+	return c.postJSONWithRetry(ctx, fmt.Sprintf("/api/daemon/runtimes/%s/recover-orphans", runtimeID), map[string]any{
+		"before": before.UTC().Format(time.RFC3339Nano),
+	}, nil, recoverOrphansRetrySchedule)
 }
+
+// recoverOrphansRetrySchedule stays short because registration waits on the
+// call; the next workspace sync retries whatever is still failing after it.
+var recoverOrphansRetrySchedule = []time.Duration{500 * time.Millisecond, 2 * time.Second}
 
 // GetTaskStatus returns the current status of a task. Used by the daemon to
 // detect terminal/interruption signals (cancelled, failed, completed, or a

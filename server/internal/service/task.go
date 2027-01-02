@@ -8077,27 +8077,31 @@ func (s *TaskService) ExpireStaleQueuedTasks(ctx context.Context, arg db.ExpireS
 }
 
 // RecoverOrphanedTasksForRuntime settles work a restarted daemon lost before
-// publishing the failure and reporting how many attempts were retried.
-func (s *TaskService) RecoverOrphanedTasksForRuntime(ctx context.Context, runtimeID pgtype.UUID) ([]db.AgentTaskQueue, int, error) {
+// publishing the failure and reporting how many attempts were retried. A valid
+// before limits recovery to work that began before it. Rows recovered despite a
+// failing chat session are returned alongside the error.
+func (s *TaskService) RecoverOrphanedTasksForRuntime(ctx context.Context, runtimeID pgtype.UUID, before pgtype.Timestamptz) ([]db.AgentTaskQueue, int, error) {
 	if s.TxStarter == nil {
 		return nil, 0, errors.New("recover orphans: transaction starter is required")
 	}
-	candidates, err := s.Queries.ListOrphanedChatTasksForRuntime(ctx, runtimeID)
+	candidates, err := s.Queries.ListOrphanedChatTasksForRuntime(ctx, db.ListOrphanedChatTasksForRuntimeParams{RuntimeID: runtimeID, Before: before})
 	if err != nil {
 		return nil, 0, err
 	}
 	failed, err := s.terminateTasksInTx(ctx, func(qtx *db.Queries) ([]db.AgentTaskQueue, error) {
-		return qtx.RecoverOrphanedTasksForRuntime(ctx, db.RecoverOrphanedTasksForRuntimeParams{RuntimeID: runtimeID})
+		return qtx.RecoverOrphanedTasksForRuntime(ctx, db.RecoverOrphanedTasksForRuntimeParams{RuntimeID: runtimeID, Before: before})
 	})
 	if err != nil {
 		return nil, 0, err
 	}
 	chatRetries := make(map[pgtype.UUID]bool, len(candidates))
+	var chatErr error
 	for _, candidate := range candidates {
-		var task, child *db.AgentTaskQueue
-		task, child, err = s.recoverOrphanedChatTask(ctx, candidate)
+		task, child, err := s.recoverOrphanedChatTask(ctx, candidate, before)
 		if err != nil {
-			break
+			// Each session commits on its own; one failure must not strand the rest.
+			chatErr = errors.Join(chatErr, fmt.Errorf("recover orphaned chat task %s: %w", util.UUIDToString(candidate.ID), err))
+			continue
 		}
 		if task == nil {
 			continue
@@ -8108,11 +8112,11 @@ func (s *TaskService) RecoverOrphanedTasksForRuntime(ctx context.Context, runtim
 			s.publishFailedTaskRetry(ctx, *task, child)
 		}
 	}
-	// A later chat failure must not suppress effects for already committed rows.
-	return failed, s.handleFailedTasks(ctx, failed, chatRetries), err
+	// A chat failure must not suppress effects for already committed rows.
+	return failed, s.handleFailedTasks(ctx, failed, chatRetries), chatErr
 }
 
-func (s *TaskService) recoverOrphanedChatTask(ctx context.Context, candidate db.AgentTaskQueue) (*db.AgentTaskQueue, *db.AgentTaskQueue, error) {
+func (s *TaskService) recoverOrphanedChatTask(ctx context.Context, candidate db.AgentTaskQueue, before pgtype.Timestamptz) (*db.AgentTaskQueue, *db.AgentTaskQueue, error) {
 	// Overlay preparation may do network I/O. Startup recovery has the same
 	// attempt ceiling whether the task was interrupted or had yet to launch.
 	// Use only eligibility that can be known before recovery classifies the
@@ -8141,7 +8145,7 @@ func (s *TaskService) recoverOrphanedChatTask(ctx context.Context, candidate db.
 			return err
 		}
 		rows, err := qtx.RecoverOrphanedTasksForRuntime(ctx, db.RecoverOrphanedTasksForRuntimeParams{
-			RuntimeID: candidate.RuntimeID, ChatSessionID: candidate.ChatSessionID, TaskID: candidate.ID,
+			RuntimeID: candidate.RuntimeID, ChatSessionID: candidate.ChatSessionID, TaskID: candidate.ID, Before: before,
 		})
 		if err != nil || len(rows) == 0 {
 			return err
@@ -8326,27 +8330,49 @@ func (s *TaskService) handleFailedTasks(ctx context.Context, tasks []db.AgentTas
 	retriedIssues := make(map[string]bool)
 	retried := 0
 
-	for _, t := range tasks {
-		// Auto-retry first so the issue stays in_progress rather than
-		// flapping todo → in_progress within a tick.
-		retryPending, settled := chatRetries[t.ID]
-		if !settled {
-			child, retryErr := s.MaybeRetryFailedTask(ctx, t)
-			if retryErr != nil {
-				slog.Warn("handle failed tasks: auto-retry failed",
-					"task_id", util.UUIDToString(t.ID),
-					"failure_reason", t.FailureReason.String,
-					"error", retryErr,
-				)
-			}
-			retryPending = child != nil
+	// Auto-retry first so the issue stays in_progress rather than flapping
+	// todo → in_progress within a tick. Settle every retry before any issue
+	// reset: tasks in one batch can share an issue.
+	retryPendingByTask := make(map[pgtype.UUID]bool, len(tasks))
+	attemptRetry := func(t db.AgentTaskQueue) error {
+		child, err := s.MaybeRetryFailedTask(ctx, t)
+		if err != nil {
+			slog.Warn("handle failed tasks: auto-retry failed",
+				"task_id", util.UUIDToString(t.ID),
+				"failure_reason", t.FailureReason.String,
+				"error", err,
+			)
+			return err
 		}
-		if retryPending {
+		retryPendingByTask[t.ID] = child != nil
+		return nil
+	}
+	var retryErrored []db.AgentTaskQueue
+	for _, t := range tasks {
+		if pending, settled := chatRetries[t.ID]; settled {
+			retryPendingByTask[t.ID] = pending
+		} else if attemptRetry(t) != nil {
+			retryErrored = append(retryErrored, t)
+		}
+	}
+	for _, t := range retryErrored {
+		if attemptRetry(t) != nil && t.IssueID.Valid {
+			// An error is not a decision that the task needs no retry, so do
+			// not hand the issue back as todo on the strength of it.
+			processedIssues[util.UUIDToString(t.IssueID)] = true
+		}
+	}
+	for _, t := range tasks {
+		if retryPendingByTask[t.ID] {
 			retried++
 			if t.IssueID.Valid {
 				retriedIssues[util.UUIDToString(t.IssueID)] = true
 			}
 		}
+	}
+
+	for _, t := range tasks {
+		retryPending := retryPendingByTask[t.ID]
 		if !retryPending {
 			if t.FailureReason.String != taskfailure.ReasonProcessCleanupUnconfirmed.String() && t.FailureReason.String != taskfailure.ReasonProcessCleanupBlocked.String() {
 				if _, err := s.recoverDelegatedTaskFailure(ctx, t); err != nil {

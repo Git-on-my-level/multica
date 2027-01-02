@@ -673,3 +673,102 @@ func TestRunBatchPollerReleasesSlotAfterTerminalRetryExhaustion(t *testing.T) {
 		t.Fatalf("pending reports = %+v, want only exhausted task t1", items)
 	}
 }
+
+// unusableTerminalReportDaemon returns a daemon whose outbox directory is a
+// regular file, so every enqueue fails even when tests run as root.
+func unusableTerminalReportDaemon(t *testing.T) *Daemon {
+	t.Helper()
+	d := New(Config{
+		ServerBaseURL:  "https://api.example.test",
+		WorkspacesRoot: t.TempDir(),
+		DaemonID:       "daemon-memory-replay",
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := os.MkdirAll(filepath.Dir(d.terminalReports.dir), 0o700); err != nil {
+		t.Fatalf("create queue parent: %v", err)
+	}
+	if err := os.WriteFile(d.terminalReports.dir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("create invalid queue path: %v", err)
+	}
+	return d
+}
+
+func TestTerminalReportReplaysFromMemoryWhenOutboxUnusable(t *testing.T) {
+	d := unusableTerminalReportDaemon(t)
+	report := terminalTaskReport{kind: terminalTaskReportComplete, taskID: "task-memory", output: "only copy"}
+	var sent []terminalTaskReport
+	d.terminalReportSend = func(_ context.Context, got terminalTaskReport, _ []time.Duration) error {
+		sent = append(sent, got)
+		if len(sent) == 1 {
+			return &requestError{StatusCode: http.StatusServiceUnavailable}
+		}
+		return nil
+	}
+	if err := d.reportTerminalTask(context.Background(), report); err == nil {
+		t.Fatal("terminal report unexpectedly succeeded on a 503")
+	}
+	if held := d.rememberedTerminalReports(); len(held) != 1 || held[0] != report {
+		t.Fatalf("in-memory reports = %+v, want the undelivered report", held)
+	}
+	select {
+	case <-d.terminalReportWakeup:
+	default:
+		t.Fatal("replay loop was not signalled")
+	}
+	if _, delivered := d.replayPendingTerminalReports(context.Background()); delivered != 1 {
+		t.Fatalf("replay delivered %d reports, want 1", delivered)
+	}
+	if len(sent) != 2 || sent[1] != report {
+		t.Fatalf("send attempts = %+v, want the original report twice", sent)
+	}
+	if held := d.rememberedTerminalReports(); len(held) != 0 {
+		t.Fatalf("in-memory reports after replay = %+v, want none", held)
+	}
+}
+
+func TestTerminalReportFirstTrySuccessLeavesNothingInMemory(t *testing.T) {
+	d := unusableTerminalReportDaemon(t)
+	d.terminalReportSend = func(context.Context, terminalTaskReport, []time.Duration) error { return nil }
+	if err := d.reportTerminalTask(context.Background(), terminalTaskReport{
+		kind: terminalTaskReportComplete, taskID: "task-clean", output: "delivered",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if held := d.rememberedTerminalReports(); len(held) != 0 {
+		t.Fatalf("in-memory reports = %+v, want none", held)
+	}
+}
+
+// Claim recovery promises the server a complete list of tasks this process
+// holds; one missing from it would be redelivered and run again.
+func TestClaimRecoveryHoldsInMemoryTerminalReports(t *testing.T) {
+	d := freshDaemon("")
+	d.rememberTerminalReport(terminalTaskReport{kind: terminalTaskReportFail, taskID: "task-unsent"})
+	d.markClaimRecoveryPending()
+	if held, ok := d.claimRecoveryHeldTaskIDs(); !ok || len(held) != 1 || held[0] != "task-unsent" {
+		t.Fatalf("held tasks = %v, %v; want the unsent report's task", held, ok)
+	}
+}
+
+// The outbox keeps the first report for a task. A conflicting later one must not
+// enter memory, where it would be replayed ahead of the original.
+func TestTerminalReportConflictIsNotReplayedFromMemory(t *testing.T) {
+	d := New(Config{
+		ServerBaseURL:  "https://api.example.test",
+		WorkspacesRoot: t.TempDir(),
+		DaemonID:       "daemon-conflict",
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	d.terminalReportSend = func(context.Context, terminalTaskReport, []time.Duration) error {
+		return errors.New("network unavailable")
+	}
+	original := terminalTaskReport{kind: terminalTaskReportComplete, taskID: "task-conflict", output: "answer"}
+	_ = d.reportTerminalTask(context.Background(), original)
+	_ = d.reportTerminalTask(context.Background(), terminalTaskReport{
+		kind: terminalTaskReportFail, taskID: "task-conflict", errorMessage: "late failure",
+	})
+	if held := d.rememberedTerminalReports(); len(held) != 0 {
+		t.Fatalf("in-memory reports = %+v, want none", held)
+	}
+	if items, err := d.terminalReports.list(); err != nil || len(items) != 1 || items[0].report != original {
+		t.Fatalf("outbox = %+v, %v; want the original report", items, err)
+	}
+}

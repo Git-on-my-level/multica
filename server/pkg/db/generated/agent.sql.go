@@ -5226,44 +5226,77 @@ func (q *Queries) FailExpiredRuntimeReconnectRetries(ctx context.Context, arg Fa
 }
 
 const failStaleTasks = `-- name: FailStaleTasks :many
-UPDATE agent_task_queue
+WITH victims AS (
+    SELECT id FROM agent_task_queue
+    WHERE (
+        status = 'dispatched'
+        AND dispatched_at < now() - make_interval(secs => $1::double precision)
+        AND (prepare_lease_expires_at IS NULL OR prepare_lease_expires_at < now())
+        AND COALESCE((
+          SELECT r.status = 'online'
+            OR COALESCE(r.last_seen_at, r.updated_at) <
+               now() - make_interval(secs => $2::double precision)
+          FROM agent_runtime r
+          WHERE r.id = agent_task_queue.runtime_id
+        ), true)
+      )
+       OR (
+        status = 'running'
+        AND started_at < now() - make_interval(secs => $3::double precision)
+        AND NOT COALESCE((
+          SELECT r.status = 'online'
+               OR COALESCE(r.last_seen_at, r.updated_at) >=
+                 now() - make_interval(secs => $2::double precision)
+          FROM agent_runtime r
+          WHERE r.id = agent_task_queue.runtime_id
+        ), false)
+      )
+    ORDER BY COALESCE(started_at, dispatched_at) ASC
+    LIMIT $4::int
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE agent_task_queue t
 SET status = 'failed', completed_at = now(),
     error = CASE
-        WHEN status = 'dispatched' THEN 'task preparation timed out before task start'
+        WHEN t.status = 'dispatched' THEN 'task preparation timed out before task start'
         ELSE 'task timed out'
     END,
     failure_reason = 'timeout',
     prepare_lease_expires_at = NULL
-WHERE (
-    status = 'dispatched'
-    AND dispatched_at < now() - make_interval(secs => $1::double precision)
-    AND (prepare_lease_expires_at IS NULL OR prepare_lease_expires_at < now())
-    AND COALESCE((
-      SELECT r.status = 'online'
-        OR COALESCE(r.last_seen_at, r.updated_at) <
-           now() - make_interval(secs => $2::double precision)
-      FROM agent_runtime r
-      WHERE r.id = agent_task_queue.runtime_id
-    ), true)
-  )
-   OR (
-    status = 'running'
-    AND started_at < now() - make_interval(secs => $3::double precision)
-    AND NOT COALESCE((
-      SELECT r.status = 'online'
-           OR COALESCE(r.last_seen_at, r.updated_at) >=
+FROM victims v
+WHERE t.id = v.id
+  AND ((
+      t.status = 'dispatched'
+      AND t.dispatched_at < now() - make_interval(secs => $1::double precision)
+      AND (t.prepare_lease_expires_at IS NULL OR t.prepare_lease_expires_at < now())
+      AND COALESCE((
+        SELECT r.status = 'online'
+          OR COALESCE(r.last_seen_at, r.updated_at) <
              now() - make_interval(secs => $2::double precision)
-      FROM agent_runtime r
-      WHERE r.id = agent_task_queue.runtime_id
-    ), false)
+        FROM agent_runtime r
+        WHERE r.id = t.runtime_id
+      ), true)
+    )
+     OR (
+      t.status = 'running'
+      AND t.started_at < now() - make_interval(secs => $3::double precision)
+      AND NOT COALESCE((
+        SELECT r.status = 'online'
+             OR COALESCE(r.last_seen_at, r.updated_at) >=
+               now() - make_interval(secs => $2::double precision)
+        FROM agent_runtime r
+        WHERE r.id = t.runtime_id
+      ), false)
+    )
   )
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id, transcript_purged_at, transcript_purged_by, first_dispatched_at, autopilot_overload_without_output
+RETURNING t.id, t.agent_id, t.issue_id, t.status, t.priority, t.dispatched_at, t.started_at, t.completed_at, t.result, t.error, t.created_at, t.context, t.runtime_id, t.session_id, t.work_dir, t.trigger_comment_id, t.chat_session_id, t.autopilot_run_id, t.attempt, t.max_attempts, t.parent_task_id, t.failure_reason, t.trigger_summary, t.force_fresh_session, t.is_leader_task, t.wait_reason, t.initiator_user_id, t.handoff_note, t.prepare_lease_expires_at, t.squad_id, t.runtime_mcp_overlay, t.escalation_for_task_id, t.fire_at, t.originator_user_id, t.runtime_connected_apps, t.coalesced_comment_ids, t.delivered_comment_ids, t.chat_input_task_id, t.chat_finalize_deferred_at, t.originator_source, t.delegated_from_task_id, t.retry_of_task_id, t.rerun_of_task_id, t.rule_version_id, t.trigger_evidence_kind, t.trigger_evidence_ref_id, t.accountable_user_id, t.session_rollout_missing, t.retired_session_id, t.quick_actions_disabled, t.regenerate_quick_actions_for, t.branch_name, t.durable_work_dir, t.channel_context_revision, t.comment_thread_id, t.cancelled_by_type, t.cancelled_by_id, t.cancelled_by_name, t.issue_snapshot, t.workflow_step, t.usage_squad_id, t.doc_id, t.doc_thread_id, t.doc_comment_id, t.transcript_purged_at, t.transcript_purged_by, t.first_dispatched_at, t.autopilot_overload_without_output
 `
 
 type FailStaleTasksParams struct {
 	DispatchTimeoutSecs       float64 `json:"dispatch_timeout_secs"`
 	RuntimeReconnectGraceSecs float64 `json:"runtime_reconnect_grace_secs"`
 	RunningTimeoutSecs        float64 `json:"running_timeout_secs"`
+	MaxPerTick                int32   `json:"max_per_tick"`
 }
 
 // Fails tasks stuck in dispatched/running beyond the given thresholds.
@@ -5309,8 +5342,17 @@ type FailStaleTasksParams struct {
 // of this task can exceed the dispatch / running timeouts without being
 // "stuck". If the daemon dies, RecoverOrphanedTasksForRuntime reclaims
 // those rows at restart.
+//
+// Bounded per tick, oldest first, like ExpireStaleQueuedTasks: settlement runs in
+// the caller's transaction, so an unbounded batch would hold its row locks. Rows
+// another transaction has locked are skipped until the next tick.
 func (q *Queries) FailStaleTasks(ctx context.Context, arg FailStaleTasksParams) ([]AgentTaskQueue, error) {
-	rows, err := q.db.Query(ctx, failStaleTasks, arg.DispatchTimeoutSecs, arg.RuntimeReconnectGraceSecs, arg.RunningTimeoutSecs)
+	rows, err := q.db.Query(ctx, failStaleTasks,
+		arg.DispatchTimeoutSecs,
+		arg.RuntimeReconnectGraceSecs,
+		arg.RunningTimeoutSecs,
+		arg.MaxPerTick,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -5399,16 +5441,39 @@ func (q *Queries) FailStaleTasks(ctx context.Context, arg FailStaleTasksParams) 
 }
 
 const failUndeliveredDispatchedTasks = `-- name: FailUndeliveredDispatchedTasks :many
-UPDATE agent_task_queue
+WITH victims AS (
+    SELECT id FROM agent_task_queue
+    WHERE status = 'dispatched'
+      AND started_at IS NULL
+      AND first_dispatched_at < now() - make_interval(secs => $1::double precision)
+      AND dispatched_at < now() - make_interval(secs => $2::double precision)
+      AND (prepare_lease_expires_at IS NULL OR prepare_lease_expires_at < now())
+      -- Missing runtime (NULL id or row gone) yields no row, so the task fails.
+      -- A scalar subquery, unlike EXISTS, cannot become a hashed SubPlan, so
+      -- generic plans also look the runtime up by primary key.
+      AND COALESCE((
+        SELECT r.status = 'online'
+          OR COALESCE(r.last_seen_at, r.updated_at) <
+             now() - make_interval(secs => $3::double precision)
+        FROM agent_runtime r
+        WHERE r.id = agent_task_queue.runtime_id
+      ), true)
+    ORDER BY first_dispatched_at ASC
+    LIMIT $4::int
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE agent_task_queue t
 SET status = 'failed', completed_at = now(),
     error = 'task could not be delivered to its runtime',
     failure_reason = 'timeout',
     prepare_lease_expires_at = NULL
-WHERE status = 'dispatched'
-  AND started_at IS NULL
-  AND first_dispatched_at < now() - make_interval(secs => $1::double precision)
-  AND dispatched_at < now() - make_interval(secs => $2::double precision)
-  AND (prepare_lease_expires_at IS NULL OR prepare_lease_expires_at < now())
+FROM victims v
+WHERE t.id = v.id
+  AND t.status = 'dispatched'
+  AND t.started_at IS NULL
+  AND t.first_dispatched_at < now() - make_interval(secs => $1::double precision)
+  AND t.dispatched_at < now() - make_interval(secs => $2::double precision)
+  AND (t.prepare_lease_expires_at IS NULL OR t.prepare_lease_expires_at < now())
   -- Missing runtime (NULL id or row gone) yields no row, so the task fails.
   -- A scalar subquery, unlike EXISTS, cannot become a hashed SubPlan, so
   -- generic plans also look the runtime up by primary key.
@@ -5417,15 +5482,16 @@ WHERE status = 'dispatched'
       OR COALESCE(r.last_seen_at, r.updated_at) <
          now() - make_interval(secs => $3::double precision)
     FROM agent_runtime r
-    WHERE r.id = agent_task_queue.runtime_id
+    WHERE r.id = t.runtime_id
   ), true)
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id, transcript_purged_at, transcript_purged_by, first_dispatched_at, autopilot_overload_without_output
+RETURNING t.id, t.agent_id, t.issue_id, t.status, t.priority, t.dispatched_at, t.started_at, t.completed_at, t.result, t.error, t.created_at, t.context, t.runtime_id, t.session_id, t.work_dir, t.trigger_comment_id, t.chat_session_id, t.autopilot_run_id, t.attempt, t.max_attempts, t.parent_task_id, t.failure_reason, t.trigger_summary, t.force_fresh_session, t.is_leader_task, t.wait_reason, t.initiator_user_id, t.handoff_note, t.prepare_lease_expires_at, t.squad_id, t.runtime_mcp_overlay, t.escalation_for_task_id, t.fire_at, t.originator_user_id, t.runtime_connected_apps, t.coalesced_comment_ids, t.delivered_comment_ids, t.chat_input_task_id, t.chat_finalize_deferred_at, t.originator_source, t.delegated_from_task_id, t.retry_of_task_id, t.rerun_of_task_id, t.rule_version_id, t.trigger_evidence_kind, t.trigger_evidence_ref_id, t.accountable_user_id, t.session_rollout_missing, t.retired_session_id, t.quick_actions_disabled, t.regenerate_quick_actions_for, t.branch_name, t.durable_work_dir, t.channel_context_revision, t.comment_thread_id, t.cancelled_by_type, t.cancelled_by_id, t.cancelled_by_name, t.issue_snapshot, t.workflow_step, t.usage_squad_id, t.doc_id, t.doc_thread_id, t.doc_comment_id, t.transcript_purged_at, t.transcript_purged_by, t.first_dispatched_at, t.autopilot_overload_without_output
 `
 
 type FailUndeliveredDispatchedTasksParams struct {
 	DeliveryWindowSecs        float64 `json:"delivery_window_secs"`
 	DispatchTimeoutSecs       float64 `json:"dispatch_timeout_secs"`
 	RuntimeReconnectGraceSecs float64 `json:"runtime_reconnect_grace_secs"`
+	MaxPerTick                int32   `json:"max_per_tick"`
 }
 
 // Fails a dispatched task that has not reached its daemon within the delivery
@@ -5436,8 +5502,17 @@ type FailUndeliveredDispatchedTasksParams struct {
 // grace), so a task delivered near the end of the window can still start; this
 // query only differs in the reason it records, and the sweeper runs it first. Rows with NULL first_dispatched_at (dispatched before the
 // column existed) are left to FailStaleTasks.
+//
+// Bounded per tick, oldest first, like ExpireStaleQueuedTasks: settlement runs in
+// the caller's transaction, so an unbounded batch would hold its row locks. Rows
+// another transaction has locked are skipped until the next tick.
 func (q *Queries) FailUndeliveredDispatchedTasks(ctx context.Context, arg FailUndeliveredDispatchedTasksParams) ([]AgentTaskQueue, error) {
-	rows, err := q.db.Query(ctx, failUndeliveredDispatchedTasks, arg.DeliveryWindowSecs, arg.DispatchTimeoutSecs, arg.RuntimeReconnectGraceSecs)
+	rows, err := q.db.Query(ctx, failUndeliveredDispatchedTasks,
+		arg.DeliveryWindowSecs,
+		arg.DispatchTimeoutSecs,
+		arg.RuntimeReconnectGraceSecs,
+		arg.MaxPerTick,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -8903,11 +8978,18 @@ const listOrphanedChatTasksForRuntime = `-- name: ListOrphanedChatTasksForRuntim
 SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id, transcript_purged_at, transcript_purged_by, first_dispatched_at, autopilot_overload_without_output FROM agent_task_queue
 WHERE runtime_id = $1 AND chat_session_id IS NOT NULL
   AND status IN ('dispatched', 'running', 'waiting_local_directory')
+  AND ($2::timestamptz IS NULL
+       OR COALESCE(started_at, dispatched_at, created_at) < $2::timestamptz)
 ORDER BY id
 `
 
-func (q *Queries) ListOrphanedChatTasksForRuntime(ctx context.Context, runtimeID pgtype.UUID) ([]AgentTaskQueue, error) {
-	rows, err := q.db.Query(ctx, listOrphanedChatTasksForRuntime, runtimeID)
+type ListOrphanedChatTasksForRuntimeParams struct {
+	RuntimeID pgtype.UUID        `json:"runtime_id"`
+	Before    pgtype.Timestamptz `json:"before"`
+}
+
+func (q *Queries) ListOrphanedChatTasksForRuntime(ctx context.Context, arg ListOrphanedChatTasksForRuntimeParams) ([]AgentTaskQueue, error) {
+	rows, err := q.db.Query(ctx, listOrphanedChatTasksForRuntime, arg.RuntimeID, arg.Before)
 	if err != nil {
 		return nil, err
 	}
@@ -12767,13 +12849,16 @@ SET status = 'failed',
 WHERE runtime_id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory')
   AND chat_session_id IS NOT DISTINCT FROM $2::uuid
   AND ($3::uuid IS NULL OR id = $3::uuid)
+  AND ($4::timestamptz IS NULL
+       OR COALESCE(started_at, dispatched_at, created_at) < $4::timestamptz)
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id, transcript_purged_at, transcript_purged_by, first_dispatched_at, autopilot_overload_without_output
 `
 
 type RecoverOrphanedTasksForRuntimeParams struct {
-	RuntimeID     pgtype.UUID `json:"runtime_id"`
-	ChatSessionID pgtype.UUID `json:"chat_session_id"`
-	TaskID        pgtype.UUID `json:"task_id"`
+	RuntimeID     pgtype.UUID        `json:"runtime_id"`
+	ChatSessionID pgtype.UUID        `json:"chat_session_id"`
+	TaskID        pgtype.UUID        `json:"task_id"`
+	Before        pgtype.Timestamptz `json:"before"`
 }
 
 // Called by the daemon at startup. Atomically fails any dispatched/running/
@@ -12784,8 +12869,15 @@ type RecoverOrphanedTasksForRuntimeParams struct {
 // died — without us, the row would sit waiting forever. The NULL chat session
 // selects the non-chat batch. For chat, the caller already holds the session
 // lock and recovers only the task observed in its startup snapshot.
+// A non-NULL before limits recovery to work that began before that instant, so a
+// delayed retry of this call cannot fail tasks the live daemon has since started.
 func (q *Queries) RecoverOrphanedTasksForRuntime(ctx context.Context, arg RecoverOrphanedTasksForRuntimeParams) ([]AgentTaskQueue, error) {
-	rows, err := q.db.Query(ctx, recoverOrphanedTasksForRuntime, arg.RuntimeID, arg.ChatSessionID, arg.TaskID)
+	rows, err := q.db.Query(ctx, recoverOrphanedTasksForRuntime,
+		arg.RuntimeID,
+		arg.ChatSessionID,
+		arg.TaskID,
+		arg.Before,
+	)
 	if err != nil {
 		return nil, err
 	}

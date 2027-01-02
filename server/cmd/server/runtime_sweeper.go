@@ -54,6 +54,9 @@ const (
 	// offlineTaskFailBatchSize bounds in-flight tasks failed for long-offline
 	// runtimes in one tick.
 	offlineTaskFailBatchSize = 500
+	// staleTaskFailBatchSize bounds tasks failed in one tick by each of the
+	// undelivered-dispatch and stale-task statements. The rest wait a tick.
+	staleTaskFailBatchSize = 500
 	// reconnectRetryExpireBatchSize bounds deferred recovery retries that reach
 	// their terminal reconnect deadline in one tick.
 	reconnectRetryExpireBatchSize = 500
@@ -649,6 +652,7 @@ func sweepStaleTasks(ctx context.Context, queries *db.Queries, taskSvc *service.
 		DeliveryWindowSecs:        service.DispatchDeliveryWindow.Seconds(),
 		DispatchTimeoutSecs:       dispatchTimeoutSeconds,
 		RuntimeReconnectGraceSecs: reconnectGrace.Seconds(),
+		MaxPerTick:                staleTaskFailBatchSize,
 	})
 	if err != nil {
 		slog.Warn("task sweeper: failed to clean up undelivered dispatched tasks", "error", err)
@@ -659,6 +663,7 @@ func sweepStaleTasks(ctx context.Context, queries *db.Queries, taskSvc *service.
 		DispatchTimeoutSecs:       dispatchTimeoutSeconds,
 		RunningTimeoutSecs:        runningTimeoutSeconds,
 		RuntimeReconnectGraceSecs: reconnectGrace.Seconds(),
+		MaxPerTick:                staleTaskFailBatchSize,
 	})
 	if err != nil {
 		slog.Warn("task sweeper: failed to clean up stale tasks", "error", err)
