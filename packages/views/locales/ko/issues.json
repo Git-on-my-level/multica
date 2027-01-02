@@ -791,6 +791,8 @@
     "wakeup_assignee": "담당자",
     "wakeup_timed_out_wake": "기한 내에 일어나지 않음({{condition}}) · {{agent}}을(를) 깨워 처리하게 했습니다",
     "wakeup_timed_out_end": "기한이 되어 깨우기가 종료됨: {{condition}}",
+    "wakeup_timed_out_skipped": "2시간 이내에 타이머로 실행된 적이 있어 {{agent}}을(를) 깨우지 않고 기한에 종료됨: {{condition}}",
+    "wakeup_held_blocked": "막힘이 해제될 때까지 깨우기를 보류함: {{condition}}",
     "wakeup_checkin": "조용한 확인: {{note}}",
     "wakeup_checkin_coalesced_other": "조용한 확인 {{count}}회 · 최근: {{note}}",
     "wakeup_chip_created_by": "{{name}} 생성",

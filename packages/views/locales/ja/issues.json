@@ -791,6 +791,8 @@
     "wakeup_assignee": "担当者",
     "wakeup_timed_out_wake": "期限までに起きませんでした（{{condition}}）· {{agent}} を起こして対応させました",
     "wakeup_timed_out_end": "期限で起動が終了しました：{{condition}}",
+    "wakeup_timed_out_skipped": "2 時間以内にタイマーで起動済みのため、{{agent}} を起こさずに期限で終了しました：{{condition}}",
+    "wakeup_held_blocked": "ブロックが解除されるまで起動を保留しています：{{condition}}",
     "wakeup_checkin": "サイレントチェック：{{note}}",
     "wakeup_checkin_coalesced_other": "サイレントチェック {{count}} 回 · 最新：{{note}}",
     "wakeup_chip_created_by": "{{name}} が作成",

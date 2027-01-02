@@ -819,6 +819,8 @@
     "wakeup_assignee": "o responsável",
     "wakeup_timed_out_wake": "{{condition}} não ocorreu a tempo · acionou {{agent}} para lidar com isso",
     "wakeup_timed_out_end": "Retomada encerrada no prazo limite: {{condition}}",
+    "wakeup_timed_out_skipped": "Retomada encerrada no prazo limite sem acionar {{agent}}, que já teve uma execução por temporizador nas últimas 2 horas: {{condition}}",
+    "wakeup_held_blocked": "Retomada em espera até a tarefa ser desbloqueada: {{condition}}",
     "wakeup_checkin": "verificação silenciosa: {{note}}",
     "wakeup_checkin_coalesced_one": "{{count}} verificação silenciosa · última: {{note}}",
     "wakeup_checkin_coalesced_other": "{{count}} verificações silenciosas · última: {{note}}",

@@ -10,10 +10,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/service"
 )
 
@@ -22,11 +24,16 @@ const deskWakeSchema = "anx.desk.wake.v2"
 type anxDesk struct {
 	baseURL, token string
 	secret         []byte
+	// workspace is the Desk workspace to read asks from when no wake names it.
+	workspace string
 }
 
 // ConfigureANXDesk enables pulling Desk v2 threads. Desk derives its signing
 // secret from the agent token, so it differs from the v1 subscription's. An
 // empty secret means both senders use the v1 setting.
+//
+// MULTICA_ANX_DESK_WORKSPACE, the Desk workspace ID that holds the asks, also
+// turns on the slow check that recovers an answer whose webhook was lost.
 func (h *Handler) ConfigureANXDesk(baseURL, token, secret string) error {
 	if baseURL == "" && token == "" && secret == "" {
 		return nil
@@ -41,7 +48,16 @@ func (h *Handler) ConfigureANXDesk(baseURL, token, secret string) error {
 	if secret != "" && len(secret) < 32 {
 		return errors.New("ANX Desk webhook secret must be at least 32 bytes")
 	}
-	h.anxWaitWebhook.desk = anxDesk{baseURL: strings.TrimRight(baseURL, "/"), token: token, secret: []byte(secret)}
+	workspace := os.Getenv("MULTICA_ANX_DESK_WORKSPACE")
+	if workspace != "" && !service.ValidDeskAskID(workspace) {
+		return errors.New("MULTICA_ANX_DESK_WORKSPACE is not a Desk workspace ID")
+	}
+	h.anxWaitWebhook.desk = anxDesk{baseURL: strings.TrimRight(baseURL, "/"), token: token, secret: []byte(secret), workspace: workspace}
+	if workspace == "" {
+		slog.Warn("ANX Desk waits depend on webhooks alone: set MULTICA_ANX_DESK_WORKSPACE to recover lost ones")
+		return nil
+	}
+	service.SetANXAskPuller(h.pullDeskAsk)
 	return nil
 }
 
@@ -336,6 +352,32 @@ func (h *Handler) applyDeskWake(ctx context.Context, wake deskWake) error {
 	}
 	defer tx.Rollback(ctx)
 	if err := apply(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// pullDeskAsk records the ask's state as a delivery would, without one. The
+// version in the delivery ID makes a repeated check of the same state a no-op.
+func (h *Handler) pullDeskAsk(ctx context.Context, workspace pgtype.UUID, askID string) error {
+	if workspace != h.anxWaitWebhook.workspace {
+		return nil
+	}
+	desk := h.anxWaitWebhook.desk
+	thread, err := desk.thread(ctx, deskWake{WorkspaceID: desk.workspace, ThreadID: askID})
+	if err != nil {
+		return err
+	}
+	state, err := thread.state("")
+	if err != nil {
+		return err
+	}
+	tx, err := h.TxStarter.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := service.RecordDeskThreadState(ctx, tx, workspace, askID, fmt.Sprintf("poll:%s:%d", askID, thread.Version), state); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

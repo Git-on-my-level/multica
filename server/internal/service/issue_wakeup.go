@@ -1457,8 +1457,13 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 				enabled = true
 			}
 			next = pgtype.Timestamptz{Time: retryAt, Valid: true}
-			if err = q.AdvanceIssueWakeup(ctx, db.AdvanceIssueWakeupParams{ID: w.ID, Enabled: enabled, NextFireAt: next}); err != nil {
+			if err = q.AdvanceIssueWakeup(ctx, db.AdvanceIssueWakeupParams{ID: w.ID, Enabled: enabled, NextFireAt: next, LastError: wakeupHeldBlocked}); err != nil {
 				return err
+			}
+			if w.LastError != wakeupHeldBlocked {
+				if err = note(wakeupActivityPaused, map[string]any{"reason": wakeupReasonBlocked}); err != nil {
+					return err
+				}
 			}
 			slog.InfoContext(ctx, "issue wakeup deferred", "action", "deferred", "reason", "issue_blocked",
 				"wakeup_id", util.UUIDToString(w.ID), "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(w.AgentID),
@@ -1545,13 +1550,14 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 				if err = q.DiscardWakeupReceipts(ctx, w.ID); err != nil {
 					return err
 				}
-				if err = q.AdvanceIssueWakeup(ctx, db.AdvanceIssueWakeupParams{ID: w.ID, Enabled: false, LastTaskID: w.LastTaskID}); err != nil {
+				if err = q.AdvanceIssueWakeup(ctx, db.AdvanceIssueWakeupParams{ID: w.ID, Enabled: false, LastTaskID: w.LastTaskID, LastError: wakeupSkippedTimerLimit}); err != nil {
 					return err
 				}
-				if timedOut {
-					if err = markTimedOut(); err != nil {
-						return err
-					}
+				if err = q.MarkWakeupTimedOut(ctx, w.ID); err != nil {
+					return err
+				}
+				if err = note(wakeupActivityTimedOut, map[string]any{"woke": false, "reason": wakeupReasonTimerLimit}); err != nil {
+					return err
 				}
 				slog.InfoContext(ctx, "issue wakeup dropped", "action", "dropped", "reason", "timer_only_rate_limit_deadline",
 					"wakeup_id", util.UUIDToString(w.ID), "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(w.AgentID))

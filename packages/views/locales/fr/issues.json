@@ -819,6 +819,8 @@
     "wakeup_assignee": "le responsable",
     "wakeup_timed_out_wake": "{{condition}} n’est pas arrivé à temps · {{agent}} réveillé pour gérer",
     "wakeup_timed_out_end": "Réveil terminé à échéance : {{condition}}",
+    "wakeup_timed_out_skipped": "Réveil terminé à échéance sans réveiller {{agent}}, déjà lancé par un minuteur dans les 2 heures : {{condition}}",
+    "wakeup_held_blocked": "Réveil retenu jusqu’au déblocage du ticket : {{condition}}",
     "wakeup_checkin": "vérification silencieuse : {{note}}",
     "wakeup_checkin_coalesced_one": "{{count}} vérification silencieuse · dernière : {{note}}",
     "wakeup_checkin_coalesced_other": "{{count}} vérifications silencieuses · dernière : {{note}}",

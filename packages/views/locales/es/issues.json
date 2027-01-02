@@ -796,6 +796,8 @@
     "wakeup_assignee": "el asignado",
     "wakeup_timed_out_wake": "{{condition}} no ocurrió a tiempo · se activó a {{agent}} para gestionarlo",
     "wakeup_timed_out_end": "La activación terminó en su fecha límite: {{condition}}",
+    "wakeup_timed_out_skipped": "La activación terminó en su fecha límite sin activar a {{agent}}, que ya tuvo una ejecución por temporizador en las últimas 2 horas: {{condition}}",
+    "wakeup_held_blocked": "Activación en espera hasta que se desbloquee la incidencia: {{condition}}",
     "wakeup_checkin": "comprobación silenciosa: {{note}}",
     "wakeup_checkin_coalesced_one": "{{count}} comprobación silenciosa · última: {{note}}",
     "wakeup_checkin_coalesced_other": "{{count}} comprobaciones silenciosas · última: {{note}}",
