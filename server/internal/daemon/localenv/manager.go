@@ -109,30 +109,29 @@ type Environment struct {
 	bundle string
 }
 
-// record is what survives a daemon restart, in <dir>/<id>/state.json.
+// record is what survives a daemon restart, in <dir>/<id>/state.json. Records
+// written before Start was kept have none.
 type record struct {
-	ID          string `json:"id"`
-	TaskID      string `json:"task_id"`
-	IssueID     string `json:"issue_id"`
-	WorkspaceID string `json:"workspace_id"`
-	Name        string `json:"name"`
-	Label       string `json:"label"`
-	RepoRoot    string `json:"repo_root"`
-	URL         string `json:"url"`
-	Ready       string `json:"ready"`
-	// Start is the command it was started with. Records written before it was
-	// kept have none.
-	Start     string     `json:"start,omitempty"`
-	Stop      string     `json:"stop"`
-	Port      int        `json:"port"`
-	PID       int        `json:"pid"`
-	Path      string     `json:"path"`
-	State     string     `json:"state"`
-	Detail    string     `json:"detail"`
-	Excerpt   string     `json:"excerpt,omitempty"`
-	StartedAt time.Time  `json:"started_at"`
-	ExpiresAt time.Time  `json:"expires_at"`
-	EndedAt   *time.Time `json:"ended_at,omitempty"`
+	ID          string     `json:"id"`
+	TaskID      string     `json:"task_id"`
+	IssueID     string     `json:"issue_id"`
+	WorkspaceID string     `json:"workspace_id"`
+	Name        string     `json:"name"`
+	Label       string     `json:"label"`
+	RepoRoot    string     `json:"repo_root"`
+	URL         string     `json:"url"`
+	Ready       string     `json:"ready"`
+	Start       string     `json:"start,omitempty"`
+	Stop        string     `json:"stop"`
+	Port        int        `json:"port"`
+	PID         int        `json:"pid"`
+	Path        string     `json:"path"`
+	State       string     `json:"state"`
+	Detail      string     `json:"detail"`
+	Excerpt     string     `json:"excerpt,omitempty"`
+	StartedAt   time.Time  `json:"started_at"`
+	ExpiresAt   time.Time  `json:"expires_at"`
+	EndedAt     *time.Time `json:"ended_at,omitempty"`
 	// Adopted lists the sessions of environments of the same checkout that
 	// ended while this one ran. What is left of them, such as an API both
 	// used, is still in use and still declared.

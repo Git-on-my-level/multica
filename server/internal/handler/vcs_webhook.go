@@ -141,9 +141,8 @@ func (h *Handler) HandleVCSWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Forgejo and Gitea sign only the body, so a captured request could be
-	// replayed.
-	// GitLab sends its shared token in the clear instead: whoever captured one
-	// can write any body, which this check could not stop.
+	// replayed. GitLab sends its shared token in the clear instead: whoever
+	// captured one can write any body, which this check could not stop.
 	if provider.Kind() != vcs.KindGitLab {
 		fresh, err := h.claimSignedWebhookBody(r.Context(), signedBodySourceVCS, uuidToString(conn.ID), body)
 		if err != nil {

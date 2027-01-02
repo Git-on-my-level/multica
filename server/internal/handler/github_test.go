@@ -21,6 +21,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/integrations/ghsnapshot"
@@ -1290,6 +1291,8 @@ func firePRWebhook(t *testing.T, secret string, installationID int64, prNumber i
 		},
 		"repository":   map[string]any{"name": "widget", "owner": map[string]any{"login": "acme"}},
 		"installation": map[string]any{"id": installationID},
+		// GitHub never sends one body twice; a repeat is ignored as a replay.
+		"test_nonce": uuid.NewString(),
 	}
 	raw, _ := json.Marshal(payload)
 	mac := hmac.New(sha256.New, []byte(secret))

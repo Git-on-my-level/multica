@@ -22,6 +22,7 @@ import (
 // established for agents: the HTTP caller keeps the live value, the broadcast
 // copy carries none.
 func TestAutopilotTriggerBroadcastsCarryNoWebhookCredential(t *testing.T) {
+	withVCSBox(t)
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
 	}

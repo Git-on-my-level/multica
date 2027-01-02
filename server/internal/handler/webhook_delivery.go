@@ -216,9 +216,10 @@ func (h *Handler) ListAutopilotDeliveries(w http.ResponseWriter, r *http.Request
 
 // GetAutopilotDelivery returns one delivery. Callers who may write the
 // autopilot get it in full; everybody else gets the list projection without the
-// body, headers and response, which can carry the sender's secrets. Workspace-scoped via the autopilot lookup; the
-// delivery is then re-checked to belong to that autopilot so a guessed
-// delivery id from another workspace cannot leak data.
+// body, headers and response, which can carry the sender's secrets.
+// Workspace-scoped via the autopilot lookup; the delivery is then re-checked to
+// belong to that autopilot so a guessed delivery id from another workspace
+// cannot leak data.
 func (h *Handler) GetAutopilotDelivery(w http.ResponseWriter, r *http.Request) {
 	autopilotID := chi.URLParam(r, "id")
 	deliveryID := chi.URLParam(r, "deliveryId")
