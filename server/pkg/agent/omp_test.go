@@ -215,11 +215,22 @@ func TestOmpSetModelFailureFailsTask(t *testing.T) {
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
-	go func() {
-		for range session.Messages {
+	// The pin must not go out before setup has succeeded: a failed model
+	// switch leaves a never-prompted session, and the daemon cannot take a
+	// pinned id back (GH #8116). Mirrors hermes/kiro.
+	var pinned []string
+	for msg := range session.Messages {
+		if msg.Type == MessageStatus && msg.SessionID != "" {
+			pinned = append(pinned, msg.SessionID)
 		}
-	}()
+	}
 	result := <-session.Result
+	if len(pinned) != 0 {
+		t.Errorf("reported sessions %v before the model switch failed, want none", pinned)
+	}
+	if result.SessionID != "" {
+		t.Errorf("result session = %q for a fresh run whose setup failed, want none", result.SessionID)
+	}
 	if result.Status != "failed" {
 		t.Fatalf("expected failed on set_config_option error, got %q", result.Status)
 	}

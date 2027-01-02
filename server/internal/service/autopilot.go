@@ -1333,7 +1333,13 @@ func (s *AutopilotService) createAutopilotRunOnlyTask(
 	if err != nil {
 		return db.AgentTaskQueue{}, attribution.Result{}, &errDispatchSkipped{reason: formatAdmissionReason(ap, "workspace fail-closed: no accountable human for autopilot run"), code: dispatch.ReasonAttributionBlocked}
 	}
-	runtimeMCPOverlay, err := s.TaskSvc.buildRuntimeMCPOverlayWithQueries(ctx, s.taskReadQueries(), autopilotAttr.UserID, agent)
+	// The overlay builder wraps transactional reads in a savepoint, so it
+	// takes an open transaction or nil (pool) — never pool-backed queries.
+	var overlayQueries *db.Queries
+	if readQueries := s.taskReadQueries(); readQueries.InTx() {
+		overlayQueries = readQueries
+	}
+	runtimeMCPOverlay, err := s.TaskSvc.buildRuntimeMCPOverlayWithQueries(ctx, overlayQueries, autopilotAttr.UserID, agent)
 	if err != nil {
 		return db.AgentTaskQueue{}, attribution.Result{}, fmt.Errorf("build runtime mcp overlay: %w", err)
 	}

@@ -169,19 +169,11 @@ echo '{"type":"assistant.turn_start","data":{"turnId":"0"}}'`),
 			serial:   true,
 			resumeID: contractSessionFile,
 		},
-		"omp": {
-			script: contractStreamScript(`dir=""
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = "--session-dir" ]; then dir="$2"; fi
-  shift
-done
-if [ -n "$dir" ]; then echo '{"type":"session","id":"new"}' > "$dir/new.jsonl"; fi
-echo '{"type":"agent_start"}'
-echo '{"type":"turn_start"}'`),
-			resumeKeepsID:      true,
-			daemonNamesSession: true,
-			resumeID:           contractSessionFile,
-		},
+		// Fork: omp is the ACP backend (omp.go, `omp acp`; FORK.md
+		// "OMP ACP backend"), not upstream's pi-family JSON stream, so it
+		// owes the same contract as hermes/kiro. The model override goes
+		// through session/set_config_option, which contractRPCScript answers.
+		"omp": acpModel,
 	}
 }
 

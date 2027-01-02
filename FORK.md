@@ -36,7 +36,7 @@ Current isolated overlays:
 
 | Contract | Overlay |
 | --- | --- |
-| OMP ACP backend | `server/pkg/agent/omp.go` + `BuiltinRuntimes` ProtocolFamily `omp` |
+| OMP ACP backend | `server/pkg/agent/omp.go` + `BuiltinRuntimes` ProtocolFamily `omp`. Upstream runs omp through its pi-family JSON stream; its pi-stream omp tests (`omp_midrun_session_unix_test.go`, the pi-stream `omp` entry in `session_report_contract_unix_test.go`, upstream's `omp_test.go`) do not apply — the fork keeps its own ACP `omp_test.go`, and the contract entry is `acpModel`. |
 | Linked-worktree repair | `server/internal/daemon/repocache/cache_fork.go` |
 | Manual PR link/handoff | `server/internal/handler/github_handoff.go` + link/unlink in `github.go` |
 | Fork install URLs | `MULTICA_GITHUB_*` in handler config / helm / compose |
@@ -48,7 +48,7 @@ Current isolated overlays:
 | Owner-run wakeup create (SCA-1754) | `server/internal/handler/issue_wakeup_originator_fork.go` + one fallback in `CreateIssueWakeup` (POST only): an allowlisted agent's live, originator-less task-token run creates wakeups as the agent's owner |
 | ANX issue waits | `server/internal/{handler,service}/anx_*_fork.go` + the `anx_outcome` cases in `issue_wakeup_condition.go` and the two `ConfigureANX*` calls in `router.go` |
 | Issue-search comment prefilter | Migration `9033` (`idx_comment_content_search_trgm`); the comment prefilter and boolean `matched_comments` layer in `buildSearchQuery` (`server/internal/handler/issue.go`); `plan_cache_mode` in `runSearchQuery` (`search.go`). On a sync that rewrites issue search, keep one indexable `LOWER(c.content) LIKE` prefilter and keep lowered text out of the aggregate sort, or drop `9033` in the same change. See `server/cmd/migrate/README.md`. |
-| Transaction-bound enqueue reads | `server/pkg/db/generated/tx_fork.go` (`Queries.InTx()`); child attention and autopilot schedule recovery enqueue on the caller's open transaction, so the attribution fallback and connected-apps overlay read from it too (`buildRuntimeMCPOverlay` wrapper and `taskReadQueries` in `autopilot.go`) instead of a second pool connection. Upstream's `go run ./cmd/txconncheck` must stay at 0 problems. |
+| Transaction-bound enqueue reads | `server/pkg/db/generated/tx_fork.go` (`Queries.InTx()`); child attention and autopilot schedule recovery enqueue on the caller's open transaction, so the attribution fallback and connected-apps overlay read from it too (`buildRuntimeMCPOverlay` wrapper and `taskReadQueries` in `autopilot.go`) instead of a second pool connection. Upstream's `go run ./cmd/txconncheck` must stay at 0 problems. `buildRuntimeMCPOverlayWithQueries` takes an open transaction or nil (pool), never pool-backed queries: upstream wraps its reads in a savepoint, which fails outside a transaction. |
 
 The durable workspace event stream is **retired** (ruling R24, 2026-11-16), not
 paused: `multica event list|watch` returns nothing after the 2026-09-13 capture
