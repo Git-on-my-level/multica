@@ -87,6 +87,10 @@ describe("wakeup timeline entries", () => {
     );
     expect(read(entry("wakeup_timed_out", { wakeup: reply, woke: true }))).toContain("唤醒了 Emacs 处理超时");
     expect(read(entry("wakeup_paused", { wakeup: reply, reason: "loop" }))).toBe("已暂停：与其他唤醒规则互相触发");
+    expect(read(entry("wakeup_paused", { wakeup: reply, reason: "issue_blocked" }))).toBe(
+      "唤醒暂缓，任务解除阻塞后触发：当此任务有新评论时（由 Jiayuan 触发）",
+    );
+    expect(read(entry("wakeup_timed_out", { wakeup: reply, woke: false, reason: "timer_rate_limit" }))).toContain("未唤醒 Emacs");
     expect(read(entry("wakeup_checkin", { wakeup: reply, note: "进度 72%" }, { actor_type: "agent", actor_id: "g", coalesced_count: 3 }))).toBe(
       "静默检查 3 次 · 最近一次：进度 72%",
     );

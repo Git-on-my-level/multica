@@ -819,6 +819,8 @@
     "wakeup_assignee": "the assignee",
     "wakeup_timed_out_wake": "{{condition}} did not happen in time · woke {{agent}} to handle it",
     "wakeup_timed_out_end": "Wakeup ended at its deadline: {{condition}}",
+    "wakeup_timed_out_skipped": "Wakeup ended at its deadline without waking {{agent}}, who already had a timer run within 2 hours: {{condition}}",
+    "wakeup_held_blocked": "Wakeup held until the issue is unblocked: {{condition}}",
     "wakeup_checkin": "silent check: {{note}}",
     "wakeup_checkin_coalesced_one": "{{count}} silent check · latest: {{note}}",
     "wakeup_checkin_coalesced_other": "{{count}} silent checks · latest: {{note}}",

@@ -62,7 +62,7 @@ interface WakeupDetails {
   triggered_by_type?: string;
   triggered_by_id?: string;
   woke?: boolean;
-  reason?: "max_fires" | "loop" | "rate";
+  reason?: "max_fires" | "loop" | "rate" | "issue_blocked" | "timer_rate_limit";
   limit?: number;
   note?: string;
 }
@@ -187,9 +187,13 @@ export function formatWakeupActivity(
     case "wakeup_timed_out":
       return details.woke
         ? t(($) => $.activity.wakeup_timed_out_wake, { condition, agent })
-        : t(($) => $.activity.wakeup_timed_out_end, { condition });
+        : details.reason === "timer_rate_limit"
+          ? t(($) => $.activity.wakeup_timed_out_skipped, { condition, agent })
+          : t(($) => $.activity.wakeup_timed_out_end, { condition });
     case "wakeup_paused":
-      return text.paused({ paused_reason: details.reason ?? "rate", max_fires: details.limit ?? null, fire_count: details.limit ?? 0 }) ?? "";
+      // Held, not stopped: the rule is still on.
+      if (details.reason === "issue_blocked") return t(($) => $.activity.wakeup_held_blocked, { condition });
+      return text.paused({ paused_reason: details.reason === "max_fires" || details.reason === "loop" ? details.reason : "rate", max_fires: details.limit ?? null, fire_count: details.limit ?? 0 }) ?? "";
     case "wakeup_instruction_updated":
       return t(($) => $.activity.wakeup_instruction_updated);
     case "wakeup_checkin": {

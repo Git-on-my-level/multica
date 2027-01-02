@@ -782,9 +782,12 @@ func (s *IssueWakeupService) pollCondition(ctx context.Context, tx pgx.Tx, q *db
 	var condition WakeupCondition
 	_ = json.Unmarshal(w.Condition, &condition)
 	if condition.Type == "anx_outcome" {
-		// Registration checks once. A matching signed delivery schedules
-		// the remaining evaluation, so an open ask needs no polling.
-		next = pgtype.Timestamptz{}
+		// A matching signed delivery schedules the evaluation at once. The
+		// slow check only covers a delivery that never arrived.
+		next = pgtype.Timestamptz{Time: now.Add(anxOutcomePollInterval), Valid: true}
+		if !met {
+			s.pullANXAsk(ctx, w.WorkspaceID, condition.AskID)
+		}
 	}
 	return next, q.SetWakeupConditionState(ctx, db.SetWakeupConditionStateParams{ID: w.ID, ConditionState: state, NextFireAt: next})
 }

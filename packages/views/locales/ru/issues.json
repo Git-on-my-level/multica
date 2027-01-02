@@ -862,6 +862,8 @@
     "wakeup_assignee": "исполнитель",
     "wakeup_timed_out_wake": "{{condition}} не произошло вовремя · разбудил(а) {{agent}} для решения",
     "wakeup_timed_out_end": "Будильник завершился по дедлайну: {{condition}}",
+    "wakeup_timed_out_skipped": "Будильник завершился по дедлайну, не разбудив {{agent}}: запуск по таймеру уже был в последние 2 часа: {{condition}}",
+    "wakeup_held_blocked": "Будильник отложен до разблокировки задачи: {{condition}}",
     "wakeup_checkin": "тихая проверка: {{note}}",
     "wakeup_checkin_coalesced_one": "{{count}} тихая проверка · последняя: {{note}}",
     "wakeup_checkin_coalesced_other": "{{count}} тихой проверки · последняя: {{note}}",

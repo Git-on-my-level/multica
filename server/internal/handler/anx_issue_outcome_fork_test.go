@@ -81,8 +81,8 @@ func TestANXWaitWebhookAuthenticatesAndDeduplicates(t *testing.T) {
 	if err := svc.TickWorkspaces(ctx, parseUUID(testWorkspaceID)); err != nil {
 		t.Fatal(err)
 	}
-	if dbfx.Count(t, "SELECT count(*) FROM issue_wakeup WHERE id=$1 AND next_fire_at IS NULL", uuidToString(rule.ID)) != 1 {
-		t.Fatal("an unresolved ANX wait must sleep until delivery")
+	if dbfx.Count(t, "SELECT count(*) FROM issue_wakeup WHERE id=$1 AND next_fire_at > now() + interval '5 minutes'", uuidToString(rule.ID)) != 1 {
+		t.Fatal("an unresolved ANX wait must sleep until delivery or its slow check")
 	}
 	send("expired", "ev_expired", now, secret, http.StatusNoContent)
 	send("expired", "ev_expired", now, secret, http.StatusNoContent)

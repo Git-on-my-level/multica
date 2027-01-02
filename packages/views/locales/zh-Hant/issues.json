@@ -791,6 +791,8 @@
     "wakeup_assignee": "負責人",
     "wakeup_timed_out_wake": "等待超時（{{condition}}），喚醒了 {{agent}} 處理超時",
     "wakeup_timed_out_end": "喚醒已到期結束：{{condition}}",
+    "wakeup_timed_out_skipped": "喚醒已到期結束，2 小時內已有定時執行，未喚醒 {{agent}}：{{condition}}",
+    "wakeup_held_blocked": "喚醒暫緩，任務解除阻塞後觸發：{{condition}}",
     "wakeup_checkin": "靜默檢查：{{note}}",
     "wakeup_checkin_coalesced_other": "靜默檢查 {{count}} 次 · 最近一次：{{note}}",
     "wakeup_chip_created_by": "{{name}} 建立",
