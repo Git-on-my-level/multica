@@ -1074,10 +1074,10 @@ func (h *Handler) workspaceMember(w http.ResponseWriter, r *http.Request, worksp
 	return h.requireWorkspaceMember(w, r, workspaceID, "workspace not found")
 }
 
-// cacheMembership records member in the membership cache, which callers
-// read as "a member who is not a guest": the cache holds no role, and a hit
-// skips the guest allowlist (MUL-9420). A guest is therefore never cached and
-// is looked up on every request.
+// cacheMembership records member in the membership cache, which means "a
+// member who is not a guest": the cache holds no role, so a guest is never
+// cached (MUL-9420). An entry can be stale, so it must not authorize a request
+// on its own; authorization reads the member row.
 func (h *Handler) cacheMembership(ctx context.Context, member db.Member) {
 	if projectaccess.IsGuestRole(member.Role) {
 		return

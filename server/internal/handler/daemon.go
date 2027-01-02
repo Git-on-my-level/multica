@@ -91,14 +91,9 @@ func (h *Handler) requireDaemonWorkspaceAccess(w http.ResponseWriter, r *http.Re
 		return false
 	}
 
-	// PAT/JWT fallback: check membership cache before hitting DB.
+	// PAT/JWT fallback. The member row is always read: a cached membership can
+	// outlive a removal or a demotion to guest, so it never grants access.
 	userID := requestUserID(r)
-	if userID != "" && !isTaskTokenRequest(r) {
-		if h.MembershipCache.Get(r.Context(), userID, workspaceID) {
-			return true
-		}
-	}
-
 	member, ok := h.requireWorkspaceMember(w, r, workspaceID, "not found")
 	if ok && userID != "" {
 		h.cacheMembership(r.Context(), member)
@@ -406,9 +401,6 @@ func (h *Handler) verifyDaemonWorkspaceAccess(r *http.Request, workspaceID strin
 	userID := requestUserID(r)
 	if userID == "" {
 		return false
-	}
-	if !isTaskTokenRequest(r) && h.MembershipCache.Get(r.Context(), userID, workspaceID) {
-		return true
 	}
 	// The same rule as requireWorkspaceMember: a guest reaches only the
 	// routes on its allowlist, which no daemon route is.
@@ -2085,9 +2077,6 @@ func daemonConnectionPrincipal(identity daemonws.ClientIdentity) string {
 func (h *Handler) daemonConnectionPrincipalIsMember(ctx context.Context, identity daemonws.ClientIdentity, workspaceID string) (bool, error) {
 	principal := daemonConnectionPrincipal(identity)
 	if principal == "" {
-		return true, nil
-	}
-	if h.MembershipCache.Get(ctx, principal, workspaceID) {
 		return true, nil
 	}
 	member, err := h.getWorkspaceMember(ctx, principal, workspaceID)
