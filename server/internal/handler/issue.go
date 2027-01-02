@@ -1934,8 +1934,10 @@ func (h *Handler) ListIssues(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	var access []string
 	if ids := hidden.Param(); ids != nil {
-		where = append(where, hiddenProjectPredicate("i.project_id", addArg(ids)))
+		access = []string{hiddenProjectPredicate("i.project_id", addArg(ids))}
+		where = append(where, access...)
 	}
 	if len(statusCategoriesFilter) > 0 {
 		// Expanded to concrete status keys rather than filtered through
@@ -1971,8 +1973,10 @@ func (h *Handler) ListIssues(w http.ResponseWriter, r *http.Request) {
 	if creatorFilter.Valid {
 		where = append(where, fmt.Sprintf("i.creator_id = %s::uuid", addArg(creatorFilter)))
 	}
+	var projectRef string
 	if projectFilter.Valid {
-		where = append(where, fmt.Sprintf("i.project_id = %s::uuid", addArg(projectFilter)))
+		projectRef = addArg(projectFilter)
+		where = append(where, fmt.Sprintf("i.project_id = %s::uuid", projectRef))
 	}
 
 	// Table facets must be part of the server window. Applying them after
@@ -2073,6 +2077,16 @@ func (h *Handler) ListIssues(w http.ResponseWriter, r *http.Request) {
 	}
 
 	whereSql := strings.Join(where, " AND ")
+	// A project in manual order with no other filter reads its page from
+	// idx_issue_project_page instead of sorting the whole project. Nothing else
+	// can use that index, so keep this expression identical to the migration's.
+	// With more filters, idx_issue_project_status reads fewer rows. (MUL-12786)
+	pageWhere := whereSql
+	if projectFilter.Valid && sortCol == "position" && len(where) == len(access)+2 {
+		pageWhere = strings.Join(append(access, fmt.Sprintf(
+			"(uuid_send(i.workspace_id) || uuid_send(i.project_id)) = (uuid_send($1::uuid) || uuid_send(%s::uuid))", projectRef,
+		)), " AND ")
+	}
 
 	// Build ORDER BY clause.
 	// Count queries use only filter parameters. Sort-only CASE parameters must
@@ -2119,7 +2133,7 @@ func (h *Handler) ListIssues(w http.ResponseWriter, r *http.Request) {
 FROM issue i
 WHERE %s
 ORDER BY %s
-LIMIT %s OFFSET %s`, whereSql, orderBy, limitRef, offsetRef)
+LIMIT %s OFFSET %s`, pageWhere, orderBy, limitRef, offsetRef)
 
 	// Get the true total count for pagination awareness.
 	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM issue i WHERE %s`, whereSql)
@@ -5241,6 +5255,12 @@ func (h *Handler) updateIssue(w http.ResponseWriter, r *http.Request, requireWai
 // callers should treat any non-zero status as a rejection and surface it back
 // to the client.
 func (h *Handler) validateAssigneePair(ctx context.Context, r *http.Request, workspaceID string, assigneeType pgtype.Text, assigneeID pgtype.UUID) (int, string) {
+	return h.validateAssigneePairWithQueries(ctx, r, h.Queries, workspaceID, assigneeType, assigneeID)
+}
+
+// validateAssigneePairWithQueries is validateAssigneePair on q, for a caller
+// that holds a transaction.
+func (h *Handler) validateAssigneePairWithQueries(ctx context.Context, r *http.Request, q *db.Queries, workspaceID string, assigneeType pgtype.Text, assigneeID pgtype.UUID) (int, string) {
 	// Both unset → unassigned issue, valid.
 	if !assigneeType.Valid && !assigneeID.Valid {
 		return 0, ""
@@ -5255,7 +5275,7 @@ func (h *Handler) validateAssigneePair(ctx context.Context, r *http.Request, wor
 	}
 	switch assigneeType.String {
 	case "member":
-		if _, err := h.Queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{
+		if _, err := q.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{
 			UserID:      assigneeID,
 			WorkspaceID: wsUUID,
 		}); err != nil {
@@ -5263,7 +5283,7 @@ func (h *Handler) validateAssigneePair(ctx context.Context, r *http.Request, wor
 		}
 		return 0, ""
 	case "agent":
-		agent, err := h.Queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{
+		agent, err := q.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{
 			ID:          assigneeID,
 			WorkspaceID: wsUUID,
 		})
@@ -5274,8 +5294,8 @@ func (h *Handler) validateAssigneePair(ctx context.Context, r *http.Request, wor
 			return http.StatusBadRequest, "cannot assign to archived agent"
 		}
 		actorType, actorID := h.resolveActor(r, requestUserID(r), workspaceID)
-		effectiveInvoker := h.invokeOriginatorFromRequest(r, actorType, actorID)
-		if !h.canInvokeAgent(ctx, agent, actorType, actorID, effectiveInvoker, workspaceID) {
+		effectiveInvoker := invokeOriginatorWithQueries(r, q, actorType, actorID)
+		if !canInvokeAgentWithQueries(ctx, q, agent, actorType, actorID, effectiveInvoker, workspaceID) {
 			// Names the missing permission, not the target's configuration: the
 			// old "private agent" wording both disclosed the agent's permission
 			// mode and was simply wrong for a `public_to` agent scoped to
@@ -5288,7 +5308,7 @@ func (h *Handler) validateAssigneePair(ctx context.Context, r *http.Request, wor
 		}
 		return 0, ""
 	case "squad":
-		squad, err := h.Queries.GetSquadInWorkspace(ctx, db.GetSquadInWorkspaceParams{
+		squad, err := q.GetSquadInWorkspace(ctx, db.GetSquadInWorkspaceParams{
 			ID:          assigneeID,
 			WorkspaceID: wsUUID,
 		})
@@ -5298,13 +5318,13 @@ func (h *Handler) validateAssigneePair(ctx context.Context, r *http.Request, wor
 		if squad.ArchivedAt.Valid {
 			return http.StatusBadRequest, "cannot assign to an archived squad"
 		}
-		leader, err := h.Queries.GetAgent(ctx, squad.LeaderID)
+		leader, err := q.GetAgent(ctx, squad.LeaderID)
 		if err != nil || leader.ArchivedAt.Valid {
 			return http.StatusBadRequest, "squad leader is archived; cannot assign to this squad"
 		}
 		actorType, actorID := h.resolveActor(r, requestUserID(r), workspaceID)
-		effectiveInvoker := h.invokeOriginatorFromRequest(r, actorType, actorID)
-		if !h.canInvokeAgent(ctx, leader, actorType, actorID, effectiveInvoker, workspaceID) {
+		effectiveInvoker := invokeOriginatorWithQueries(r, q, actorType, actorID)
+		if !canInvokeAgentWithQueries(ctx, q, leader, actorType, actorID, effectiveInvoker, workspaceID) {
 			// Same wording rule as the agent branch above; "this squad"
 			// avoids disclosing the leader agent's permission mode.
 			return http.StatusForbidden, "you do not have permission to assign work to this squad"
@@ -5834,6 +5854,9 @@ func (h *Handler) BatchUpdateIssues(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Clearing the assignee sends two explicit nulls, so check field presence.
+	_, batchTouchedType := rawUpdates["assignee_type"]
+	_, batchTouchedID := rawUpdates["assignee_id"]
 	seen := make(map[pgtype.UUID]bool, len(req.IssueIDs))
 	for _, issueID := range req.IssueIDs {
 		issueUUID, err := util.ParseUUID(issueID)
@@ -5883,14 +5906,14 @@ func (h *Handler) BatchUpdateIssues(w http.ResponseWriter, r *http.Request) {
 		if req.Updates.Position != nil {
 			params.Position = pgtype.Float8{Float64: *req.Updates.Position, Valid: true}
 		}
-		if _, ok := rawUpdates["assignee_type"]; ok {
+		if batchTouchedType {
 			if req.Updates.AssigneeType != nil {
 				params.AssigneeType = pgtype.Text{String: *req.Updates.AssigneeType, Valid: true}
 			} else {
 				params.AssigneeType = pgtype.Text{Valid: false}
 			}
 		}
-		if _, ok := rawUpdates["assignee_id"]; ok {
+		if batchTouchedID {
 			if req.Updates.AssigneeID != nil {
 				assigneeUUID, err := util.ParseUUID(*req.Updates.AssigneeID)
 				if err != nil {
@@ -5998,8 +6021,6 @@ func (h *Handler) BatchUpdateIssues(w http.ResponseWriter, r *http.Request) {
 			// agent-reachable authorization point — a task token authenticates as its
 			// bound workspace member, so requireUserID above is satisfied and
 			// resolveActor still classifies the caller as an agent (MUL-6691).
-			_, batchTouchedType := rawUpdates["assignee_type"]
-			_, batchTouchedID := rawUpdates["assignee_id"]
 			// Project workflow (MUL-7420), per issue: an issue whose workflow does
 			// not list the batch status is skipped like the other per-item guards;
 			// entering a handoff step reassigns this issue to the step's handler.
@@ -6118,7 +6139,7 @@ func (h *Handler) BatchUpdateIssues(w http.ResponseWriter, r *http.Request) {
 			h.advanceRunStep(r.Context(), callerRun, prevIssue, issue)
 
 			fillBatch(&resp)
-			assigneeChanged := (req.Updates.AssigneeType != nil || req.Updates.AssigneeID != nil || handoff != nil) &&
+			assigneeChanged := (batchTouchedType || batchTouchedID || handoff != nil) &&
 				(prevIssue.AssigneeType.String != issue.AssigneeType.String || uuidToString(prevIssue.AssigneeID) != uuidToString(issue.AssigneeID))
 			statusChanged := (req.Updates.Status != nil || params.Status.Valid) && prevIssue.Status != issue.Status
 			priorityChanged := req.Updates.Priority != nil && prevIssue.Priority != issue.Priority

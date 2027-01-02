@@ -6,7 +6,11 @@ import { ApiError } from "@multica/core/api/errors";
 import { docDetailOptions } from "@multica/core/docs";
 import { I18nProvider } from "@multica/core/i18n/react";
 import { useCommentComposerStore } from "@multica/core/issues/stores";
-import { configureShortcutPlatform, createShortcutChord, useShortcutStore } from "@multica/core/shortcuts";
+import {
+  configureShortcutPlatform,
+  createShortcutChord,
+  useShortcutStore,
+} from "@multica/core/shortcuts";
 import type { UploadResult } from "@multica/core/hooks/use-file-upload";
 import type { DraftUpload } from "@multica/core/drafts";
 import enCommon from "../../locales/en/common.json";

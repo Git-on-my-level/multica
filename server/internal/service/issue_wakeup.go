@@ -399,6 +399,7 @@ func (s *IssueWakeupService) save(ctx context.Context, issueID, member, source, 
 	if err != nil {
 		return db.IssueWakeup{}, err
 	}
+	//txconn:ignore the finish closure commits this transaction before it publishes
 	return s.saveForLockedIssue(ctx, tx, q, issue, member, source, existingID, in, enable, false, func(activities []wakeupActivity) error {
 		if err := tx.Commit(ctx); err != nil {
 			return err
@@ -774,13 +775,13 @@ func (s *IssueWakeupService) authorize(ctx context.Context, q *db.Queries, ws, m
 }
 
 // authorizeRun is authorize plus the private-project rule every issue run
-// obeys (guardRunProjectAccess): the rule's creator and the agent's owner must
+// obeys (guardRunProjectsAccess): the rule's creator and the agent's owner must
 // both still see the issue's project.
 func (s *IssueWakeupService) authorizeRun(ctx context.Context, q *db.Queries, issue db.Issue, member pgtype.UUID, a db.Agent) error {
 	if err := s.authorize(ctx, q, issue.WorkspaceID, member, a); err != nil {
 		return err
 	}
-	if err := s.Tasks.guardRunProjectAccess(ctx, issue, a, member, member); err != nil {
+	if err := guardRunProjectsAccess(ctx, q, issue.WorkspaceID, a, member, member, issue.ProjectID); err != nil {
 		if errors.Is(err, ErrProjectAccessDenied) {
 			return ErrWakeupForbidden
 		}
@@ -1156,7 +1157,7 @@ func (s *IssueWakeupService) systemRuleRunWaiting(ctx context.Context, q *db.Que
 	if err != nil || !target.Agent.ID.Valid {
 		return false, err
 	}
-	runAs, err := s.childDoneRunAs(ctx, issue, target.Agent)
+	runAs, err := childDoneRunAs(ctx, q, issue, target.Agent)
 	if err != nil {
 		return false, err
 	}

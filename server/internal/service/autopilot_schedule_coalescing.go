@@ -62,6 +62,7 @@ func (s *AutopilotService) dispatchScheduledRunOnlyPlan(
 	scoped.afterAdmissionCommit = func(effect func(*AutopilotService)) {
 		afterCommit = append(afterCommit, effect)
 	}
+	//txconn:ignore reads run on this transaction and pool effects wait in afterCommit until it commits
 	run, err := scoped.dispatchAutopilotForPlan(ctx, current, triggerID, "schedule", payload, plannedAt, true)
 	if err != nil {
 		return nil, err
@@ -92,7 +93,12 @@ func (s *AutopilotService) coalesceOlderScheduledTasks(ctx context.Context, ap d
 		if err != nil {
 			return fmt.Errorf("settle superseded scheduled run: %w", err)
 		}
-		s.publishRunDone(ap.WorkspaceID.String(), run, "skipped")
+		skipped := run
+		// Under scheduled admission the run row is still uncommitted; publish
+		// once the transaction commits, like the cancel broadcast below.
+		s.afterAutopilotCommit(func(s *AutopilotService) {
+			s.publishRunDone(ap.WorkspaceID.String(), skipped, "skipped")
+		})
 	}
 	if len(cancelled) > 0 {
 		s.afterAutopilotCommit(func(s *AutopilotService) {

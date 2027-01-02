@@ -273,12 +273,8 @@ func (b *ompBackend) Execute(ctx context.Context, prompt string, opts ExecOption
 
 		c.sessionID = sessionID
 		b.cfg.Logger.Info("omp session created", "session_id", sessionID)
-		// Surface the session id on the message bus immediately so the daemon
-		// can PinTaskSession mid-flight. Without this, a daemon restart during
-		// a long OMP turn loses the resume pointer (OMP never emits a later
-		// system/status event carrying sessionId the way Claude/Codex do).
-		trySend(msgCh, Message{Type: MessageStatus, Status: "running", SessionID: sessionID})
 
+		var resumeRejected bool
 		if opts.Model != "" {
 			// OMP exposes the model selector as a session config option, not
 			// via session/set_model (which it rejects as "Unknown ACP ext
@@ -293,7 +289,11 @@ func (b *ompBackend) Execute(ctx context.Context, prompt string, opts ExecOption
 				b.cfg.Logger.Warn("omp set_config_option failed", "error", err, "requested_model", opts.Model)
 				finalStatus = "failed"
 				finalError = fmt.Sprintf("omp could not switch to model %q: %v", opts.Model, err)
-				if opts.ResumeSessionID != "" && isACPSessionNotFound(err) {
+				if setupFailureWithholdsSessionID(opts) {
+					// A never-prompted session must not leave a resume
+					// pointer on the task row (GH #8116), same as hermes.
+					sessionID = ""
+				} else if isACPSessionNotFound(err) {
 					// On a resumed session with a model override, the dead
 					// session surfaces here instead of at session/prompt.
 					// Same fix as the prompt path below: clear the id so the
@@ -303,17 +303,29 @@ func (b *ompBackend) Execute(ctx context.Context, prompt string, opts ExecOption
 						"session_id", sessionID,
 					)
 					sessionID = ""
+					resumeRejected = true
 				}
 				resCh <- Result{
-					Status:     finalStatus,
-					Error:      finalError,
-					DurationMs: time.Since(startTime).Milliseconds(),
-					SessionID:  sessionID,
+					Status:         finalStatus,
+					Error:          finalError,
+					DurationMs:     time.Since(startTime).Milliseconds(),
+					SessionID:      sessionID,
+					ResumeRejected: resumeRejected,
 				}
 				return
 			}
 			b.cfg.Logger.Info("omp session model set", "model", opts.Model)
 		}
+
+		// Surface the session id on the message bus immediately so the daemon
+		// can PinTaskSession mid-flight. Without this, a daemon restart during
+		// a long OMP turn loses the resume pointer (OMP never emits a later
+		// system/status event carrying sessionId the way Claude/Codex do).
+		// Sent only once setup has succeeded and the prompt is about to go
+		// out, as in hermes.go: a pinned id cannot be taken back if the model
+		// switch then fails (GH #8116). A cancel between here and the prompt
+		// response is still covered: this send happens first.
+		trySend(msgCh, Message{Type: MessageStatus, Status: "running", SessionID: sessionID})
 
 		userText := prompt
 		if opts.SystemPrompt != "" {

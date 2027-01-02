@@ -380,6 +380,37 @@ func TestShouldSkipBrewUpgrade(t *testing.T) {
 	})
 }
 
+// The releases page (latest-tag redirect and archive downloads) must follow the
+// resolved repository: a fork install must never be offered an upstream release.
+func TestReleasesPageFollowsResolvedRepo(t *testing.T) {
+	previous := releasesPageURL
+	releasesPageURL = ""
+	t.Cleanup(func() { releasesPageURL = previous })
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+
+	t.Run("fork repo", func(t *testing.T) {
+		t.Setenv("MULTICA_GITHUB_REPO", "acme/multica")
+		if got := releasesPage(); got != "https://github.com/acme/multica/releases" {
+			t.Fatalf("releasesPage() = %q", got)
+		}
+	})
+	t.Run("upstream default", func(t *testing.T) {
+		t.Setenv("MULTICA_GITHUB_REPO", "")
+		if got := releasesPage(); got != "https://github.com/"+DefaultGitHubRepo+"/releases" {
+			t.Fatalf("releasesPage() = %q", got)
+		}
+	})
+	t.Run("test override wins", func(t *testing.T) {
+		t.Setenv("MULTICA_GITHUB_REPO", "acme/multica")
+		releasesPageURL = "https://example.test/releases"
+		t.Cleanup(func() { releasesPageURL = "" })
+		if got := releasesPage(); got != "https://example.test/releases" {
+			t.Fatalf("releasesPage() = %q", got)
+		}
+	})
+}
+
 func TestCheckUpdateDirWritable(t *testing.T) {
 	dir := t.TempDir()
 	if err := checkUpdateDirWritable(dir); err != nil {

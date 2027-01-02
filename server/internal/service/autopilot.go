@@ -665,8 +665,19 @@ func (s *AutopilotService) dispatchAutopilotForPlan(
 			return nil, fmt.Errorf("check newer queued occurrence: %w", err)
 		}
 		if newer {
-			return s.recordSkippedRun(ctx, autopilot, triggerID, source, payload, plannedTS, pgtype.UUID{},
+			// Under scheduled admission the skipped run row is still uncommitted,
+			// so its done event is published once the transaction commits.
+			recorder := *s
+			recorder.Bus = nil
+			skipped, err := recorder.recordSkippedRun(ctx, autopilot, triggerID, source, payload, plannedTS, pgtype.UUID{},
 				scheduledRunCoalescedReason, dispatch.ReasonScheduleCoalesced)
+			if err != nil {
+				return nil, err
+			}
+			s.afterAutopilotCommit(func(s *AutopilotService) {
+				s.publishRunDone(util.UUIDToString(autopilot.WorkspaceID), *skipped, "skipped")
+			})
+			return skipped, nil
 		}
 	}
 	key := "schedule:" + util.UUIDToString(triggerID) + ":" + plannedTS.Time.Format(time.RFC3339Nano)
@@ -1256,6 +1267,18 @@ func (s *AutopilotService) dispatchRunOnly(ctx context.Context, ap db.Autopilot,
 	return nil
 }
 
+// taskReadQueries returns the queries createAutopilotRunOnlyTask reads through
+// TaskSvc. Fork overlay: under scheduled admission (autopilot_schedule_recovery
+// and autopilot_schedule_coalescing) this service is scoped to the open
+// transaction, so the attribution fallback and the connected-apps overlay read
+// from it too instead of taking a second pool connection while it is held.
+func (s *AutopilotService) taskReadQueries() *db.Queries {
+	if s.Queries.InTx() {
+		return s.Queries
+	}
+	return s.TaskSvc.Queries
+}
+
 func (s *AutopilotService) createAutopilotRunOnlyTask(
 	ctx context.Context, ap db.Autopilot, run db.AutopilotRun, actorUserID pgtype.UUID,
 ) (db.AgentTaskQueue, attribution.Result, error) {
@@ -1306,11 +1329,17 @@ func (s *AutopilotService) createAutopilotRunOnlyTask(
 	// If no precise human resolved (a version-less autopilot), degrade to
 	// owner_fallback (accountable = agent owner), or skip the dispatch when the
 	// workspace is fail-closed (MUL-4302 §3.5).
-	autopilotAttr, err = s.TaskSvc.applyAttributionFallback(ctx, autopilotAttr, agent)
+	autopilotAttr, err = applyAttributionFallbackWithQueries(ctx, s.taskReadQueries(), autopilotAttr, agent)
 	if err != nil {
 		return db.AgentTaskQueue{}, attribution.Result{}, &errDispatchSkipped{reason: formatAdmissionReason(ap, "workspace fail-closed: no accountable human for autopilot run"), code: dispatch.ReasonAttributionBlocked}
 	}
-	runtimeMCPOverlay, err := s.TaskSvc.buildRuntimeMCPOverlay(ctx, autopilotAttr.UserID, agent)
+	// The overlay builder wraps transactional reads in a savepoint, so it
+	// takes an open transaction or nil (pool) — never pool-backed queries.
+	var overlayQueries *db.Queries
+	if readQueries := s.taskReadQueries(); readQueries.InTx() {
+		overlayQueries = readQueries
+	}
+	runtimeMCPOverlay, err := s.TaskSvc.buildRuntimeMCPOverlayWithQueries(ctx, overlayQueries, autopilotAttr.UserID, agent)
 	if err != nil {
 		return db.AgentTaskQueue{}, attribution.Result{}, fmt.Errorf("build runtime mcp overlay: %w", err)
 	}
