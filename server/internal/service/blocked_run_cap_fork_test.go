@@ -244,6 +244,63 @@ func TestBlockedRunCapDefersWakeupUntilHumanComment(t *testing.T) {
 	}
 }
 
+// A deadline that passes while the issue is capped is owed, not lost: the rule
+// holds its timeout input, claims no wake, and starts one run after progress.
+func TestBlockedRunCapHoldsDeadlineWakeUntilProgress(t *testing.T) {
+	for name, progress := range map[string]func(*testing.T, principalFixture, pgtype.UUID){
+		"unblocked": func(t *testing.T, f principalFixture, issue pgtype.UUID) { wakeSetStatus(t, f, issue, "in_progress") },
+		"member comment": func(t *testing.T, f principalFixture, issue pgtype.UUID) {
+			f.Comment(t, util.UUIDToString(issue), "please look", testutil.Cols{"created_at": testutil.Raw("clock_timestamp()")})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, s, issue, agent := cappedFixture(t)
+			w := wakeCreate(t, f, s, issue, WakeupInput{
+				AgentID: agent, Kind: "event", Instruction: "Escalate if nothing changed",
+				Condition:        condition(t, map[string]any{"type": "issue_field", "field": "status", "value": "in_review"}),
+				ExpiresInSeconds: 3600, OnTimeout: "wake",
+			})
+			f.Exec(t, "UPDATE issue_wakeup SET expires_at=now()-interval '1 second' WHERE id=$1", w.ID)
+			timedOut := func() int {
+				return f.Count(t, "SELECT count(*) FROM activity_log WHERE issue_id=$1 AND action=$2", issue, wakeupActivityTimedOut)
+			}
+			for range 2 {
+				drainTick(t, s, w.WorkspaceID)
+				held, err := f.q.LocklessWakeup(t.Context(), w.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if wakeRuns(t, f, w.ID) != 0 || timedOut() != 0 {
+					t.Fatalf("capped: runs=%d timed-out entries=%d, want none", wakeRuns(t, f, w.ID), timedOut())
+				}
+				if !held.Enabled || held.TimedOutAt.Valid || !strings.HasPrefix(held.LastError.String, "no_progress_run_cap: ") {
+					t.Fatalf("the capped rule does not wait visibly: %+v", held)
+				}
+				if n := f.Count(t, "SELECT count(*) FROM issue_wakeup_receipt WHERE wakeup_id=$1 AND event_type=$2 AND processed_at IS NULL", w.ID, wakeupTimeoutEventType); n != 1 {
+					t.Fatalf("held timeout inputs = %d, want 1", n)
+				}
+			}
+
+			progress(t, f, issue)
+			drainTick(t, s, w.WorkspaceID)
+			drainTick(t, s, w.WorkspaceID)
+			if n := wakeRuns(t, f, w.ID); n != 1 {
+				t.Fatalf("deadline runs after progress = %d, want 1", n)
+			}
+			got, err := f.q.LocklessWakeup(t.Context(), w.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Enabled || !got.TimedOutAt.Valid || got.LastError.Valid || timedOut() != 1 {
+				t.Fatalf("rule did not end at its deadline: timed-out entries=%d rule=%+v", timedOut(), got)
+			}
+			if task := taskByID(t, f, got.LastTaskID); !strings.Contains(task.HandoffNote.String, wakeupTimeoutEventType) {
+				t.Fatalf("the run does not say the deadline passed: %q", task.HandoffNote.String)
+			}
+		})
+	}
+}
+
 func TestBlockedRunCapDefersTimerUntilStatusChange(t *testing.T) {
 	f, s, issue, agent := cappedFixture(t)
 	w := wakeCreate(t, f, s, issue, WakeupInput{AgentID: agent, Kind: "every", IntervalSeconds: 3600, Instruction: "poll"})
