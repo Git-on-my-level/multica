@@ -7,9 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
+	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
@@ -1525,6 +1528,116 @@ func TestSweepDoesNotResetIssueAlreadyInReview(t *testing.T) {
 	}
 	if issueStatus != "in_review" {
 		t.Fatalf("expected issue status 'in_review' to be preserved, got '%s'", issueStatus)
+	}
+}
+
+// beforeResetDB runs a competing write once, right before the failed-task
+// recovery writes the issue status: after it read the issue, which is the
+// window in which a newer status used to be overwritten.
+type beforeResetDB struct {
+	*pgxpool.Pool
+	hook func()
+}
+
+func (d *beforeResetDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if d.hook != nil && (strings.Contains(sql, "-- name: ResetInProgressIssueToTodo ") || strings.Contains(sql, "-- name: UpdateIssueStatus ")) {
+		d.hook()
+		d.hook = nil
+	}
+	return d.Pool.QueryRow(ctx, sql, args...)
+}
+
+// TestHandleFailedTasksResetsOnlyIdleInProgressIssue covers the reset of an
+// issue whose run failed for good: only an issue that is still in_progress
+// with no other active run goes back to todo.
+func TestHandleFailedTasksResetsOnlyIdleInProgressIssue(t *testing.T) {
+	if testPool == nil {
+		t.Skip("no database connection")
+	}
+	type fixture struct {
+		*testutil.Fixture
+		issue, original, runtime string
+	}
+	setStatus := func(t *testing.T, f fixture, status string, duplicateOf any) {
+		f.Exec(t, `UPDATE issue SET status = $2, duplicate_of_issue_id = $3, position = 4242 WHERE id = $1`, f.issue, status, duplicateOf)
+	}
+	queueAnother := func(t *testing.T, f fixture) {
+		f.Task(t, f.Agent(t, "Second agent", f.runtime), testutil.Cols{"issue_id": f.issue, "runtime_id": f.runtime, "status": "queued"})
+	}
+	for _, tc := range []struct {
+		name string
+		// before runs ahead of the recovery, during between its read and write.
+		before, during func(*testing.T, fixture)
+		wantStatus     string
+		wantDuplicate  bool
+		wantUpdated    int
+	}{
+		{name: "only the failed run", wantStatus: "todo", wantUpdated: 1},
+		{name: "already done", before: func(t *testing.T, f fixture) { setStatus(t, f, "done", nil) }, wantStatus: "done"},
+		{name: "done after the read", during: func(t *testing.T, f fixture) { setStatus(t, f, "done", nil) }, wantStatus: "done"},
+		{name: "marked duplicate after the read", during: func(t *testing.T, f fixture) { setStatus(t, f, "cancelled", f.original) }, wantStatus: "cancelled", wantDuplicate: true},
+		{name: "another run queued", before: queueAnother, wantStatus: "in_progress"},
+		{name: "another run queued after the read", during: queueAnother, wantStatus: "in_progress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fx := workspaceFixture(t)
+			f := fixture{Fixture: fx, runtime: fx.Runtime(t, "Reset runtime")}
+			agent := fx.Agent(t, "Reset agent", f.runtime)
+			f.original = fx.Issue(t, "Reset original")
+			f.issue = fx.Issue(t, "Reset target", testutil.Cols{"status": "in_progress"})
+			task := fx.Task(t, agent, testutil.Cols{
+				"issue_id": f.issue, "runtime_id": f.runtime, "status": "failed",
+				"failure_reason": "timeout", "max_attempts": 1, "completed_at": testutil.Raw("now()"),
+			})
+			if tc.before != nil {
+				tc.before(t, f)
+			}
+			type state struct {
+				status, duplicateOf string
+				position            float64
+				revision            int64
+			}
+			read := func() (s state) {
+				fx.QueryRow(t, `SELECT status, COALESCE(duplicate_of_issue_id::text, ''), position, revision FROM issue WHERE id = $1`, f.issue).
+					Scan(&s.status, &s.duplicateOf, &s.position, &s.revision)
+				return s
+			}
+			want := read()
+			conn := &beforeResetDB{Pool: testPool}
+			if tc.during != nil {
+				conn.hook = func() {
+					tc.during(t, f)
+					want = read()
+				}
+			}
+			queries := db.New(conn)
+			failed, err := queries.GetAgentTask(ctx, util.MustParseUUID(task))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bus := events.New()
+			updated := 0
+			bus.Subscribe(protocol.EventIssueUpdated, func(events.Event) { updated++ })
+			service.NewTaskService(queries, testPool, nil, bus).HandleFailedTasks(ctx, []db.AgentTaskQueue{failed})
+
+			if tc.during != nil && conn.hook != nil {
+				t.Fatal("the recovery never tried to reset the issue")
+			}
+			got := read()
+			if got.status != tc.wantStatus {
+				t.Errorf("status = %q, want %q", got.status, tc.wantStatus)
+			}
+			if tc.wantStatus != "todo" && got != want {
+				t.Errorf("issue changed: got %+v, want %+v", got, want)
+			}
+			if tc.wantDuplicate && got.duplicateOf != f.original {
+				t.Errorf("duplicate_of = %q, want %q", got.duplicateOf, f.original)
+			}
+			if updated != tc.wantUpdated {
+				t.Errorf("issue:updated events = %d, want %d", updated, tc.wantUpdated)
+			}
+		})
 	}
 }
 

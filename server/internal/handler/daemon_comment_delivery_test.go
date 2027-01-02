@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -509,34 +510,119 @@ func TestDeleteComment_CancelsAndRequeuesWhenDeletedInputIsCoalesced(t *testing.
 	assertRepairedCommentBatch(t, fixture, fixture.commentID[2], fixture.commentID[1:2])
 }
 
+// failCommitTxStarter runs every statement and then refuses the commit, so a
+// test sees what a transaction takes back after all of its writes.
+type failCommitTxStarter struct{ delegate *pgxpool.Pool }
+
+type failCommitTx struct{ pgx.Tx }
+
+func (s failCommitTxStarter) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := s.delegate.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return failCommitTx{tx}, nil
+}
+
+func (failCommitTx) Commit(context.Context) error { return errors.New("injected commit failure") }
+
+// watchCancelledTask calls seen for each task:cancelled event of the task.
+func watchCancelledTask(taskID string, seen func()) {
+	testHandler.Bus.Subscribe(protocol.EventTaskCancelled, func(e events.Event) {
+		if e.TaskID == taskID {
+			seen()
+		}
+	})
+}
+
+// An edit without content_base or expected_revision, which older clients
+// send, cancels the runs built from the old body with the new body or not at
+// all.
+func TestUpdateComment_LegacyEditCancelRollsBackWithTheBody(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	fixture := createCommentDeliveryFixture(t, "Legacy edit rollback")
+	makeCommentDeliverySingleThread(t, fixture)
+	dbfx.Exec(t, `UPDATE issue SET assignee_type = 'agent', assignee_id = $2 WHERE id = $1`, fixture.issueID, fixture.agentID)
+	dbfx.InsertNoID(t, "task_token", testutil.Cols{
+		"token_hash": "legacy-edit-" + fixture.taskID, "task_id": fixture.taskID, "agent_id": fixture.agentID,
+		"workspace_id": testWorkspaceID, "user_id": testUserID, "expires_at": testutil.Raw("now() + interval '1 hour'"),
+	}, "task_id = $1", fixture.taskID)
+	tokens := func() int {
+		return dbfx.Count(t, `SELECT count(*) FROM task_token WHERE task_id = $1`, fixture.taskID)
+	}
+	content := func() (body string) {
+		dbfx.QueryRow(t, `SELECT content FROM comment WHERE id = $1`, fixture.commentID[2]).Scan(&body)
+		return body
+	}
+	const edited = "edited by an older client"
+	cancelled := 0
+	watchCancelledTask(fixture.taskID, func() {
+		cancelled++
+		if got := content(); got != edited {
+			t.Errorf("task:cancelled was sent while the comment read %q", got)
+		}
+	})
+	edit := func(h *Handler, want int) {
+		t.Helper()
+		req := newRequest(http.MethodPut, "/api/comments/"+fixture.commentID[2], map[string]any{"content": edited})
+		testutil.Call(t, h.UpdateComment, withURLParam(req, "commentId", fixture.commentID[2])).Want(want)
+	}
+
+	failing := *testHandler
+	failing.TxStarter = failCommitTxStarter{testPool}
+	edit(&failing, http.StatusInternalServerError)
+	assertPreservedCommentBatch(t, fixture)
+	if got := content(); got != fixture.content[2] {
+		t.Errorf("failed edit left the body %q", got)
+	}
+	if n := tokens(); n != 1 {
+		t.Errorf("failed edit left %d task tokens, want 1", n)
+	}
+	if cancelled != 0 {
+		t.Errorf("failed edit sent %d task:cancelled events", cancelled)
+	}
+
+	edit(testHandler, http.StatusOK)
+	assertRepairedCommentBatch(t, fixture, fixture.commentID[2], fixture.commentID[:2])
+	if n := tokens(); n != 0 {
+		t.Errorf("cancelled run kept %d task tokens", n)
+	}
+	if cancelled != 1 {
+		t.Errorf("edit sent %d task:cancelled events, want 1", cancelled)
+	}
+}
+
 func TestDeleteComment_FailurePreservesCompleteBatch(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
 	}
-	fixture := createCommentDeliveryFixture(t, "Failed deletion batch repair")
-	makeCommentDeliverySingleThread(t, fixture)
-	if _, err := testPool.Exec(context.Background(), `UPDATE issue SET assignee_type = 'agent', assignee_id = $2 WHERE id = $1`, fixture.issueID, fixture.agentID); err != nil {
-		t.Fatalf("assign failed-delete issue: %v", err)
-	}
+	for name, starter := range map[string]txStarter{
+		"before the cancellation": &lockCommentForDeleteTxStarter{delegate: testPool, lockErr: errors.New("injected comment deletion failure")},
+		"after the cancellation":  failCommitTxStarter{testPool},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := createCommentDeliveryFixture(t, "Failed deletion "+name)
+			makeCommentDeliverySingleThread(t, fixture)
+			dbfx.Exec(t, `UPDATE issue SET assignee_type = 'agent', assignee_id = $2 WHERE id = $1`, fixture.issueID, fixture.agentID)
+			cancelled := 0
+			watchCancelledTask(fixture.taskID, func() { cancelled++ })
 
-	failingHandler := *testHandler
-	failingHandler.TxStarter = &lockCommentForDeleteTxStarter{delegate: testPool, lockErr: errors.New("injected comment deletion failure")}
-	w := httptest.NewRecorder()
-	req := newRequest(http.MethodDelete, "/api/comments/"+fixture.commentID[2], nil)
-	req = withURLParam(req, "commentId", fixture.commentID[2])
-	failingHandler.DeleteComment(w, req)
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("DeleteComment failure: got %d: %s", w.Code, w.Body.String())
-	}
+			failingHandler := *testHandler
+			failingHandler.TxStarter = starter
+			req := newRequest(http.MethodDelete, "/api/comments/"+fixture.commentID[2], nil)
+			testutil.Call(t, failingHandler.DeleteComment, withURLParam(req, "commentId", fixture.commentID[2])).Want(http.StatusInternalServerError)
 
-	var existing int
-	if err := testPool.QueryRow(context.Background(), `SELECT count(*) FROM comment WHERE id = $1`, fixture.commentID[2]).Scan(&existing); err != nil {
-		t.Fatalf("check trigger after failed delete: %v", err)
+			if n := dbfx.Count(t, `SELECT count(*) FROM comment WHERE id = $1`, fixture.commentID[2]); n != 1 {
+				t.Fatalf("failed delete unexpectedly removed trigger")
+			}
+			assertPreservedCommentBatch(t, fixture)
+			if cancelled != 0 {
+				t.Errorf("failed delete sent %d task:cancelled events", cancelled)
+			}
+		})
 	}
-	if existing != 1 {
-		t.Fatalf("failed delete unexpectedly removed trigger")
-	}
-	assertPreservedCommentBatch(t, fixture)
 }
 
 func TestDeleteComment_ConcurrentNoOpIsReportedAndPreservesCompleteBatch(t *testing.T) {

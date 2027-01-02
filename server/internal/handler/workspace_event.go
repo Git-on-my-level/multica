@@ -69,6 +69,10 @@ func (h *Handler) ListWorkspaceEvents(w http.ResponseWriter, r *http.Request) {
 
 	workspaceID := middleware.WorkspaceIDFromContext(r.Context())
 	workspaceUUID := parseUUID(workspaceID)
+	hidden, ok := h.requestHiddenProjects(w, r, workspaceID)
+	if !ok {
+		return
+	}
 	bounds, err := h.Queries.GetWorkspaceEventBounds(r.Context(), workspaceUUID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to inspect workspace event retention")
@@ -87,10 +91,11 @@ func (h *Handler) ListWorkspaceEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := h.Queries.ListWorkspaceEventsAfter(r.Context(), db.ListWorkspaceEventsAfterParams{
-		WorkspaceID:   workspaceUUID,
-		AfterSequence: after,
-		EventTypes:    eventTypes,
-		ResultLimit:   int32(limit + 1),
+		WorkspaceID:      workspaceUUID,
+		AfterSequence:    after,
+		EventTypes:       eventTypes,
+		HiddenProjectIds: hidden.Param(),
+		ResultLimit:      int32(limit + 1),
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list workspace events")

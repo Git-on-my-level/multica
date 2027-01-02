@@ -2473,6 +2473,83 @@ func (q *Queries) MaterializeIssueChannelMediaMarkdown(ctx context.Context, arg 
 	return i, err
 }
 
+const resetInProgressIssueToTodo = `-- name: ResetInProgressIssueToTodo :one
+WITH wakeup_source AS MATERIALIZED (SELECT set_config('multica.source_task_id', COALESCE($3::uuid::text, ''), true))
+UPDATE issue AS i SET
+    status = 'todo',
+    duplicate_of_issue_id = NULL,
+    position = (
+        SELECT COALESCE(MIN(target.position), 0) - 1
+        FROM issue AS target
+        WHERE target.workspace_id = i.workspace_id
+          AND target.status = 'todo'
+    ),
+    revision = i.revision + 1,
+    last_activity_at = GREATEST(COALESCE(i.last_activity_at, i.updated_at), now()),
+    updated_at = now()
+FROM wakeup_source
+WHERE i.id = $1 AND i.workspace_id = $2
+  AND i.status = 'in_progress'
+  -- The active statuses of HasActiveTaskForIssue.
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_task_queue AS task
+      WHERE task.issue_id = i.id
+        AND task.status IN ('queued', 'dispatched', 'running', 'waiting_local_directory')
+  )
+RETURNING i.id, i.workspace_id, i.title, i.description, i.status, i.priority, i.assignee_type, i.assignee_id, i.creator_type, i.creator_id, i.parent_issue_id, i.acceptance_criteria, i.context_refs, i.position, i.due_date, i.created_at, i.updated_at, i.number, i.project_id, i.origin_type, i.origin_id, i.first_executed_at, i.start_date, i.metadata, i.stage, i.properties, i.revision, i.last_activity_at, i.triage_state, i.duplicate_of_issue_id, i.requester_user_id, i.description_revision, i.status_changed_at
+`
+
+type ResetInProgressIssueToTodoParams struct {
+	ID           pgtype.UUID `json:"id"`
+	WorkspaceID  pgtype.UUID `json:"workspace_id"`
+	SourceTaskID pgtype.UUID `json:"source_task_id"`
+}
+
+// UpdateIssueStatus to 'todo' for failed-task recovery, which decides on a
+// status it read earlier. The status and the absence of other active work are
+// checked by the write itself, so a status set in between is never
+// overwritten. No row means there was nothing to reset.
+func (q *Queries) ResetInProgressIssueToTodo(ctx context.Context, arg ResetInProgressIssueToTodoParams) (Issue, error) {
+	row := q.db.QueryRow(ctx, resetInProgressIssueToTodo, arg.ID, arg.WorkspaceID, arg.SourceTaskID)
+	var i Issue
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Title,
+		&i.Description,
+		&i.Status,
+		&i.Priority,
+		&i.AssigneeType,
+		&i.AssigneeID,
+		&i.CreatorType,
+		&i.CreatorID,
+		&i.ParentIssueID,
+		&i.AcceptanceCriteria,
+		&i.ContextRefs,
+		&i.Position,
+		&i.DueDate,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Number,
+		&i.ProjectID,
+		&i.OriginType,
+		&i.OriginID,
+		&i.FirstExecutedAt,
+		&i.StartDate,
+		&i.Metadata,
+		&i.Stage,
+		&i.Properties,
+		&i.Revision,
+		&i.LastActivityAt,
+		&i.TriageState,
+		&i.DuplicateOfIssueID,
+		&i.RequesterUserID,
+		&i.DescriptionRevision,
+		&i.StatusChangedAt,
+	)
+	return i, err
+}
+
 const resolveIssueRequester = `-- name: ResolveIssueRequester :one
 SELECT t.originator_user_id FROM agent_task_queue t
 JOIN agent a ON a.id = t.agent_id

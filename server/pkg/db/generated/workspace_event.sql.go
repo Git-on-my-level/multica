@@ -11,6 +11,52 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const appendWorkspaceEvent = `-- name: AppendWorkspaceEvent :exec
+WITH live_workspace AS MATERIALIZED (
+    SELECT id FROM workspace WHERE id = $8::uuid FOR KEY SHARE
+)
+SELECT append_workspace_event(
+    live_workspace.id,
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::uuid,
+    $5::text,
+    $6::uuid,
+    $7::jsonb
+)
+FROM live_workspace
+`
+
+type AppendWorkspaceEventParams struct {
+	SourceID      string      `json:"source_id"`
+	EventType     string      `json:"event_type"`
+	AggregateKind string      `json:"aggregate_kind"`
+	AggregateID   pgtype.UUID `json:"aggregate_id"`
+	ActorType     pgtype.Text `json:"actor_type"`
+	ActorID       pgtype.UUID `json:"actor_id"`
+	Payload       []byte      `json:"payload"`
+	WorkspaceID   pgtype.UUID `json:"workspace_id"`
+}
+
+// Takes the workspace write fence (see LockWorkspaceForDelete), so an append
+// cannot leave rows behind for a deleted workspace. Run it outside any other
+// transaction: append_workspace_event holds the workspace's cursor row until
+// commit, which is why migration 9015 dropped the capture triggers.
+func (q *Queries) AppendWorkspaceEvent(ctx context.Context, arg AppendWorkspaceEventParams) error {
+	_, err := q.db.Exec(ctx, appendWorkspaceEvent,
+		arg.SourceID,
+		arg.EventType,
+		arg.AggregateKind,
+		arg.AggregateID,
+		arg.ActorType,
+		arg.ActorID,
+		arg.Payload,
+		arg.WorkspaceID,
+	)
+	return err
+}
+
 const countPrunableWorkspaceEvents = `-- name: CountPrunableWorkspaceEvents :one
 WITH first_retained AS (
     SELECT MIN(sequence) AS sequence
@@ -108,21 +154,31 @@ func (q *Queries) ListWorkspaceEventCursorWorkspaces(ctx context.Context) ([]pgt
 }
 
 const listWorkspaceEventsAfter = `-- name: ListWorkspaceEventsAfter :many
-SELECT id, workspace_id, sequence, source_id, event_type, aggregate_kind,
-       aggregate_id, actor_type, actor_id, occurred_at, payload
-FROM workspace_event_outbox
-WHERE workspace_id = $1
-  AND sequence > $2
-  AND (COALESCE(cardinality($3::text[]), 0) = 0 OR event_type = ANY($3::text[]))
-ORDER BY sequence ASC
-LIMIT $4
+SELECT event.id, event.workspace_id, event.sequence, event.source_id, event.event_type, event.aggregate_kind,
+       event.aggregate_id, event.actor_type, event.actor_id, event.occurred_at, event.payload
+FROM workspace_event_outbox AS event
+WHERE event.workspace_id = $1
+  AND event.sequence > $2
+  AND (COALESCE(cardinality($3::text[]), 0) = 0 OR event.event_type = ANY($3::text[]))
+  AND ($4::uuid[] IS NULL OR EXISTS (
+      SELECT 1 FROM issue AS visible_issue
+      WHERE visible_issue.workspace_id = event.workspace_id
+        AND visible_issue.id = CASE event.aggregate_kind
+            WHEN 'issue' THEN event.aggregate_id
+            WHEN 'comment' THEN (event.payload->>'issue_id')::uuid
+        END
+        AND NOT (COALESCE(visible_issue.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($4::uuid[]))
+  ))
+ORDER BY event.sequence ASC
+LIMIT $5
 `
 
 type ListWorkspaceEventsAfterParams struct {
-	WorkspaceID   pgtype.UUID `json:"workspace_id"`
-	AfterSequence int64       `json:"after_sequence"`
-	EventTypes    []string    `json:"event_types"`
-	ResultLimit   int32       `json:"result_limit"`
+	WorkspaceID      pgtype.UUID   `json:"workspace_id"`
+	AfterSequence    int64         `json:"after_sequence"`
+	EventTypes       []string      `json:"event_types"`
+	HiddenProjectIds []pgtype.UUID `json:"hidden_project_ids"`
+	ResultLimit      int32         `json:"result_limit"`
 }
 
 type ListWorkspaceEventsAfterRow struct {
@@ -139,11 +195,15 @@ type ListWorkspaceEventsAfterRow struct {
 	Payload       []byte             `json:"payload"`
 }
 
+// hidden_project_ids (see projectaccess) hides events by the current project
+// of their issue. For a viewer with hidden projects, an event whose issue is
+// gone or unknown is hidden too.
 func (q *Queries) ListWorkspaceEventsAfter(ctx context.Context, arg ListWorkspaceEventsAfterParams) ([]ListWorkspaceEventsAfterRow, error) {
 	rows, err := q.db.Query(ctx, listWorkspaceEventsAfter,
 		arg.WorkspaceID,
 		arg.AfterSequence,
 		arg.EventTypes,
+		arg.HiddenProjectIds,
 		arg.ResultLimit,
 	)
 	if err != nil {

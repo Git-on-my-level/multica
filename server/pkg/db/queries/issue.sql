@@ -396,6 +396,35 @@ FROM wakeup_source
 WHERE i.id = $1 AND i.workspace_id = $3
 RETURNING i.*;
 
+-- name: ResetInProgressIssueToTodo :one
+-- UpdateIssueStatus to 'todo' for failed-task recovery, which decides on a
+-- status it read earlier. The status and the absence of other active work are
+-- checked by the write itself, so a status set in between is never
+-- overwritten. No row means there was nothing to reset.
+WITH wakeup_source AS MATERIALIZED (SELECT set_config('multica.source_task_id', COALESCE(sqlc.narg('source_task_id')::uuid::text, ''), true))
+UPDATE issue AS i SET
+    status = 'todo',
+    duplicate_of_issue_id = NULL,
+    position = (
+        SELECT COALESCE(MIN(target.position), 0) - 1
+        FROM issue AS target
+        WHERE target.workspace_id = i.workspace_id
+          AND target.status = 'todo'
+    ),
+    revision = i.revision + 1,
+    last_activity_at = GREATEST(COALESCE(i.last_activity_at, i.updated_at), now()),
+    updated_at = now()
+FROM wakeup_source
+WHERE i.id = $1 AND i.workspace_id = $2
+  AND i.status = 'in_progress'
+  -- The active statuses of HasActiveTaskForIssue.
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_task_queue AS task
+      WHERE task.issue_id = i.id
+        AND task.status IN ('queued', 'dispatched', 'running', 'waiting_local_directory')
+  )
+RETURNING i.*;
+
 -- name: LockIssuesForDuplicateMark :many
 -- Locks the issue being marked and its target, in id order, before the mark is
 -- validated. Two marks that share an issue (A -> B racing B -> A, or C -> A
