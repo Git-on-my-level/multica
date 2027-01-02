@@ -566,7 +566,7 @@ SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at,
        cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step,
        usage_squad_id, doc_id, doc_thread_id, doc_comment_id,
        transcript_purged_at, transcript_purged_by, first_dispatched_at,
-       autopilot_overload_without_output
+       autopilot_overload_without_output, auto_retry_reason
 FROM agent_task_queue
 WHERE agent_id = @agent_id
   -- Apply visibility before LIMIT so hidden fallbacks cannot end a page early.
@@ -587,6 +587,8 @@ LIMIT @page_limit;
 -- against an OLD head apart from a fresh request against a NEW head (TEN-356).
 -- Empty/absent head_sha leaves context NULL unless fresh_rerun is requested.
 -- fresh_rerun disables source session/workdir reuse without losing rerun lineage.
+-- human_started records that a member assigned or reran the issue themselves,
+-- which restarts the no-progress run cap (GetBlockedIssueNoProgressRuns).
 -- Issue-linked tasks never hit quick-create context
 -- parsing (parseQuickCreateContext short-circuits on IssueID.Valid), so this
 -- key rides harmlessly alongside.
@@ -639,6 +641,10 @@ SELECT
     END || CASE
         WHEN COALESCE(sqlc.narg('fresh_rerun')::boolean, FALSE)
         THEN '{"fresh_rerun":true}'::jsonb
+        ELSE '{}'::jsonb
+    END || CASE
+        WHEN COALESCE(sqlc.narg('human_started')::boolean, FALSE)
+        THEN '{"human_started":true}'::jsonb
         ELSE '{}'::jsonb
     END || CASE
         WHEN sqlc.narg(workflow_handoff_revision)::bigint IS NOT NULL
@@ -842,6 +848,11 @@ WHERE id = $1 AND issue_id IS NULL
 -- or keep it deferred on the original health-gated runtime without losing it
 -- to a newer pending task. All ordinary retry callers leave it NULL.
 --
+-- auto_retry_reason names the failure this retry answers. 'queued_expired' sticks
+-- to the rest of the chain, which retryEligible reads to allow no further
+-- automatic retry. An expired parent never started, so its retry is the same
+-- request: it keeps the parent's fresh-session choice and manual rerun source.
+--
 -- The copied trigger_comment_id and chat_session_id have no foreign keys to
 -- lean on (MUL-11572): the retry takes FOR KEY SHARE on each, as the keys did,
 -- after the owner rows (the CASE fixes that order; a comment delete holds the
@@ -861,7 +872,7 @@ INSERT INTO agent_task_queue (
     originator_source, delegated_from_task_id, rule_version_id,
     trigger_evidence_kind, trigger_evidence_ref_id, retry_of_task_id,
     chat_input_task_id, fire_at,
-    channel_context_revision, handoff_note, workflow_step, id
+    channel_context_revision, handoff_note, workflow_step, auto_retry_reason, rerun_of_task_id, id
 )
 SELECT
     COALESCE(sqlc.narg(target_agent_id)::uuid, p.agent_id),
@@ -1464,6 +1475,7 @@ SELECT
     COALESCE(sqlc.narg(max_attempts)::int, p.max_attempts), p.id,
     CASE WHEN COALESCE(sqlc.narg(unstarted_handoff)::boolean, false)
          THEN p.force_fresh_session OR sqlc.narg(target_agent_id)::uuid IS NOT NULL
+         WHEN p.failure_reason = 'queued_expired' THEN p.force_fresh_session
          ELSE p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity'
               OR COALESCE((p.context->>'isolated_session')::boolean, FALSE) END,
     p.is_leader_task,
@@ -1482,6 +1494,8 @@ SELECT
     CASE WHEN COALESCE(sqlc.narg(unstarted_handoff)::boolean, false) OR p.context->>'wakeup_id' IS NOT NULL OR p.workflow_step IS NOT NULL THEN p.handoff_note END,
     -- A retry continues its parent's work, so it keeps the parent's step (MUL-7420).
     p.workflow_step,
+    CASE WHEN p.auto_retry_reason = 'queued_expired' THEN p.auto_retry_reason ELSE p.failure_reason END,
+    CASE WHEN p.failure_reason = 'queued_expired' THEN p.rerun_of_task_id END,
     -- Named new_task_id, not id: $1 above is the PARENT task's id.
     COALESCE(sqlc.narg('new_task_id')::uuid, gen_random_uuid())
 FROM agent_task_queue p

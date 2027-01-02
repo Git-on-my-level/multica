@@ -1967,14 +1967,68 @@ func TestSweepExpiredQueuedTasksFinishesFollowUpAfterTimeout(t *testing.T) {
 		t.Fatal("the run was never cancelled; the test proves nothing")
 	}
 
-	var reset int
-	if err := testPool.QueryRow(t.Context(), `
-		SELECT COUNT(*) FROM issue WHERE id = ANY($1::uuid[]) AND status = 'todo'
-	`, issueIDs).Scan(&reset); err != nil {
-		t.Fatalf("count reset issues: %v", err)
+	// The follow-up queues each run's one automatic retry, which keeps its issue
+	// in_progress.
+	if retried := expiryRetries(t, issueIDs, "queued"); retried != len(issueIDs) {
+		t.Fatalf("issues with a queued retry = %d, want %d", retried, len(issueIDs))
 	}
-	if reset != len(issueIDs) {
-		t.Fatalf("issues reset to todo = %d, want %d", reset, len(issueIDs))
+}
+
+// expiryRetries counts the automatic retries of expired runs in one status.
+func expiryRetries(t *testing.T, issueIDs []string, status string) (n int) {
+	t.Helper()
+	if err := testPool.QueryRow(t.Context(), `
+		SELECT COUNT(*) FROM agent_task_queue c JOIN agent_task_queue p ON p.id = c.parent_task_id
+		WHERE c.issue_id = ANY($1::uuid[]) AND c.auto_retry_reason = 'queued_expired'
+		  AND p.failure_reason = 'queued_expired' AND c.status = $2
+	`, issueIDs, status).Scan(&n); err != nil {
+		t.Fatalf("count expiry retries: %v", err)
+	}
+	return n
+}
+
+// TestSweepExpiredQueuedTasksRetriesOnce: the first expiry queues one retry with
+// a grace of its own; when that expires too, the chain ends and the issue goes
+// back to todo.
+func TestSweepExpiredQueuedTasksRetriesOnce(t *testing.T) {
+	if testPool == nil {
+		t.Skip("no database connection")
+	}
+	issueIDs, grace := setupExpiredQueuedBacklog(t, 1)
+	sweep := func(want int) {
+		t.Helper()
+		// A new service each time, as after a server restart.
+		taskSvc := service.NewTaskService(db.New(testPool), testPool, nil, events.New())
+		expired, err := sweepExpiredQueuedTasks(t.Context(), taskSvc, grace, 10)
+		if err != nil || expired != want {
+			t.Fatalf("expired %d runs (%v), want %d", expired, err, want)
+		}
+	}
+
+	sweep(1)
+	if n := expiryRetries(t, issueIDs, "queued"); n != 1 {
+		t.Fatalf("queued retries = %d, want 1", n)
+	}
+	sweep(0)
+
+	if _, err := testPool.Exec(t.Context(), `
+		UPDATE agent_task_queue SET created_at = now() - make_interval(secs => $2)
+		WHERE issue_id = ANY($1::uuid[]) AND status = 'queued'
+	`, issueIDs, 2*grace.Seconds()); err != nil {
+		t.Fatal(err)
+	}
+	sweep(1)
+	sweep(0)
+
+	var tasks int
+	var status string
+	if err := testPool.QueryRow(t.Context(), `
+		SELECT (SELECT COUNT(*) FROM agent_task_queue WHERE issue_id = i.id), i.status FROM issue i WHERE i.id = $1
+	`, issueIDs[0]).Scan(&tasks, &status); err != nil {
+		t.Fatal(err)
+	}
+	if tasks != 2 || status != "todo" || expiryRetries(t, issueIDs, "failed") != 1 {
+		t.Fatalf("after the second expiry: runs=%d issue=%s, want 2 runs and todo", tasks, status)
 	}
 }
 

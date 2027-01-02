@@ -926,6 +926,9 @@ func dispatchFailReasonCode(err error) dispatch.ReasonCode {
 	if errors.Is(err, ErrAttributionFailClosed) {
 		return dispatch.ReasonAttributionBlocked
 	}
+	if errors.Is(err, ErrBlockedRunCap) {
+		return dispatch.ReasonNoProgressRunCap
+	}
 	return dispatch.ReasonInternalError
 }
 

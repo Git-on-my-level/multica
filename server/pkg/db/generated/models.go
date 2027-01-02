@@ -229,6 +229,7 @@ type AgentTaskQueue struct {
 	TranscriptPurgedBy             pgtype.UUID        `json:"transcript_purged_by"`
 	FirstDispatchedAt              pgtype.Timestamptz `json:"first_dispatched_at"`
 	AutopilotOverloadWithoutOutput bool               `json:"autopilot_overload_without_output"`
+	AutoRetryReason                pgtype.Text        `json:"auto_retry_reason"`
 }
 
 type AgentToLabel struct {
@@ -1229,6 +1230,7 @@ type GithubPullRequest struct {
 	ChecksRollupState   pgtype.Text        `json:"checks_rollup_state"`
 	SnapshotHeadSha     string             `json:"snapshot_head_sha"`
 	SnapshotFetchedAt   pgtype.Timestamptz `json:"snapshot_fetched_at"`
+	HeadChangedAt       pgtype.Timestamptz `json:"head_changed_at"`
 }
 
 type GithubPullRequestCheckRun struct {
@@ -2814,6 +2816,7 @@ type VcsPullRequest struct {
 	ChangedFiles    int32              `json:"changed_files"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	HeadChangedAt   pgtype.Timestamptz `json:"head_changed_at"`
 }
 
 type VerificationCode struct {

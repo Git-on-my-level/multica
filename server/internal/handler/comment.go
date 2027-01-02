@@ -3083,6 +3083,9 @@ func commentEnqueueFailureReason(err error) DispatchReasonCode {
 	if errors.Is(err, service.ErrProjectAccessDenied) {
 		return ReasonProjectAccessBlocked
 	}
+	if errors.Is(err, service.ErrBlockedRunCap) {
+		return ReasonNoProgressRunCap
+	}
 	return ReasonInternalError
 }
 

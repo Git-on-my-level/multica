@@ -1441,10 +1441,11 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 		return commit()
 	}
 	ids := make([]pgtype.UUID, 0, len(receipts))
-	manual := true
+	manual, humanWake := true, false
 	for _, r := range receipts {
 		ids = append(ids, r.ID)
 		manual = manual && r.EventType == wakeupManualEventType
+		humanWake = humanWake || r.EventType == wakeupManualEventType
 	}
 	timerOnly := !manual && timerOnlyWakeupReceipts(receipts)
 	if timerOnly && !timedOut {
@@ -1571,6 +1572,27 @@ func (s *IssueWakeupService) dispatch(ctx context.Context, prev db.IssueWakeup) 
 				"wakeup_id", util.UUIDToString(w.ID), "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(w.AgentID),
 				"retry_at", retryAt.UTC().Format(time.RFC3339Nano), "limit_seconds", int(timerOnlyWakeupInterval.Seconds()))
 			return commit()
+		}
+	}
+	if !taskExists {
+		if capErr := s.Tasks.guardBlockedRunCap(ctx, q, issue.ID, humanWake); errors.Is(capErr, ErrBlockedRunCap) {
+			if timedOut {
+				// The deadline ends the rule, so there is no later try.
+				if err = q.DiscardWakeupReceipts(ctx, w.ID); err != nil {
+					return err
+				}
+				if err = q.AdvanceIssueWakeup(ctx, db.AdvanceIssueWakeupParams{ID: w.ID, Enabled: false, LastError: wakeupLastError(capErr)}); err != nil {
+					return err
+				}
+				if err = markTimedOut(); err != nil {
+					return err
+				}
+			} else if err = deferCappedWakeup(ctx, q, w, next, now, capErr); err != nil {
+				return err
+			}
+			return commit()
+		} else if capErr != nil {
+			return capErr
 		}
 	}
 	var chain []string

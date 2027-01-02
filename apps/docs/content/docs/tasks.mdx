@@ -94,6 +94,8 @@ When an agent has **Restrict tool details** turned on (under the agent's **Setti
 
 Transient faults — a runtime going briefly offline, a daemon restart, an execution timeout, or a network interruption in the AI coding tool — can trigger an automatic retry. A regular run executes at most twice by default; tool network interruptions get up to three attempts.
 
+A run that expires while queued (`queued_expired`) gets exactly one automatic retry, which then waits its own full reconnect grace. However that retry ends, it is not retried again.
+
 Errors returned by the agent itself are usually not retried automatically. Expired credentials, exhausted quota, misconfiguration, or a model unable to complete the request all need the cause fixed first, then a manual retry.
 
 An Autopilot's **run only** mode does not retry automatically, to avoid overlapping with the next scheduled run. The **create issue** mode produces regular issue runs, so infrastructure failures still retry under the rules above. Both modes show their final result in the Autopilot run history.
@@ -103,6 +105,12 @@ If an automatic same-session recovery cannot find the original session store bef
 A terminal Codex safety refusal also pauses the owning Autopilot. Review and change its work order before explicitly resuming it.
 
 When an issue has no other active run and no new retry waiting to run, a failure moves an `in_progress` issue back to `todo`.
+
+### Blocked issues without progress [#no-progress-cap]
+
+While an issue stays in `blocked`, Multica counts the runs that start on it without progress. After 5 in a row, agent comments, wakeups, and automatic retries no longer start runs on it. Wakeups keep their inputs and try again later; refused requests report `no_progress_run_cap`.
+
+The count starts over when the issue's status changes, a blocker is added or finishes, a pull request is linked or a linked one gets new commits, or a member comments or starts a run. Members can always start runs: with a comment, an assignment, a retry, or **Wake now**. Self-hosted servers set the limit with [`MULTICA_BLOCKED_RUN_CAP`](/environment-variables).
 
 ## Failure reason reference
 
@@ -114,7 +122,7 @@ The failure reasons shown in the execution log and [Analytics](/analytics#errors
 | Reason | Meaning | What to do |
 | --- | --- | --- |
 | `runtime_offline` | The runtime went offline during the run | Restore the runtime and retry; see [Daemon and runtimes](/daemon-runtimes) |
-| `queued_expired` | The runtime stopped heartbeating for longer than the reconnect grace, and the run had also been queued that long | Confirm the runtime is online, then retry |
+| `queued_expired` | The runtime stopped heartbeating for longer than the reconnect grace, and the run had also been queued that long | Retried automatically once; if the retry expires too, confirm the runtime is online, then retry |
 | `runtime_recovery` | The daemon reclaimed an interrupted run after restarting | Retry directly |
 | `environment_prepare_failed` | The daemon could not set up the execution environment for this run — its working directory, or the local runtime config written into it | Read the raw error to see which step failed, then check that machine: disk space, permissions, a directory still in use, or the AI coding tool's local config |
 | `local_directory_missing` | The local folder linked to the project no longer exists on the computer running the agent — it was deleted or moved after it was linked | Restore the folder at the same path, then retry. To use a new location, remove the old folder from **Resources** (its **⋯** menu → **Remove**) and link the new one from Desktop on that computer — browsers cannot pick folders; see [Project resources](/project-resources) |
