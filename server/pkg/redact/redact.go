@@ -30,12 +30,12 @@ type secretPattern struct {
 
 // Patterns are checked in order; first match wins per position.
 var patterns = []secretPattern{
-	// AWS access key IDs (always start with AKIA)
+	// AWS access key IDs: AKIA for a long-term key, ASIA for a temporary (STS) one
 	{
-		re:          regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
+		re:          regexp.MustCompile(`\bA[KS]IA[0-9A-Z]{16}\b`),
 		replacement: "[REDACTED AWS KEY]",
 		rule:        RuleAWSAccessKey,
-		literals:    []string{"AKIA"},
+		literals:    []string{"AKIA", "ASIA"},
 	},
 
 	// AWS secret access keys (40 char base64-ish, preceded by a common separator)
@@ -125,6 +125,28 @@ var patterns = []secretPattern{
 		rule:        RuleMulticaToken,
 		placeholder: "[REDACTED_MULTICA_TOKEN]",
 		literals:    []string{"mat_", "mul_", "mdt_", "mcn_"},
+	},
+
+	// Multica autopilot webhook tokens (awt_), plugin install and callback
+	// tokens (mpi_, mpc_): 32 random bytes as 43 characters of unpadded base64url.
+	// The body may end in "-", so the trailing delimiter is matched and restored
+	// instead of using \b, like the Google rule below.
+	{
+		re:          regexp.MustCompile(`(?:\b|(\\[bfnrt]))(?P<secret>(?:awt|mpi|mpc)_[A-Za-z0-9_-]{43})([^A-Za-z0-9_-]|$)`),
+		replacement: "${1}[REDACTED_MULTICA_TOKEN]${3}",
+		rule:        RuleMulticaToken,
+		placeholder: "[REDACTED_MULTICA_TOKEN]",
+		literals:    []string{"awt_", "mpi_", "mpc_"},
+	},
+
+	// Multica connected-apps gateway tokens: mca_, base64url JSON claims, "." and
+	// a 43-character base64url HMAC-SHA256.
+	{
+		re:          regexp.MustCompile(`(?:\b|(\\[bfnrt]))(?P<secret>mca_[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{43})([^A-Za-z0-9_-]|$)`),
+		replacement: "${1}[REDACTED_MULTICA_TOKEN]${3}",
+		rule:        RuleMulticaToken,
+		placeholder: "[REDACTED_MULTICA_TOKEN]",
+		literals:    []string{"mca_"},
 	},
 
 	// Google API keys always start with the AIza prefix and are 39 chars total
@@ -579,7 +601,7 @@ func Mask(m Match) string {
 	v := m.Value
 	prefix := ""
 	switch {
-	case strings.HasPrefix(v, "AKIA") || strings.HasPrefix(v, "AIza"):
+	case strings.HasPrefix(v, "AKIA") || strings.HasPrefix(v, "ASIA") || strings.HasPrefix(v, "AIza"):
 		prefix = v[:4]
 	case m.Rule == RuleXAIKey:
 		// The key body may hold underscores, which maskPrefix would read as

@@ -46,7 +46,9 @@ const (
 	maxEnvironmentResultBodyBytes = 6*maxEnvironmentLogBytes + 64*1024 // JSON can encode one log byte as six (\u00XX)
 	maxEnvironmentCommandError    = 500
 	maxDeclaredEnvironments       = 50
-	maxDeclaredEnvironmentStart   = 500
+	// A start command is compared with the repository's before it runs, so a
+	// shortened one could never start. This is beyond any real command.
+	maxDeclaredEnvironmentStart   = 4096
 	maxDeclaredEnvironmentRepoLen = 200
 )
 
@@ -328,14 +330,14 @@ func (h *Handler) StartIssueEnvironment(w http.ResponseWriter, r *http.Request) 
 	}
 	var declared []DeclaredEnvironment
 	_ = json.Unmarshal(cfg.Environments, &declared)
-	found := false
-	for _, d := range declared {
-		if d.Repo == req.Repo && d.Name == req.Name {
-			found = true
+	var match *DeclaredEnvironment
+	for i := range declared {
+		if declared[i].Repo == req.Repo && declared[i].Name == req.Name {
+			match = &declared[i]
 			break
 		}
 	}
-	if !found {
+	if match == nil {
 		writeError(w, http.StatusNotFound, "the run does not declare this environment")
 		return
 	}
@@ -348,6 +350,8 @@ func (h *Handler) StartIssueEnvironment(w http.ResponseWriter, r *http.Request) 
 		Action: "start",
 		Repo:   req.Repo,
 		Name:   req.Name,
+		// The command the member was shown; the daemon runs nothing else.
+		ExpectedStart: strToText(match.Start),
 	})
 }
 
@@ -412,6 +416,9 @@ type DaemonEnvironmentCommand struct {
 	LocalKey    string `json:"local_key"`
 	Repo        string `json:"repo"`
 	Name        string `json:"name"`
+	// ExpectedStart is the start command the member was shown. The daemon
+	// refuses a start whose repository now declares another one.
+	ExpectedStart string `json:"expected_start,omitempty"`
 }
 
 type ClaimEnvironmentCommandsResponse struct {
@@ -450,14 +457,15 @@ func (h *Handler) ClaimEnvironmentCommands(w http.ResponseWriter, r *http.Reques
 	out := make([]DaemonEnvironmentCommand, 0, len(rows))
 	for _, c := range rows {
 		out = append(out, DaemonEnvironmentCommand{
-			ID:          uuidToString(c.ID),
-			Action:      c.Action,
-			WorkspaceID: uuidToString(c.WorkspaceID),
-			IssueID:     uuidToString(c.IssueID),
-			TaskID:      uuidToString(c.TaskID),
-			LocalKey:    c.LocalKey,
-			Repo:        c.Repo,
-			Name:        c.Name,
+			ID:            uuidToString(c.ID),
+			Action:        c.Action,
+			WorkspaceID:   uuidToString(c.WorkspaceID),
+			IssueID:       uuidToString(c.IssueID),
+			TaskID:        uuidToString(c.TaskID),
+			LocalKey:      c.LocalKey,
+			Repo:          c.Repo,
+			Name:          c.Name,
+			ExpectedStart: c.ExpectedStart.String,
 		})
 	}
 	writeJSON(w, http.StatusOK, ClaimEnvironmentCommandsResponse{Commands: out})

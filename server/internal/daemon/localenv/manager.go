@@ -19,6 +19,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/multica-ai/multica/server/pkg/redact"
 )
 
 const (
@@ -62,6 +64,10 @@ var ErrUnknown = errors.New("this machine no longer has a record of the environm
 // ErrGone means the code an environment ran from has been cleaned up.
 var ErrGone = errors.New("the code this environment ran from has been cleaned up")
 
+// ErrStartChanged means the repository now declares another start command than
+// the one the caller agreed to run.
+var ErrStartChanged = errors.New("the start command in " + ConfigPath + " has changed since it was shown; check the new command before starting it")
+
 // Task identifies who asks for an environment. RootDir is the task's own
 // directory; an environment can only be started from inside it.
 type Task struct {
@@ -103,7 +109,8 @@ type Environment struct {
 	bundle string
 }
 
-// record is what survives a daemon restart, in <dir>/<id>/state.json.
+// record is what survives a daemon restart, in <dir>/<id>/state.json. Records
+// written before Start was kept have none.
 type record struct {
 	ID          string     `json:"id"`
 	TaskID      string     `json:"task_id"`
@@ -114,6 +121,7 @@ type record struct {
 	RepoRoot    string     `json:"repo_root"`
 	URL         string     `json:"url"`
 	Ready       string     `json:"ready"`
+	Start       string     `json:"start,omitempty"`
 	Stop        string     `json:"stop"`
 	Port        int        `json:"port"`
 	PID         int        `json:"pid"`
@@ -236,6 +244,13 @@ func reapInherited(pid int) {
 // Start starts the named environment from the repository config found at or
 // above dir. Starting one that is already running returns it unchanged.
 func (m *Manager) Start(task Task, dir, name, pathEnv string) (Environment, error) {
+	return m.StartPinned(task, dir, name, pathEnv, "")
+}
+
+// StartPinned is Start, but returns ErrStartChanged when expected is not empty
+// and differs from the command the repository declares. The check and the start
+// use one read of the file, so a change between them cannot slip through.
+func (m *Manager) StartPinned(task Task, dir, name, pathEnv, expected string) (Environment, error) {
 	if !supported {
 		return Environment{}, ErrUnsupported
 	}
@@ -255,6 +270,9 @@ func (m *Manager) Start(task Task, dir, name, pathEnv string) (Environment, erro
 	if !ok {
 		return Environment{}, fmt.Errorf("%s declares no %q environment (declared: %s)",
 			ConfigPath, name, strings.Join(cfg.Names(), ", "))
+	}
+	if expected != "" && def.Start != expected {
+		return Environment{}, ErrStartChanged
 	}
 
 	m.mu.Lock()
@@ -290,7 +308,7 @@ func (m *Manager) Start(task Task, dir, name, pathEnv string) (Environment, erro
 		ID: id, TaskID: task.TaskID, IssueID: task.IssueID, WorkspaceID: task.WorkspaceID,
 		Name: name, Label: def.Label, RepoRoot: cfg.RepoRoot,
 		URL:   publicURL(expandVars(def.URL, port, m.PublicHost), m.PublicHost),
-		Ready: expandVars(def.Ready, port, m.PublicHost), Stop: def.Stop,
+		Ready: expandVars(def.Ready, port, m.PublicHost), Start: def.Start, Stop: def.Stop,
 		Port: port, Path: pathEnv, State: StateStarting,
 		StartedAt: now, ExpiresAt: now.Add(def.TTL),
 	}
@@ -584,7 +602,7 @@ func (m *Manager) stop(e *entry, detail string) {
 		cmd.Env = childEnv(rec.Path, rec.Port, rec.Name, m.PublicHost)
 		setProcessGroup(cmd)
 		if out, err := runWithContext(ctx, cmd); err != nil {
-			m.logger.Warn("environment stop command failed", "name", rec.Name, "id", rec.ID, "error", err, "output", strings.TrimSpace(string(out)))
+			m.logger.Warn("environment stop command failed", "name", rec.Name, "id", rec.ID, "error", err, "output", redact.Text(strings.TrimSpace(string(out))))
 		}
 		cancel()
 	}

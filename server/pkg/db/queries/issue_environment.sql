@@ -63,10 +63,10 @@ WHERE id = @id AND issue_id = @issue_id AND workspace_id = @workspace_id;
 -- name: CreateIssueEnvironmentCommand :one
 INSERT INTO issue_environment_command (
     workspace_id, issue_id, runtime_id, environment_id, task_id, action,
-    local_key, repo, name, actor_type, actor_id
+    local_key, repo, name, actor_type, actor_id, expected_start
 ) VALUES (
     @workspace_id, @issue_id, @runtime_id, @environment_id, @task_id, @action,
-    @local_key, @repo, @name, @actor_type, @actor_id
+    @local_key, @repo, @name, @actor_type, @actor_id, sqlc.narg('expected_start')
 )
 RETURNING *;
 

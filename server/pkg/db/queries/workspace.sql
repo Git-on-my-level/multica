@@ -305,6 +305,10 @@ cleared_vcs_commit_statuses AS (
     DELETE FROM vcs_commit_status
     WHERE connection_id IN (SELECT id FROM ws_vcs_connections)
 ),
+cleared_vcs_signed_bodies AS (
+    DELETE FROM webhook_signed_body
+    WHERE source = 'vcs' AND scope_id IN (SELECT id::text FROM ws_vcs_connections)
+),
 cleared_vcs_prs AS (
     DELETE FROM vcs_pull_request WHERE workspace_id = $1
 ),

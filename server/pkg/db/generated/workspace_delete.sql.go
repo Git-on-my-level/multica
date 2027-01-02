@@ -281,6 +281,11 @@ const deleteWorkspaceConnections = `-- name: DeleteWorkspaceConnections :exec
 WITH deleted_github_installations AS (
     DELETE FROM github_installation
     WHERE github_installation.workspace_id = $1
+),
+deleted_signed_bodies AS (
+    DELETE FROM webhook_signed_body
+    WHERE source = 'vcs'
+      AND scope_id IN (SELECT vc.id::text FROM vcs_connection vc WHERE vc.workspace_id = $1)
 )
 DELETE FROM vcs_connection WHERE vcs_connection.workspace_id = $1
 `

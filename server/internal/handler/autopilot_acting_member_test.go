@@ -241,6 +241,7 @@ func autopilotWriteEndpoints() []autopilotWriteEndpoint {
 // permissions in each, so neither outcome can be explained by the request's
 // authenticated user.
 func TestAutopilotWrites_JudgeTheActingHuman(t *testing.T) {
+	withVCSBox(t)
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
 	}

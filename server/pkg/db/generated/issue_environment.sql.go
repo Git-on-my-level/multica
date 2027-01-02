@@ -23,7 +23,7 @@ WHERE id IN (
     LIMIT 20
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, workspace_id, issue_id, runtime_id, environment_id, task_id, action, local_key, repo, name, actor_type, actor_id, status, error, output, result_key, created_at, claimed_at, completed_at
+RETURNING id, workspace_id, issue_id, runtime_id, environment_id, task_id, action, local_key, repo, name, actor_type, actor_id, status, error, output, result_key, created_at, claimed_at, completed_at, expected_start
 `
 
 type ClaimIssueEnvironmentCommandsParams struct {
@@ -62,6 +62,7 @@ func (q *Queries) ClaimIssueEnvironmentCommands(ctx context.Context, arg ClaimIs
 			&i.CreatedAt,
 			&i.ClaimedAt,
 			&i.CompletedAt,
+			&i.ExpectedStart,
 		); err != nil {
 			return nil, err
 		}
@@ -81,7 +82,7 @@ SET status = $1,
     result_key = $4,
     completed_at = now()
 WHERE id = $5 AND runtime_id = $6 AND status = 'claimed'
-RETURNING id, workspace_id, issue_id, runtime_id, environment_id, task_id, action, local_key, repo, name, actor_type, actor_id, status, error, output, result_key, created_at, claimed_at, completed_at
+RETURNING id, workspace_id, issue_id, runtime_id, environment_id, task_id, action, local_key, repo, name, actor_type, actor_id, status, error, output, result_key, created_at, claimed_at, completed_at, expected_start
 `
 
 type CompleteIssueEnvironmentCommandParams struct {
@@ -123,6 +124,7 @@ func (q *Queries) CompleteIssueEnvironmentCommand(ctx context.Context, arg Compl
 		&i.CreatedAt,
 		&i.ClaimedAt,
 		&i.CompletedAt,
+		&i.ExpectedStart,
 	)
 	return i, err
 }
@@ -130,12 +132,12 @@ func (q *Queries) CompleteIssueEnvironmentCommand(ctx context.Context, arg Compl
 const createIssueEnvironmentCommand = `-- name: CreateIssueEnvironmentCommand :one
 INSERT INTO issue_environment_command (
     workspace_id, issue_id, runtime_id, environment_id, task_id, action,
-    local_key, repo, name, actor_type, actor_id
+    local_key, repo, name, actor_type, actor_id, expected_start
 ) VALUES (
     $1, $2, $3, $4, $5, $6,
-    $7, $8, $9, $10, $11
+    $7, $8, $9, $10, $11, $12
 )
-RETURNING id, workspace_id, issue_id, runtime_id, environment_id, task_id, action, local_key, repo, name, actor_type, actor_id, status, error, output, result_key, created_at, claimed_at, completed_at
+RETURNING id, workspace_id, issue_id, runtime_id, environment_id, task_id, action, local_key, repo, name, actor_type, actor_id, status, error, output, result_key, created_at, claimed_at, completed_at, expected_start
 `
 
 type CreateIssueEnvironmentCommandParams struct {
@@ -150,6 +152,7 @@ type CreateIssueEnvironmentCommandParams struct {
 	Name          string      `json:"name"`
 	ActorType     string      `json:"actor_type"`
 	ActorID       pgtype.UUID `json:"actor_id"`
+	ExpectedStart pgtype.Text `json:"expected_start"`
 }
 
 func (q *Queries) CreateIssueEnvironmentCommand(ctx context.Context, arg CreateIssueEnvironmentCommandParams) (IssueEnvironmentCommand, error) {
@@ -165,6 +168,7 @@ func (q *Queries) CreateIssueEnvironmentCommand(ctx context.Context, arg CreateI
 		arg.Name,
 		arg.ActorType,
 		arg.ActorID,
+		arg.ExpectedStart,
 	)
 	var i IssueEnvironmentCommand
 	err := row.Scan(
@@ -187,6 +191,7 @@ func (q *Queries) CreateIssueEnvironmentCommand(ctx context.Context, arg CreateI
 		&i.CreatedAt,
 		&i.ClaimedAt,
 		&i.CompletedAt,
+		&i.ExpectedStart,
 	)
 	return i, err
 }
@@ -270,7 +275,7 @@ func (q *Queries) GetIssueEnvironment(ctx context.Context, arg GetIssueEnvironme
 }
 
 const getIssueEnvironmentCommand = `-- name: GetIssueEnvironmentCommand :one
-SELECT id, workspace_id, issue_id, runtime_id, environment_id, task_id, action, local_key, repo, name, actor_type, actor_id, status, error, output, result_key, created_at, claimed_at, completed_at FROM issue_environment_command
+SELECT id, workspace_id, issue_id, runtime_id, environment_id, task_id, action, local_key, repo, name, actor_type, actor_id, status, error, output, result_key, created_at, claimed_at, completed_at, expected_start FROM issue_environment_command
 WHERE id = $1 AND issue_id = $2 AND workspace_id = $3
 `
 
@@ -303,6 +308,7 @@ func (q *Queries) GetIssueEnvironmentCommand(ctx context.Context, arg GetIssueEn
 		&i.CreatedAt,
 		&i.ClaimedAt,
 		&i.CompletedAt,
+		&i.ExpectedStart,
 	)
 	return i, err
 }

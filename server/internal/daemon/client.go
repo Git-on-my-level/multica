@@ -904,6 +904,9 @@ type EnvironmentCommand struct {
 	LocalKey    string `json:"local_key"`
 	Repo        string `json:"repo"`
 	Name        string `json:"name"`
+	// ExpectedStart is the start command the member was shown, empty from a
+	// server that does not send it.
+	ExpectedStart string `json:"expected_start"`
 }
 
 // EnvironmentCommandResult is how a command went.

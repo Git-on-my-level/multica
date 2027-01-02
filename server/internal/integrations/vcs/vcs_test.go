@@ -96,8 +96,15 @@ func TestGitlabVerifySignature(t *testing.T) {
 	if !p.VerifySignature("tok123", h, nil) {
 		t.Error("matching token rejected")
 	}
-	if p.VerifySignature("other", h, nil) {
-		t.Error("mismatched token accepted")
+	for name, secret := range map[string]string{
+		"equal length": "tok124", "shorter": "tok", "longer": "tok1234", "unrelated": "other",
+	} {
+		if p.VerifySignature(secret, h, nil) {
+			t.Errorf("mismatched token accepted: %s", name)
+		}
+	}
+	if p.VerifySignature("tok123", http.Header{}, nil) {
+		t.Error("missing token accepted")
 	}
 	if p.VerifySignature("", h, nil) {
 		t.Error("empty stored secret must never validate")

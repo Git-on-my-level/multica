@@ -472,6 +472,6 @@ func TestGuestCannotReadWorkspaceConfigThroughDaemonRoutes(t *testing.T) {
 		// An entry written before this rule, or by a missed path, still
 		// does not open the configuration.
 		testHandler.MembershipCache.Set(ctx, guest, testWorkspaceID)
-		readRepos(guestPAT()).Want(http.StatusNotFound)
+		readRepos(guestPAT()).Want(http.StatusForbidden)
 	})
 }

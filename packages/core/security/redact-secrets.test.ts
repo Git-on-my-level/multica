@@ -5,6 +5,15 @@ import { redactSecrets } from "./redact-secrets";
 describe("redactSecrets", () => {
   const multicaTokenBody = "0123456789abcdef".repeat(2) + "01234567";
 
+  it("redacts temporary AWS keys and Multica webhook, plugin and gateway tokens", () => {
+    expect(redactSecrets("id ASIA" + "IOSFODNN7EXAMPLE")).toBe("id [REDACTED AWS KEY]");
+    const body = "aB3_-xYz9Q".repeat(4) + "ab-"; // 43 base64url characters
+    for (const token of ["awt_" + body, "mpi_" + body, "mpc_" + body, "mca_" + "eyJ0".repeat(20) + "." + body]) {
+      expect(redactSecrets(`/hooks/${token}?x`)).toBe("/hooks/[REDACTED_MULTICA_TOKEN]?x");
+    }
+    expect(redactSecrets("awt_hidden mpi_rank")).toBe("awt_hidden mpi_rank");
+  });
+
   it("redacts npm access tokens", () => {
     const tok = "npm_" + "0123456789abcdefghijklmnopqrstuvwxyz";
     for (const input of ["npm token " + tok, "//registry.npmjs.org/:_authToken=" + tok, "NPM_TOKEN=" + tok]) {

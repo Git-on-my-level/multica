@@ -3,7 +3,8 @@ package vcs
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,13 +47,16 @@ func (gitlabProvider) EventKind(h http.Header, body []byte) EventKind {
 
 // VerifySignature compares the X-Gitlab-Token header to the stored secret in
 // constant time. GitLab does not HMAC-sign webhook bodies; the shared token is
-// the whole authentication, so an empty stored secret never validates.
+// the whole authentication, so an empty stored secret never validates. Both sides
+// are hashed first: comparing inputs of different lengths returns early, which
+// would reveal the secret's length.
 func (gitlabProvider) VerifySignature(secret string, h http.Header, _ []byte) bool {
 	if secret == "" {
 		return false
 	}
-	got := h.Get("X-Gitlab-Token")
-	return subtle.ConstantTimeCompare([]byte(got), []byte(secret)) == 1
+	got := sha256.Sum256([]byte(h.Get("X-Gitlab-Token")))
+	want := sha256.Sum256([]byte(secret))
+	return hmac.Equal(got[:], want[:])
 }
 
 type glMergeRequestPayload struct {

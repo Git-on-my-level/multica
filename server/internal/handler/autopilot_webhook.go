@@ -438,7 +438,16 @@ func (h *Handler) HandleAutopilotWebhook(w http.ResponseWriter, r *http.Request)
 		provider = "generic"
 	}
 	dedupeKey, dedupeSource := extractDedupeKey(provider, r.Header)
-	sigStatus := verifyWebhookSignatureForProvider(provider, trigRow.SigningSecret.String, r.Header, body)
+	signingSecret, err := h.openSigningSecret(trigRow.SigningSecret.String)
+	if err != nil {
+		slog.Error("webhook: open signing secret failed",
+			"error", err,
+			"trigger_id", uuidToString(trigRow.ID),
+		)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	sigStatus := verifyWebhookSignatureForProvider(provider, signingSecret, r.Header, body)
 
 	// Book the dispatch slot before the INSERT, so the row is written with
 	// its final available_at and no worker can claim it early. Only requests

@@ -4425,8 +4425,7 @@ func TestBatchWorkspaceGCCheck(t *testing.T) {
 // auth/membership_cache_test.go). They prove two things that the unit tests
 // can't:
 //
-//  1. requireDaemonWorkspaceAccess actually short-circuits the DB on a cache
-//     hit (the "ghost user" trick below).
+//  1. A cached entry never grants access on its own.
 //  2. Each handler that mutates membership actually calls
 //     h.MembershipCache.Invalidate(...) — so a future refactor that drops
 //     one of those calls will fail CI instead of silently leaking a stale
@@ -4469,36 +4468,59 @@ func createEphemeralMember(t *testing.T, workspaceID, label, role string) (strin
 	return userID, memberID
 }
 
-// TestRequireDaemonWorkspaceAccess_CacheHit proves the cache lookup actually
-// short-circuits the DB query. The trick: the request actor is a "ghost"
-// user with NO member row in the workspace. With an empty cache the access
-// check must fail; after priming the cache it must succeed. If a future
-// change ever bypasses the cache and falls through to the DB, the priming
-// step stops mattering and the second assertion catches it.
-func TestRequireDaemonWorkspaceAccess_CacheHit(t *testing.T) {
+// TestMembershipCacheNeverGrantsAccess: a cached membership can outlive a
+// removal or a demotion to guest, so every route reads the member row and
+// denies both, whatever the cache says.
+func TestMembershipCacheNeverGrantsAccess(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
 	}
 	installFreshMembershipCache(t)
-	ctx := context.Background()
+	attachmentID := seedAttachmentURL(t, "https://static.example.test/stale-member.txt", "stale.txt", "text/plain", 1)
 
-	ghostUserID := createEphemeralUser(t, "ghost")
+	member, _ := createEphemeralMember(t, testWorkspaceID, "current", "member")
+	guest, guestMemberID := createEphemeralMember(t, testWorkspaceID, "demoted", "member")
+	dbfx.Exec(t, `UPDATE member SET role = 'guest' WHERE id = $1`, guestMemberID)
+	removed := createEphemeralUser(t, "removed")
 
-	// Baseline: with an empty cache the ghost has no path to access.
-	req := newRequestAsUser(ghostUserID, "GET", "/api/daemon/workspaces/"+testWorkspaceID+"/repos", nil)
-	w := httptest.NewRecorder()
-	if testHandler.requireDaemonWorkspaceAccess(w, req, testWorkspaceID) {
-		t.Fatal("setup: ghost user must not be allowed without cache priming")
-	}
-
-	// Priming the cache is the only thing that changes — the access check
-	// must now succeed via the cache short-circuit.
-	testHandler.MembershipCache.Set(ctx, ghostUserID, testWorkspaceID)
-
-	req = newRequestAsUser(ghostUserID, "GET", "/api/daemon/workspaces/"+testWorkspaceID+"/repos", nil)
-	w = httptest.NewRecorder()
-	if !testHandler.requireDaemonWorkspaceAccess(w, req, testWorkspaceID) {
-		t.Fatalf("expected access via cache hit, got denied (status %d)", w.Code)
+	for _, tc := range []struct {
+		name, userID string
+		want         bool
+	}{
+		{"current member", member, true},
+		{"demoted to guest", guest, false},
+		{"removed", removed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(route string, allowed func() bool) {
+				t.Helper()
+				testHandler.MembershipCache.Set(t.Context(), tc.userID, testWorkspaceID)
+				if got := allowed(); got != tc.want {
+					t.Errorf("%s: allowed=%v, want %v", route, got, tc.want)
+				}
+			}
+			daemonReq := func() *http.Request {
+				return newRequestAsUser(tc.userID, "GET", "/api/daemon/workspaces/"+testWorkspaceID+"/repos", nil)
+			}
+			check("daemon workspace access", func() bool {
+				return testHandler.requireDaemonWorkspaceAccess(httptest.NewRecorder(), daemonReq(), testWorkspaceID)
+			})
+			check("batch daemon access", func() bool {
+				return testHandler.verifyDaemonWorkspaceAccess(daemonReq(), testWorkspaceID)
+			})
+			check("daemon websocket", func() bool {
+				ok, err := testHandler.daemonConnectionPrincipalIsMember(t.Context(), daemonws.ClientIdentity{UserID: tc.userID}, testWorkspaceID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return ok
+			})
+			check("attachment download", func() bool {
+				req := withURLParam(newRequestAsUser(tc.userID, "GET", "/api/attachments/"+attachmentID+"/download", nil), "id", attachmentID)
+				_, ok := testHandler.loadAttachmentForDownload(httptest.NewRecorder(), req)
+				return ok
+			})
+		})
 	}
 }
 

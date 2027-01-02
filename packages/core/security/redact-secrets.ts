@@ -5,7 +5,7 @@
 
 const patterns: { re: RegExp; replacement: string }[] = [
   // AWS access key IDs
-  { re: /\bAKIA[0-9A-Z]{16}\b/g, replacement: "[REDACTED AWS KEY]" },
+  { re: /\bA[KS]IA[0-9A-Z]{16}\b/g, replacement: "[REDACTED AWS KEY]" },
   // AWS secret access keys
   { re: /(?:aws_secret_access_key|secret_?access_?key)\s*[=:]\s*[A-Za-z0-9/+=]{40}/gi, replacement: "[REDACTED AWS SECRET]" },
   // PEM private keys
@@ -20,6 +20,9 @@ const patterns: { re: RegExp; replacement: string }[] = [
   { re: /\bglpat-[A-Za-z0-9_-]{20,}\b/g, replacement: "[REDACTED GITLAB TOKEN]" },
   // Match the server's Multica token rule and preserve short JSON control escapes.
   { re: /(?:\b|(\\[bfnrt]))(?:mat|mul|mdt|mcn)_[0-9a-fA-F]{40}\b/g, replacement: "$1[REDACTED_MULTICA_TOKEN]" },
+  // Autopilot webhook, plugin and connected-apps gateway tokens, as the server matches them.
+  { re: /(?:\b|(\\[bfnrt]))(?:awt|mpi|mpc)_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g, replacement: "$1[REDACTED_MULTICA_TOKEN]" },
+  { re: /(?:\b|(\\[bfnrt]))mca_[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g, replacement: "$1[REDACTED_MULTICA_TOKEN]" },
   // OpenAI / Anthropic API keys
   { re: /\bsk-[A-Za-z0-9_-]{20,}\b/g, replacement: "[REDACTED API KEY]" },
   // Slack tokens (bot/user plus config/refresh xoxe-)

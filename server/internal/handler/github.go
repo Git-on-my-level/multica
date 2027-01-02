@@ -1670,10 +1670,22 @@ func (h *Handler) HandleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	event := r.Header.Get("X-GitHub-Event")
 	ctx := r.Context()
-	switch event {
-	case "ping":
+	if event == "ping" {
 		writeJSON(w, http.StatusOK, map[string]string{"ok": "pong"})
 		return
+	}
+	fresh, err := h.claimSignedWebhookBody(ctx, signedBodySourceGitHubApp, signedBodyScopeGlobal, body)
+	if err != nil {
+		slog.Error("github: record webhook body failed", "err", err)
+		writeError(w, http.StatusServiceUnavailable, "webhook temporarily unavailable")
+		return
+	}
+	if !fresh {
+		slog.Info("github: ignored a repeated webhook body", "event", event, "delivery", r.Header.Get("X-GitHub-Delivery"))
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	switch event {
 	case "installation":
 		h.handleInstallationEvent(ctx, body)
 	case "pull_request":

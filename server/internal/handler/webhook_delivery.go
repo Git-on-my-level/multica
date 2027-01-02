@@ -214,10 +214,12 @@ func (h *Handler) ListAutopilotDeliveries(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"deliveries": resp, "total": total})
 }
 
-// GetAutopilotDelivery returns one delivery in full, including the raw body
-// and headers subset. Workspace-scoped via the autopilot lookup; the
-// delivery is then re-checked to belong to that autopilot so a guessed
-// delivery id from another workspace cannot leak data.
+// GetAutopilotDelivery returns one delivery. Callers who may write the
+// autopilot get it in full; everybody else gets the list projection without the
+// body, headers and response, which can carry the sender's secrets.
+// Workspace-scoped via the autopilot lookup; the delivery is then re-checked to
+// belong to that autopilot so a guessed delivery id from another workspace
+// cannot leak data.
 func (h *Handler) GetAutopilotDelivery(w http.ResponseWriter, r *http.Request) {
 	autopilotID := chi.URLParam(r, "id")
 	deliveryID := chi.URLParam(r, "deliveryId")
@@ -231,7 +233,12 @@ func (h *Handler) GetAutopilotDelivery(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, deliveryToResponse(delivery, true))
+	// Judged like can_write on the autopilot: for the member the request acts for.
+	canWrite := false
+	if member, err := h.getWorkspaceMember(r.Context(), h.autopilotActingUserID(r, workspaceID), workspaceID); err == nil {
+		canWrite = h.memberCanWriteAutopilot(r.Context(), autopilot, member)
+	}
+	writeJSON(w, http.StatusOK, deliveryToResponse(delivery, canWrite))
 }
 
 // ReplayAutopilotDelivery creates a NEW queued delivery row from a prior one;

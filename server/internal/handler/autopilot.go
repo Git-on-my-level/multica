@@ -318,8 +318,12 @@ func (h *Handler) triggerToResponse(t db.AutopilotTrigger) AutopilotTriggerRespo
 		resp.Provider = &provider
 		if t.SigningSecret.Valid && t.SigningSecret.String != "" {
 			resp.HasSigningSecret = true
-			hint := signingSecretHint(t.SigningSecret.String)
-			resp.SigningSecretHint = &hint
+			if secret, err := h.openSigningSecret(t.SigningSecret.String); err != nil {
+				slog.Error("autopilot: open signing secret failed", "trigger_id", uuidToString(t.ID), "error", err)
+			} else {
+				hint := signingSecretHint(secret)
+				resp.SigningSecretHint = &hint
+			}
 		}
 		if len(t.EventFilters) > 0 {
 			var filters []WebhookEventFilter
@@ -333,6 +337,30 @@ func (h *Handler) triggerToResponse(t db.AutopilotTrigger) AutopilotTriggerRespo
 		}
 	}
 	return resp
+}
+
+// sealedSigningSecretPrefix marks an autopilot_trigger.signing_secret that is
+// sealed with VCSSecretBox. Rows written before secrets were sealed hold the
+// plaintext and no prefix.
+const sealedSigningSecretPrefix = "enc:"
+
+var errSecretBoxMissing = errors.New("MULTICA_VCS_SECRET_KEY is not configured")
+
+// openSigningSecret returns the plaintext of a stored signing secret. An error
+// must fail the request: an empty secret means "no signature required".
+func (h *Handler) openSigningSecret(stored string) (string, error) {
+	sealed, ok := strings.CutPrefix(stored, sealedSigningSecretPrefix)
+	if !ok {
+		return stored, nil
+	}
+	if h.VCSSecretBox == nil {
+		return "", errSecretBoxMissing
+	}
+	secret, err := h.openVCSSecret(sealed)
+	if err == nil && secret == "" {
+		err = errors.New("sealed signing secret is empty")
+	}
+	return secret, err
 }
 
 // signingSecretHint returns the last 4 characters of the signing secret so a
@@ -2660,7 +2688,17 @@ func (h *Handler) SetAutopilotTriggerSigningSecret(w http.ResponseWriter, r *htt
 
 	param := db.SetAutopilotTriggerSigningSecretParams{ID: triggerUUID}
 	if secret != "" {
-		param.SigningSecret = pgtype.Text{String: secret, Valid: true}
+		if h.VCSSecretBox == nil {
+			writeError(w, http.StatusServiceUnavailable, "signing secrets cannot be stored: set MULTICA_VCS_SECRET_KEY on the server")
+			return
+		}
+		sealed, err := h.sealVCSSecret(secret)
+		if err != nil {
+			slog.Error("autopilot: seal signing secret failed", "trigger_id", uuidToString(triggerUUID), "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to update signing secret")
+			return
+		}
+		param.SigningSecret = pgtype.Text{String: sealedSigningSecretPrefix + sealed, Valid: true}
 	}
 	updated, err := h.Queries.SetAutopilotTriggerSigningSecret(r.Context(), param)
 	if err != nil {

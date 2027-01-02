@@ -27,6 +27,10 @@ cleared_statuses AS (
 ),
 cleared_prs AS (
     DELETE FROM vcs_pull_request WHERE connection_id IN (SELECT target.id FROM target)
+),
+cleared_signed_bodies AS (
+    DELETE FROM webhook_signed_body
+    WHERE source = 'vcs' AND scope_id IN (SELECT target.id::text FROM target)
 )
 DELETE FROM vcs_connection WHERE vcs_connection.id = $1 AND vcs_connection.workspace_id = $2
 `
