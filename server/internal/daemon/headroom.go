@@ -336,6 +336,70 @@ func parseDarwinVMStat(output string, totalBytes uint64) (float64, error) {
 	return clampPct(float64(usedBytes) / float64(totalBytes) * 100.0), nil
 }
 
+// darwinCPUTicks are the kernel's cumulative CPU ticks, summed over all CPUs.
+// The counters are 32 bits wide and wrap within weeks on a many-core host, so
+// only the unsigned difference of two readings means anything.
+type darwinCPUTicks struct {
+	user, system, idle, nice uint32
+}
+
+// busyPctSince returns the share of CPU time spent busy since prev, and false
+// when no tick has passed.
+func (t darwinCPUTicks) busyPctSince(prev darwinCPUTicks) (float64, bool) {
+	busy := uint64(t.user-prev.user) + uint64(t.system-prev.system) + uint64(t.nice-prev.nice)
+	total := busy + uint64(t.idle-prev.idle)
+	if total == 0 {
+		return 0, false
+	}
+	return clampPct(float64(busy) / float64(total) * 100.0), true
+}
+
+// darwinHostStats is one reading of the macOS host counters. usedBytes counts
+// active, wired and compressor pages, as parseDarwinVMStat does.
+type darwinHostStats struct {
+	cpu        darwinCPUTicks
+	load1      float64
+	usedBytes  uint64
+	totalBytes uint64
+}
+
+// newDarwinHeadroomSampler turns host counter readings into utilization. It is
+// built on every platform so its arithmetic is tested on every platform.
+func newDarwinHeadroomSampler(read func() (darwinHostStats, error), numCPU int) HeadroomSampler {
+	if numCPU <= 0 {
+		numCPU = 1
+	}
+	var (
+		mu      sync.Mutex
+		hasPrev bool
+		prev    darwinCPUTicks
+	)
+	return func(context.Context) (HeadroomSample, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		stats, err := read()
+		if err != nil {
+			return HeadroomSample{}, err
+		}
+		if stats.totalBytes == 0 {
+			return HeadroomSample{}, fmt.Errorf("total memory bytes is zero")
+		}
+		// Cold first sample: approximate from the 1-minute load average, as on
+		// Linux, rather than block for a sleep window.
+		cpuPct := clampPct(stats.load1 / float64(numCPU) * 100.0)
+		if hasPrev {
+			if pct, ok := stats.cpu.busyPctSince(prev); ok {
+				cpuPct = pct
+			}
+		}
+		prev, hasPrev = stats.cpu, true
+		return HeadroomSample{
+			CPUPct: cpuPct,
+			RAMPct: clampPct(float64(stats.usedBytes) / float64(stats.totalBytes) * 100.0),
+		}, nil
+	}
+}
+
 func (d *Daemon) currentHeadroom(ctx context.Context) *protocol.RuntimeHeadroom {
 	if d == nil || d.headroomGate == nil {
 		return nil

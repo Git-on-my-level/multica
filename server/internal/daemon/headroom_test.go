@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"errors"
+	"go/parser"
+	"go/token"
 	"io"
 	"log/slog"
 	"net/http"
@@ -143,6 +145,97 @@ Pages occupied by compressor:              500.
 	}
 	if darwinRAM != 50.0 {
 		t.Fatalf("darwinRAM = %v, want 50.0", darwinRAM)
+	}
+}
+
+func TestDarwinHeadroomSamplerMath(t *testing.T) {
+	const gib = 1 << 30
+	var stats darwinHostStats
+	var readErr error
+	sample := newDarwinHeadroomSampler(func() (darwinHostStats, error) { return stats, readErr }, 8)
+	check := func(name string, wantCPU, wantRAM float64) {
+		t.Helper()
+		got, err := sample(context.Background())
+		if err != nil || got.CPUPct != wantCPU || got.RAMPct != wantRAM {
+			t.Fatalf("%s: got %+v, %v; want cpu=%v ram=%v", name, got, err, wantCPU, wantRAM)
+		}
+	}
+
+	// Nothing to compare the first reading with: load average over CPUs. The
+	// idle counter is about to wrap.
+	stats = darwinHostStats{
+		cpu:   darwinCPUTicks{user: 1000, system: 500, idle: 1<<32 - 100, nice: 50},
+		load1: 2, usedBytes: 12 * gib, totalBytes: 16 * gib,
+	}
+	check("cold sample", 25, 75)
+
+	// 200 user + 80 system + 20 nice busy, 700 idle across the wrap.
+	stats.cpu = darwinCPUTicks{user: 1200, system: 580, idle: 600, nice: 70}
+	stats.load1 = 8
+	stats.usedBytes = 4 * gib
+	check("delta across a counter wrap", 30, 25)
+
+	// A failed reading reports the error and keeps the baseline.
+	readErr = errors.New("kern_return 5")
+	if _, err := sample(context.Background()); err == nil {
+		t.Fatal("a failed reading must surface so the gate fails open")
+	}
+	readErr = nil
+	stats.cpu.user += 100
+	check("fully busy since the last good reading", 100, 25)
+
+	// No tick since the last reading.
+	stats.load1 = 4
+	check("no elapsed ticks", 50, 25)
+
+	stats.totalBytes = 0
+	if _, err := sample(context.Background()); err == nil {
+		t.Fatal("an unknown memory size must surface so the gate fails open")
+	}
+}
+
+func TestDarwinHeadroomSamplerBehindGate(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	reads := 0
+	stats := darwinHostStats{usedBytes: 1, totalBytes: 2}
+	var readErr error
+	gate := NewHeadroomGate(DefaultMaxCPUPct, DefaultMaxRAMPct, newDarwinHeadroomSampler(func() (darwinHostStats, error) {
+		reads++
+		return stats, readErr
+	}, 1))
+	gate.now = func() time.Time { return now }
+
+	gate.Evaluate(context.Background())
+	now = now.Add(defaultHeadroomCacheTTL - time.Nanosecond)
+	gate.Evaluate(context.Background())
+	if reads != 1 {
+		t.Fatalf("host counters read %d times within the TTL, want 1", reads)
+	}
+
+	now = now.Add(time.Nanosecond)
+	stats.cpu = darwinCPUTicks{user: 80, idle: 20}
+	if hr := gate.Evaluate(context.Background()); hr.Admitting || hr.CPUPct != 80 || reads != 2 {
+		t.Fatalf("at the CPU ceiling: %+v after %d reads, want not admitting after 2", hr, reads)
+	}
+
+	now = now.Add(defaultHeadroomCacheTTL)
+	readErr = errors.New("kern_return 5")
+	if hr := gate.Evaluate(context.Background()); !hr.Admitting {
+		t.Fatalf("failed reading: %+v, want fail-open", hr)
+	}
+}
+
+// Sampling runs every few seconds for the life of the daemon, so it must not
+// start processes. Read from source, since the file builds only on macOS.
+func TestDarwinHeadroomSamplerStartsNoProcess(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "headroom_darwin.go", nil, parser.ImportsOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, imp := range f.Imports {
+		if imp.Path.Value == `"os/exec"` || imp.Path.Value == `"os"` {
+			t.Errorf("headroom_darwin.go imports %s", imp.Path.Value)
+		}
 	}
 }
 
