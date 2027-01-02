@@ -92,6 +92,7 @@ func TestMain(m *testing.M) {
 	registerListeners(bus, hub)
 	// Same wiring as main.go: HTTP writes through the test server log activity.
 	registerActivityListeners(bus, db.New(pool))
+	registerWorkspaceEventListeners(bus, db.New(pool))
 	emailSvc := service.NewEmailService()
 	emailSvc.SetVerificationCodeSender(func(to, code string) error {
 		integrationSentCodesMu.Lock()
@@ -185,6 +186,11 @@ func setupIntegrationTestFixture(ctx context.Context, pool *pgxpool.Pool) (strin
 }
 
 func cleanupIntegrationTestFixture(ctx context.Context, pool *pgxpool.Pool) error {
+	for _, table := range []string{"workspace_event_outbox", "workspace_event_cursor"} {
+		if _, err := pool.Exec(ctx, `DELETE FROM `+table+` WHERE workspace_id IN (SELECT id FROM workspace WHERE slug = $1)`, integrationTestWorkspaceSlug); err != nil {
+			return err
+		}
+	}
 	if _, err := pool.Exec(ctx, testutil.DeleteWorkspaceBySlug, integrationTestWorkspaceSlug); err != nil {
 		return err
 	}

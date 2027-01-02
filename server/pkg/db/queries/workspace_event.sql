@@ -1,11 +1,43 @@
+-- name: AppendWorkspaceEvent :exec
+-- Takes the workspace write fence (see LockWorkspaceForDelete), so an append
+-- cannot leave rows behind for a deleted workspace. Run it outside any other
+-- transaction: append_workspace_event holds the workspace's cursor row until
+-- commit, which is why migration 9015 dropped the capture triggers.
+WITH live_workspace AS MATERIALIZED (
+    SELECT id FROM workspace WHERE id = sqlc.arg('workspace_id')::uuid FOR KEY SHARE
+)
+SELECT append_workspace_event(
+    live_workspace.id,
+    sqlc.arg('source_id')::text,
+    sqlc.arg('event_type')::text,
+    sqlc.arg('aggregate_kind')::text,
+    sqlc.arg('aggregate_id')::uuid,
+    sqlc.narg('actor_type')::text,
+    sqlc.narg('actor_id')::uuid,
+    sqlc.arg('payload')::jsonb
+)
+FROM live_workspace;
+
 -- name: ListWorkspaceEventsAfter :many
-SELECT id, workspace_id, sequence, source_id, event_type, aggregate_kind,
-       aggregate_id, actor_type, actor_id, occurred_at, payload
-FROM workspace_event_outbox
-WHERE workspace_id = @workspace_id
-  AND sequence > @after_sequence
-  AND (COALESCE(cardinality(@event_types::text[]), 0) = 0 OR event_type = ANY(@event_types::text[]))
-ORDER BY sequence ASC
+-- hidden_project_ids (see projectaccess) hides events by the current project
+-- of their issue. For a viewer with hidden projects, an event whose issue is
+-- gone or unknown is hidden too.
+SELECT event.id, event.workspace_id, event.sequence, event.source_id, event.event_type, event.aggregate_kind,
+       event.aggregate_id, event.actor_type, event.actor_id, event.occurred_at, event.payload
+FROM workspace_event_outbox AS event
+WHERE event.workspace_id = @workspace_id
+  AND event.sequence > @after_sequence
+  AND (COALESCE(cardinality(@event_types::text[]), 0) = 0 OR event.event_type = ANY(@event_types::text[]))
+  AND (sqlc.narg('hidden_project_ids')::uuid[] IS NULL OR EXISTS (
+      SELECT 1 FROM issue AS visible_issue
+      WHERE visible_issue.workspace_id = event.workspace_id
+        AND visible_issue.id = CASE event.aggregate_kind
+            WHEN 'issue' THEN event.aggregate_id
+            WHEN 'comment' THEN (event.payload->>'issue_id')::uuid
+        END
+        AND NOT (COALESCE(visible_issue.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY(sqlc.narg('hidden_project_ids')::uuid[]))
+  ))
+ORDER BY event.sequence ASC
 LIMIT @result_limit;
 
 -- name: GetWorkspaceEventBounds :one

@@ -8,9 +8,13 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/handler"
 	"github.com/multica-ai/multica/server/internal/realtime"
+	"github.com/multica-ai/multica/server/internal/util"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
@@ -480,4 +484,110 @@ func registerListeners(bus *events.Bus, b realtime.Broadcaster, audience ...priv
 		}
 		// Otherwise drop — no global broadcast for non-daemon events without a workspace.
 	})
+}
+
+// maxWorkspaceEventPayloadBytes matches the limit append_workspace_event and
+// the workspace_event_outbox_payload_size check enforce.
+const maxWorkspaceEventPayloadBytes = 65536
+
+// The fields a workspace event records. Titles, descriptions and comment text
+// are left out on purpose: the log outlives edits and deletions, and readers
+// fetch the current object by aggregate_id.
+var (
+	workspaceIssueEventFields   = []string{"number", "status", "priority", "assignee_type", "assignee_id", "parent_issue_id", "project_id"}
+	workspaceCommentEventFields = []string{"issue_id", "type", "parent_id", "source_task_id", "resolved_at"}
+)
+
+// registerWorkspaceEventListeners records issue and comment changes in the
+// durable log behind GET /api/events. Publishers announce after their commit,
+// so each append is its own short transaction and never holds the workspace's
+// cursor row while an issue or task write is open (see migration 9015). A
+// failed append is logged and lost: the change itself has already succeeded.
+func registerWorkspaceEventListeners(bus *events.Bus, queries *db.Queries) {
+	for _, eventType := range []string{
+		protocol.EventIssueCreated,
+		protocol.EventIssueUpdated,
+		protocol.EventCommentCreated,
+		protocol.EventCommentUpdated,
+		protocol.EventCommentDeleted,
+	} {
+		bus.Subscribe(eventType, func(e events.Event) {
+			params, err := workspaceEventParams(e)
+			if err != nil {
+				slog.Warn("workspace event: not recorded", "event_type", e.Type, "workspace_id", e.WorkspaceID, "error", err)
+				return
+			}
+			if err := queries.AppendWorkspaceEvent(context.Background(), params); err != nil {
+				slog.Error("workspace event: append failed", "event_type", e.Type, "workspace_id", e.WorkspaceID, "error", err)
+			}
+		})
+	}
+}
+
+func workspaceEventParams(e events.Event) (db.AppendWorkspaceEventParams, error) {
+	var none db.AppendWorkspaceEventParams
+	workspaceID, err := util.ParseUUID(e.WorkspaceID)
+	if err != nil {
+		return none, fmt.Errorf("workspace id: %w", err)
+	}
+	payload, ok := e.Payload.(map[string]any)
+	if !ok {
+		return none, fmt.Errorf("unexpected payload type %T", e.Payload)
+	}
+	kind, _, _ := strings.Cut(e.Type, ":")
+	source, fields := payload[kind], workspaceIssueEventFields
+	if kind == "comment" {
+		fields = workspaceCommentEventFields
+	}
+	if e.Type == protocol.EventCommentDeleted {
+		source = map[string]any{"id": payload["comment_id"], "issue_id": payload["issue_id"]}
+	}
+	// HTTP handlers publish response structs and services publish maps. Both
+	// have the same JSON names.
+	data, err := json.Marshal(source)
+	if err != nil {
+		return none, err
+	}
+	object := jsonObject(data)
+	var id string
+	if err := json.Unmarshal(object["id"], &id); err != nil {
+		return none, fmt.Errorf("no %s id in payload: %w", kind, err)
+	}
+	aggregateID, err := util.ParseUUID(id)
+	if err != nil {
+		return none, fmt.Errorf("%s id: %w", kind, err)
+	}
+	recorded := map[string]json.RawMessage{}
+	for _, field := range fields {
+		value, ok := object[field]
+		if !ok || string(value) == "null" {
+			continue
+		}
+		if kind == "comment" && field == "type" {
+			field = "comment_type"
+		}
+		recorded[field] = value
+	}
+	body, err := json.Marshal(recorded)
+	if err != nil {
+		return none, err
+	}
+	if len(body) > maxWorkspaceEventPayloadBytes {
+		return none, fmt.Errorf("payload is %d bytes, limit %d", len(body), maxWorkspaceEventPayloadBytes)
+	}
+	// System events have no actor id.
+	actorID, err := util.ParseUUID(e.ActorID)
+	if err != nil {
+		actorID = pgtype.UUID{}
+	}
+	return db.AppendWorkspaceEventParams{
+		WorkspaceID:   workspaceID,
+		SourceID:      uuid.NewString(),
+		EventType:     e.Type,
+		AggregateKind: kind,
+		AggregateID:   aggregateID,
+		ActorType:     pgtype.Text{String: e.ActorType, Valid: e.ActorType != ""},
+		ActorID:       actorID,
+		Payload:       body,
+	}, nil
 }

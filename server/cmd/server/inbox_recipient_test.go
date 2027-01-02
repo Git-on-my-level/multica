@@ -72,3 +72,39 @@ func TestCreateInboxItem_RecipientWorkspace(t *testing.T) {
 		})
 	}
 }
+
+// A guest gets issue notifications only from projects it belongs to.
+func TestCreateInboxItem_GuestProjects(t *testing.T) {
+	fx := workspaceFixture(t)
+	guest := fx.User(t, "Guest", "inbox-query-guest@example.test")
+	fx.Member(t, testWorkspaceID, guest, "guest")
+	own, foreign := fx.Project(t, "Guest project"), fx.Project(t, "Foreign project")
+	fx.InsertNoID(t, "project_member", testutil.Cols{
+		"workspace_id": testWorkspaceID, "project_id": own, "user_id": guest,
+	}, "project_id = $1 AND user_id = $2", own, guest)
+	fx.Cleanup(t, `DELETE FROM inbox_item WHERE recipient_id = $1`, guest)
+	queries := db.New(testPool)
+	for _, tc := range []struct {
+		name    string
+		issue   string
+		allowed bool
+	}{
+		{"own project", fx.Issue(t, "Own", testutil.Cols{"project_id": own}), true},
+		{"foreign project", fx.Issue(t, "Foreign", testutil.Cols{"project_id": foreign}), false},
+		{"no project", fx.Issue(t, "No project"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := queries.CreateInboxItem(context.Background(), db.CreateInboxItemParams{
+				ID: dbid.NewV7(), WorkspaceID: util.MustParseUUID(testWorkspaceID), RecipientType: "member",
+				RecipientID: util.MustParseUUID(guest), IssueID: util.MustParseUUID(tc.issue),
+				Type: "mentioned", Severity: "info", Title: tc.name, Details: emptyDetails,
+			})
+			if tc.allowed && err != nil {
+				t.Fatal(err)
+			}
+			if !tc.allowed && !errors.Is(err, pgx.ErrNoRows) {
+				t.Fatalf("CreateInboxItem error = %v, want pgx.ErrNoRows", err)
+			}
+		})
+	}
+}

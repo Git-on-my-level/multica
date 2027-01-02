@@ -18,6 +18,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/daemonws"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
+	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
@@ -5368,5 +5369,42 @@ func TestDaemonRegister_ProfileUsesStoredRuntimeIdentity(t *testing.T) {
 	dbfx.QueryRow(t, `SELECT provider FROM agent_runtime WHERE profile_id = $1`, profileID).Scan(&provider)
 	if provider != "omp" {
 		t.Fatalf("provider = %q, want stored omp identity", provider)
+	}
+}
+
+// A demotion is announced to daemons and clients right after it commits. The
+// cached membership has to be gone by then, or whoever reacts to the
+// announcement still gets in with the old role.
+func TestMembershipCache_InvalidatedBeforeDemotionIsAnnounced(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	installFreshMembershipCache(t)
+	ctx := context.Background()
+	fx := setupRevocationFixture(t, "membership-cache-demote", "daemon-membership-cache-demote")
+	project := dbfx.Project(t, "Demotion project", testutil.Cols{"workspace_id": fx.WorkspaceID})
+	dbfx.Cleanup(t, `DELETE FROM project_member WHERE project_id = $1`, project)
+
+	h := *testHandler
+	h.Bus = events.New()
+	h.MembershipCache.Set(ctx, fx.TargetUserID, fx.WorkspaceID)
+	announced := 0
+	h.Bus.Subscribe(protocol.EventAgentArchived, func(events.Event) {
+		announced++
+		if h.MembershipCache.Get(ctx, fx.TargetUserID, fx.WorkspaceID) {
+			t.Error("membership is still cached when the demotion is announced")
+		}
+		req := newRequestAsUser(fx.TargetUserID, http.MethodGet, "/api/daemon/workspaces/"+fx.WorkspaceID+"/repos", nil)
+		if h.requireDaemonWorkspaceAccess(httptest.NewRecorder(), req, fx.WorkspaceID) {
+			t.Error("a demoted member still has daemon access when the demotion is announced")
+		}
+	})
+
+	req := withGuestCapability(newRequest(http.MethodPut, "/api/workspaces/"+fx.WorkspaceID+"/members/"+fx.MemberID,
+		map[string]any{"role": "guest", "project_ids": []string{project}}))
+	req = withURLParams(req, "id", fx.WorkspaceID, "memberId", fx.MemberID)
+	testutil.Call(t, h.UpdateMember, req).Want(http.StatusOK)
+	if announced != 1 {
+		t.Fatalf("agent:archived events = %d, want 1", announced)
 	}
 }

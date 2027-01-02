@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/middleware"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -319,4 +322,71 @@ func appendTestWorkspaceEvent(t *testing.T, workspaceID, sourceID, aggregateID s
 		t.Fatalf("append workspace event: %v", err)
 	}
 	return id, sequence
+}
+
+// The event log follows project visibility like every other issue read.
+func TestListWorkspaceEventsHidesPrivateProjects(t *testing.T) {
+	if testPool == nil || testHandler == nil {
+		t.Skip("database unavailable")
+	}
+	f := newPrivateProjectFixture(t)
+	dbfx.Cleanup(t, `DELETE FROM workspace_event_outbox WHERE workspace_id = $1 AND source_id LIKE $2`, testWorkspaceID, f.secretIssue+"%")
+	gone := newTestUUID(t)
+	add := func(kind, id, payload string) {
+		t.Helper()
+		if err := testHandler.Queries.AppendWorkspaceEvent(t.Context(), db.AppendWorkspaceEventParams{
+			WorkspaceID: parseUUID(testWorkspaceID), SourceID: f.secretIssue + ":" + kind + ":" + id, EventType: kind + ":created",
+			AggregateKind: kind, AggregateID: parseUUID(id), Payload: []byte(payload),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bounds, err := testHandler.Queries.GetWorkspaceEventBounds(t.Context(), parseUUID(testWorkspaceID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	add("issue", f.secretIssue, `{}`)
+	add("comment", f.secretComment, `{"issue_id":"`+f.secretIssue+`"}`)
+	add("issue", gone, `{}`)
+	add("issue", f.publicIssue, `{}`)
+
+	for _, tc := range []struct {
+		name, user string
+		want       []string
+	}{
+		{"project member", f.insider, []string{f.secretIssue, f.secretComment, gone, f.publicIssue}},
+		{"other member", f.outsider, []string{f.publicIssue}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var page workspaceEventPage
+			req := asUser(newRequest(http.MethodGet, "/api/events?cursor="+strconv.FormatInt(bounds.MaxSequence, 10), nil), tc.user)
+			testutil.Call(t, inboxWorkspaceHandler(testHandler.ListWorkspaceEvents), req).Want(http.StatusOK).JSON(&page)
+			var got []string
+			for _, event := range page.Events {
+				if strings.HasPrefix(event.SourceID, f.secretIssue) {
+					got = append(got, event.AggregateID)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("events = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// An append that loses the race with a workspace deletion leaves nothing.
+func TestAppendWorkspaceEventSkipsDeletedWorkspace(t *testing.T) {
+	if testPool == nil || testHandler == nil {
+		t.Skip("database unavailable")
+	}
+	workspaceID := newTestUUID(t)
+	if err := testHandler.Queries.AppendWorkspaceEvent(t.Context(), db.AppendWorkspaceEventParams{
+		WorkspaceID: parseUUID(workspaceID), SourceID: "gone", EventType: "issue:updated",
+		AggregateKind: "issue", AggregateID: parseUUID(newTestUUID(t)), Payload: []byte(`{}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := dbfx.Count(t, `SELECT (SELECT count(*) FROM workspace_event_outbox WHERE workspace_id = $1) + (SELECT count(*) FROM workspace_event_cursor WHERE workspace_id = $1)`, workspaceID); n != 0 {
+		t.Fatalf("append to a missing workspace left %d rows", n)
+	}
 }

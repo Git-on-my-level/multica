@@ -452,6 +452,10 @@ func (h *Handler) revokeMember(ctx context.Context, workspaceID, userID, memberI
 	if err := tx.Commit(ctx); err != nil {
 		return empty, err
 	}
+	// Before anything below or in the caller announces the revocation: a
+	// daemon that reacts to it must not get in on the cached membership. The
+	// change is committed, so a caller that gave up does not stop this.
+	h.MembershipCache.Invalidate(context.WithoutCancel(ctx), uuidToString(userID), uuidToString(workspaceID))
 	limitAdmission.record(ctx)
 	// After commit, like publishRevocation: admins are told about what is
 	// still waiting only once the cancellations are final.

@@ -300,3 +300,48 @@ func TestNotification_CommentMentionAutoSubscribesFromSubsequentCommentsOnly(t *
 		t.Fatal("expected opted-out user to stay unsubscribed")
 	}
 }
+
+// @all reaches a guest only on issues in the guest's own projects: elsewhere
+// it gets neither the row nor the realtime event.
+func TestNotification_MentionAllFollowsGuestProjects(t *testing.T) {
+	fx := workspaceFixture(t)
+	guest := fx.User(t, "Guest", "mention-all-guest@example.test")
+	fx.Member(t, testWorkspaceID, guest, "guest")
+	own, foreign := fx.Project(t, "Guest project"), fx.Project(t, "Foreign project")
+	fx.InsertNoID(t, "project_member", testutil.Cols{
+		"workspace_id": testWorkspaceID, "project_id": own, "user_id": guest,
+	}, "project_id = $1 AND user_id = $2", own, guest)
+	for _, tc := range []struct {
+		name string
+		cols testutil.Cols
+		want int
+	}{
+		{"own project", testutil.Cols{"project_id": own}, 1},
+		{"foreign project", testutil.Cols{"project_id": foreign}, 0},
+		{"no project", testutil.Cols{}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issueID := fx.Issue(t, "Mention all", tc.cols)
+			commentID := fx.Comment(t, issueID, "Original comment")
+			fx.Cleanup(t, `DELETE FROM inbox_item WHERE issue_id = $1`, issueID)
+			bus := events.New()
+			registerNotificationListeners(bus, testPool)
+			pushed := 0
+			bus.Subscribe(protocol.EventInboxNew, func(e events.Event) {
+				if e.Payload.(map[string]any)["item"].(map[string]any)["recipient_id"] == guest {
+					pushed++
+				}
+			})
+			bus.Publish(events.Event{
+				Type: protocol.EventCommentCreated, WorkspaceID: testWorkspaceID, ActorType: "member", ActorID: testUserID,
+				Payload: map[string]any{
+					"issue_id": issueID, "issue_title": "Mention all", "issue_status": "todo",
+					"comment": handler.CommentResponse{ID: commentID, IssueID: issueID, AuthorType: "member", AuthorID: testUserID, Content: "[@All](mention://all/all)"},
+				},
+			})
+			if rows := fx.Count(t, `SELECT count(*) FROM inbox_item WHERE issue_id = $1 AND recipient_id = $2`, issueID, guest); rows != tc.want || pushed != tc.want {
+				t.Errorf("guest got %d rows and %d inbox:new events, want %d of each", rows, pushed, tc.want)
+			}
+		})
+	}
+}
