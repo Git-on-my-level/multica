@@ -47,6 +47,39 @@ func TestDaemonTokenCache_SetGetInvalidate(t *testing.T) {
 	}
 }
 
+// A lookup that read the token before its revocation committed must not
+// re-cache it after Invalidate, whichever write lands first.
+func TestDaemonTokenCache_StaleFillCannotOutliveInvalidate(t *testing.T) {
+	rdb := newRedisTestClient(t)
+	c := NewDaemonTokenCache(rdb)
+	ctx := context.Background()
+	id := DaemonTokenIdentity{WorkspaceID: "ws-uuid", DaemonID: "daemon-1"}
+
+	// The stale fill lands after the revocation.
+	c.Invalidate(ctx, "hash-A")
+	c.Set(ctx, "hash-A", id, AuthCacheTTL)
+	if got, ok := c.Get(ctx, "hash-A"); ok {
+		t.Fatalf("a fill after Invalidate must not re-cache the token, got %+v", got)
+	}
+
+	// The stale fill lands before the revocation.
+	c.Set(ctx, "hash-B", id, AuthCacheTTL)
+	c.Invalidate(ctx, "hash-B")
+	if got, ok := c.Get(ctx, "hash-B"); ok {
+		t.Fatalf("Invalidate must replace an earlier fill, got %+v", got)
+	}
+
+	for _, hash := range []string{"hash-A", "hash-B"} {
+		ttl, err := rdb.TTL(ctx, daemonTokenCacheKey(hash)).Result()
+		if err != nil {
+			t.Fatalf("TTL: %v", err)
+		}
+		if ttl <= 0 || ttl > AuthCacheTTL {
+			t.Fatalf("%s revoked marker TTL = %v, want within (0, %v]", hash, ttl, AuthCacheTTL)
+		}
+	}
+}
+
 func TestDaemonTokenCache_TTL(t *testing.T) {
 	rdb := newRedisTestClient(t)
 	c := NewDaemonTokenCache(rdb)

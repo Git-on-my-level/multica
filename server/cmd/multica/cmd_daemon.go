@@ -843,8 +843,8 @@ func waitForDaemonStartup(waitCh <-chan error, pid int, profile string, startupT
 		hctx, hcancel := context.WithTimeout(context.Background(), 2*time.Second)
 		health := checkDaemonHealthOnPort(hctx, record.Port)
 		hcancel()
-		// Only this child's responses can establish readiness or earn the
-		// slow-start grace period. Keep the last verified status if a later
+		// Only this child's responses can establish readiness or be reported
+		// as a slow start. Keep the last verified status if a later
 		// probe fails or the port answers for a different daemon.
 		if health["profile"] != profile || health["pid"] != float64(pid) {
 			continue
@@ -858,8 +858,7 @@ func waitForDaemonStartup(waitCh <-chan error, pid int, profile string, startupT
 		}
 	}
 	if lastStatus == "starting" {
-		fmt.Fprintf(os.Stderr, "Daemon is still starting after %s (%s, pid %d). Check logs:\n  %s\n", startupTimeout, describeProfile(profile), pid, logs.logPath)
-		return false, nil
+		return false, fmt.Errorf("daemon is still starting after %s (%s, pid %d). Check logs:\n  %s", startupTimeout, describeProfile(profile), pid, logs.logPath)
 	}
 
 	return false, fmt.Errorf("daemon startup timed out after %s without a matching health response. Check logs:\n  %s\n  %s (crash output)", startupTimeout, logs.logPath, logs.errLogPath)
