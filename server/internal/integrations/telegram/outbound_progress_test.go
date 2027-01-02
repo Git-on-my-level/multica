@@ -209,6 +209,41 @@ func TestOutboundShowsToolStepsUnderTheStreamedText(t *testing.T) {
 	}
 }
 
+// One report carries everything the agent did since the last one. Each message
+// counts as it would on its own, and a restricted agent's arguments stay out.
+func TestOutboundStreamsEveryMessageOfABatch(t *testing.T) {
+	for _, tc := range []struct {
+		restricted bool
+		step       string
+	}{{false, "📖 Reading server/main.go"}, {true, "📖 Reading a file"}} {
+		h := newProgressHarness(t, channel.ChatTypeP2P)
+		h.text("Looking.")
+		h.openEditSlot()
+		h.o.handleTaskMessage(events.Event{
+			TaskID: h.taskID, ChatSessionID: telegramTestEvent().ChatSessionID, Type: protocol.EventTaskMessage,
+			ToolDetailsRestricted: tc.restricted,
+			Payload: protocol.TaskMessageBatchPayload{TaskID: h.taskID, Messages: []protocol.TaskMessagePayload{
+				{TaskID: h.taskID, Seq: 2, Type: "text", Content: " Found it."},
+				{TaskID: h.taskID, Seq: 3, Type: "tool_use", Tool: "Read", Input: map[string]any{"file_path": "server/main.go"}},
+				{TaskID: h.taskID, Seq: 4, Type: "tool_result", Tool: "Read", Output: "package main"},
+			}},
+		})
+		// The batch's first message takes the open edit slot and the step
+		// follows in the deferred push.
+		want := "<p>Looking. Found it.</p><blockquote>" + tc.step + "</blockquote>"
+		deadline := time.Now().Add(arrivalTimeout)
+		var got string
+		for got != want && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+			sent := h.sent()
+			got = clockless(sent[len(sent)-1].text)
+		}
+		if got != want {
+			t.Errorf("restricted=%v: reply = %q, want %q", tc.restricted, got, want)
+		}
+	}
+}
+
 // Many agents start with a tool call and write nothing until the end. The
 // first step opens the reply, so the chat is not empty for the whole run.
 func TestOutboundOpensTheReplyOnTheFirstToolStep(t *testing.T) {

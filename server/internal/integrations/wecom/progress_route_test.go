@@ -588,3 +588,30 @@ func TestARelayWithNoProgressSinkSaysSoOnce(t *testing.T) {
 		t.Errorf("a relay with a sink attached warned that nothing shows progress:\n%s", buf.String())
 	}
 }
+
+// A batch is one report: the last message the bubble shows stands for it, and
+// a batch with none is not progress.
+func TestProgressSeqOfABatch(t *testing.T) {
+	t.Parallel()
+	message := func(seq int, kind string) protocol.TaskMessagePayload {
+		return protocol.TaskMessagePayload{TaskID: "task-1", Seq: seq, Type: kind}
+	}
+	for _, tc := range []struct {
+		name     string
+		messages []protocol.TaskMessagePayload
+		seq      int32
+		ok       bool
+	}{
+		{"steps before a result", []protocol.TaskMessagePayload{message(4, "thinking"), message(5, "tool_use"), message(6, "tool_result")}, 5, true},
+		{"nothing to show", []protocol.TaskMessagePayload{message(4, "text"), message(5, "tool_result")}, 0, false},
+		{"empty", nil, 0, false},
+	} {
+		batch := protocol.TaskMessageBatchPayload{TaskID: "task-1", Messages: tc.messages}
+		if seq, ok := progressSeqOf(batch); seq != tc.seq || ok != tc.ok {
+			t.Errorf("%s: got %d, %v; want %d, %v", tc.name, seq, ok, tc.seq, tc.ok)
+		}
+		if id := taskIDFromEvent(events.Event{Payload: batch}); id != "task-1" {
+			t.Errorf("%s: task id = %q", tc.name, id)
+		}
+	}
+}

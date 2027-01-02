@@ -405,15 +405,17 @@ type ChatQuickActionsPayload struct {
 // TaskMessagePayload represents a single agent execution message (tool call, text, etc.)
 type TaskMessagePayload struct {
 	// CallID is an opaque tool-call identity scoped to one backend execution.
-	CallID  string         `json:"call_id,omitempty"`
-	TaskID  string         `json:"task_id"`
-	IssueID string         `json:"issue_id,omitempty"`
-	Seq     int            `json:"seq"`
-	Type    string         `json:"type"`              // "text", "thinking", "tool_use", "tool_result", "error", "notice"
-	Tool    string         `json:"tool,omitempty"`    // tool name for tool_use/tool_result
-	Content string         `json:"content,omitempty"` // text content
-	Input   map[string]any `json:"input,omitempty"`   // tool input (tool_use only)
-	Output  string         `json:"output,omitempty"`  // tool output (tool_result only)
+	CallID  string `json:"call_id,omitempty"`
+	TaskID  string `json:"task_id"`
+	IssueID string `json:"issue_id,omitempty"`
+	// ChatSessionID is set on the live stream of a chat run only.
+	ChatSessionID string         `json:"chat_session_id,omitempty"`
+	Seq           int            `json:"seq"`
+	Type          string         `json:"type"`              // "text", "thinking", "tool_use", "tool_result", "error", "notice"
+	Tool          string         `json:"tool,omitempty"`    // tool name for tool_use/tool_result
+	Content       string         `json:"content,omitempty"` // text content
+	Input         map[string]any `json:"input,omitempty"`   // tool input (tool_use only)
+	Output        string         `json:"output,omitempty"`  // tool output (tool_result only)
 	// OutputTruncated reports whether Output is the whole tool output that ran
 	// (tool_result only). Tri-state: omitted means no daemon ever measured this
 	// record — historical rows and older installed daemons — which clients must
@@ -440,6 +442,31 @@ func (p TaskMessagePayload) WithoutToolDetails() TaskMessagePayload {
 	p.OutputTruncated = nil
 	p.DetailsHidden = true
 	return p
+}
+
+// TaskMessageBatchPayload is the task:message payload of a report that
+// persisted several messages. They share one run, so its identity is stated
+// once at the top level, under the same keys a single TaskMessagePayload uses:
+// everything that routes or filters a frame by run or issue reads it there.
+type TaskMessageBatchPayload struct {
+	TaskID        string `json:"task_id"`
+	IssueID       string `json:"issue_id,omitempty"`
+	ChatSessionID string `json:"chat_session_id,omitempty"`
+	// Messages are in seq order.
+	Messages []TaskMessagePayload `json:"messages"`
+}
+
+// TaskMessagePayloads returns the messages a task:message payload carries, in
+// seq order: one for a TaskMessagePayload, all of them for a
+// TaskMessageBatchPayload, none for anything else.
+func TaskMessagePayloads(payload any) []TaskMessagePayload {
+	switch p := payload.(type) {
+	case TaskMessagePayload:
+		return []TaskMessagePayload{p}
+	case TaskMessageBatchPayload:
+		return p.Messages
+	}
+	return nil
 }
 
 // DaemonRegisterPayload is sent from daemon to server on connection.

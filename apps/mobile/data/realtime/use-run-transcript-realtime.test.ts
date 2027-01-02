@@ -133,6 +133,17 @@ describe("run transcript cache lifecycle", () => {
     await expectRows([1, 2, 3]);
   });
 
+  it("appends a batch for this run and ignores another run's", async () => {
+    const ws = connect();
+    open();
+    await expectRows([1]);
+    const messages = [message(2), message(3)];
+    ws.emit("task:message", { task_id: "other-task", issue_id: issueId, messages });
+    await expectRows([1]);
+    ws.emit("task:message", { task_id: taskId, issue_id: issueId, messages });
+    await expectRows([1, 2, 3]);
+  });
+
   it.each(["task:completed", "task:failed", "task:cancelled", "reconnect"])(
     "backfills messages and run metadata on %s", async (event) => {
       const ws = connect();

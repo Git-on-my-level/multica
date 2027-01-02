@@ -642,6 +642,22 @@ describe("appendTaskMessage", () => {
     }
   });
 
+  it("writes a batch once, in order, keeping full copies and known rows", () => {
+    const qc = new QueryClient();
+    appendTaskMessage(qc, hidden);
+    const write = vi.spyOn(qc, "setQueryData");
+    appendTaskMessage(qc, {
+      task_id: "task-1",
+      messages: [call({ seq: 3 }), call({ seq: 1 }), call()],
+    });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(cached(qc)).toEqual([call({ seq: 1 }), call(), call({ seq: 3 })]);
+
+    const before = cached(qc);
+    appendTaskMessage(qc, { task_id: "task-1", messages: [hidden, call({ seq: 3 })] });
+    expect(cached(qc)).toBe(before);
+  });
+
   it("ignores a repeat of a seq it already has", () => {
     const qc = new QueryClient();
     appendTaskMessage(qc, call());

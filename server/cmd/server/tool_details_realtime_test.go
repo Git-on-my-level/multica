@@ -223,6 +223,64 @@ func TestRestrictedAgentsProseTakesTheOrdinaryRoute(t *testing.T) {
 	}
 }
 
+// Prose reported together with a tool call travels in the same frames: the
+// workspace gets one, with the call stripped and the prose whole.
+func TestRestrictedBatchIsStrippedIntoOneFrame(t *testing.T) {
+	bus := events.New()
+	fb := &fakeBroadcaster{}
+	registerListeners(bus, fb)
+
+	e := restrictedToolEvent("")
+	call := e.Payload.(protocol.TaskMessagePayload)
+	batch := protocol.TaskMessageBatchPayload{TaskID: "task-1", Messages: []protocol.TaskMessagePayload{
+		{TaskID: "task-1", Seq: 1, Type: "text", Content: "reading the config"},
+		call,
+		{TaskID: "task-1", Seq: 3, Type: "tool_result", Tool: "Bash", Output: "Host secret"},
+	}}
+	e.Payload = batch
+	bus.Publish(e)
+
+	decode := func(frame []byte) []protocol.TaskMessagePayload {
+		t.Helper()
+		var msg struct {
+			Payload protocol.TaskMessageBatchPayload `json:"payload"`
+		}
+		if err := json.Unmarshal(frame, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Payload.TaskID != "task-1" || len(msg.Payload.Messages) != 3 {
+			t.Fatalf("frame = %s, want the whole batch", frame)
+		}
+		return msg.Payload.Messages
+	}
+	if len(fb.workspaceCalls) != 1 {
+		t.Fatalf("workspace frames = %d, want 1", len(fb.workspaceCalls))
+	}
+	got := decode(fb.workspaceCalls[0].msg)
+	if got[0].Content != "reading the config" || got[0].DetailsHidden {
+		t.Errorf("prose was changed: %+v", got[0])
+	}
+	for _, m := range got[1:] {
+		if !m.DetailsHidden || m.Input != nil || m.Output != "" || m.Tool != "Bash" {
+			t.Errorf("workspace got %+v, want the call without its details", m)
+		}
+	}
+	frames := memberFrames(fb)
+	if len(fb.scopeCalls) != 2 || len(frames) != 2 {
+		t.Fatalf("member frames = %d, want one per reader", len(fb.scopeCalls))
+	}
+	for who, frame := range frames {
+		got := decode(frame)
+		if got[1].DetailsHidden || got[1].Input["command"] == nil || got[2].Output != "Host secret" {
+			t.Errorf("%s may read the calls but got %+v", who, got)
+		}
+	}
+	// Other subscribers hold the same payload.
+	if batch.Messages[1].Input == nil || batch.Messages[2].Output == "" {
+		t.Error("stripping changed the published payload")
+	}
+}
+
 func TestRestrictedToolCallOnMemberPrivateEventGoesOnlyToOwner(t *testing.T) {
 	for _, tc := range []struct {
 		owner string

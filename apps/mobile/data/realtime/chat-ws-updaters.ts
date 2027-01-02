@@ -24,6 +24,7 @@ import {
   enqueuePendingChatTask,
   removePendingChatTask,
 } from "@multica/core/chat/pending";
+import { taskMessagePayloads } from "@multica/core/chat/task-message-payloads";
 import type {
   ChatDonePayload,
   ChatMessage,
@@ -32,6 +33,7 @@ import type {
   ChatSession,
   ChatSessionDeletedPayload,
   SendChatMessageResponse,
+  TaskMessageEventPayload,
   TaskMessagePayload,
   TaskQueuedPayload,
   TaskRunningPayload,
@@ -351,7 +353,8 @@ export function reconcileAcceptedChatSend(
 // Task messages (live timeline, keyed by taskId)
 
 /**
- * Append a `task:message` payload into the per-task timeline cache.
+ * Append a `task:message` payload, one message or a batch, into the per-task
+ * timeline cache in one write.
  *
  * - De-dupes on `seq` (server may re-emit on flaky network). A reader of a
  *   restricted agent's tool details gets both the stripped and the full copy
@@ -369,15 +372,23 @@ export function reconcileAcceptedChatSend(
  */
 export function appendTaskMessage(
   qc: QueryClient,
-  payload: TaskMessagePayload,
+  payload: TaskMessageEventPayload,
 ) {
+  const incoming = taskMessagePayloads(payload);
+  if (incoming.length === 0) return;
   qc.setQueryData<TaskMessagePayload[]>(
     chatKeys.taskMessages(payload.task_id),
     (old = []) => {
-      const index = old.findIndex((m) => m.seq === payload.seq);
-      if (index === -1) return [...old, payload].sort((a, b) => a.seq - b.seq);
-      if (!old[index]!.details_hidden || payload.details_hidden) return old;
-      return old.map((m, i) => (i === index ? payload : m));
+      const bySeq = new Map(old.map((m) => [m.seq, m]));
+      let changed = false;
+      for (const message of incoming) {
+        const known = bySeq.get(message.seq);
+        if (known && (!known.details_hidden || message.details_hidden)) continue;
+        bySeq.set(message.seq, message);
+        changed = true;
+      }
+      if (!changed) return old;
+      return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
     },
   );
 }

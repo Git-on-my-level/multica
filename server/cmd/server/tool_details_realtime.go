@@ -11,34 +11,54 @@ import (
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
-// restrictedToolMessage returns the tool call e carries when it comes from an
+// carriesRestrictedToolDetails reports whether e holds a tool call from an
 // agent that restricts its tool details. Prose and reasoning from the same
-// agent are not tool details and take the ordinary route.
-func restrictedToolMessage(e events.Event) (protocol.TaskMessagePayload, bool) {
+// agent are not tool details and take the ordinary route, unless they were
+// reported in one batch with a tool call.
+func carriesRestrictedToolDetails(e events.Event) bool {
 	if !e.ToolDetailsRestricted || e.Type != protocol.EventTaskMessage {
-		return protocol.TaskMessagePayload{}, false
+		return false
 	}
-	payload, ok := e.Payload.(protocol.TaskMessagePayload)
-	if !ok || (payload.Type != "tool_use" && payload.Type != "tool_result") {
-		return protocol.TaskMessagePayload{}, false
+	for _, m := range protocol.TaskMessagePayloads(e.Payload) {
+		if m.Type == "tool_use" || m.Type == "tool_result" {
+			return true
+		}
 	}
-	return payload, true
+	return false
 }
 
-// sendRestrictedToolMessage delivers a tool call whose input and output only
+// withoutToolDetails returns a task:message payload of the same shape with
+// every tool call stripped. The event's own payload is shared with the other
+// subscribers and is left as it is.
+func withoutToolDetails(payload any) any {
+	switch p := payload.(type) {
+	case protocol.TaskMessagePayload:
+		return p.WithoutToolDetails()
+	case protocol.TaskMessageBatchPayload:
+		stripped := make([]protocol.TaskMessagePayload, len(p.Messages))
+		for i, m := range p.Messages {
+			stripped[i] = m.WithoutToolDetails()
+		}
+		p.Messages = stripped
+		return p
+	}
+	return nil
+}
+
+// sendRestrictedToolMessage delivers tool calls whose input and output only
 // e.ToolDetailReaders may read, to the same people the ordinary route would.
 // A chat's creator and a private project's audience each get the one frame
 // they may read through their own member scope. A run the whole workspace
 // sees goes to the workspace without its details, and its readers also get
 // the whole call: their clients keep it over the stripped copy of the same
 // seq, which costs a handful of extra frames rather than one per member.
-func sendRestrictedToolMessage(b realtime.Broadcaster, e events.Event, payload protocol.TaskMessagePayload, audience privateProjectAudience) {
-	full, err := taskMessageFrame(e, payload)
+func sendRestrictedToolMessage(b realtime.Broadcaster, e events.Event, audience privateProjectAudience) {
+	full, err := taskMessageFrame(e, e.Payload)
 	if err != nil {
 		slog.Error("failed to marshal event", "event_type", e.Type, "error", err)
 		return
 	}
-	stripped, err := taskMessageFrame(e, payload.WithoutToolDetails())
+	stripped, err := taskMessageFrame(e, withoutToolDetails(e.Payload))
 	if err != nil {
 		slog.Error("failed to marshal event", "event_type", e.Type, "error", err)
 		return
@@ -111,6 +131,6 @@ func sendRestrictedToolMessage(b realtime.Broadcaster, e events.Event, payload p
 	b.BroadcastToWorkspace(e.WorkspaceID, stripped)
 }
 
-func taskMessageFrame(e events.Event, payload protocol.TaskMessagePayload) ([]byte, error) {
+func taskMessageFrame(e events.Event, payload any) ([]byte, error) {
 	return json.Marshal(map[string]any{"type": e.Type, "payload": payload, "actor_id": e.ActorID, "actor_type": e.ActorType})
 }

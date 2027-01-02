@@ -425,6 +425,17 @@ export interface TaskMessagePayload {
   details_hidden?: boolean;
 }
 
+/** Several messages of one run, persisted by one report, in `seq` order. */
+export interface TaskMessageBatchPayload {
+  task_id: string;
+  issue_id?: string;
+  chat_session_id?: string;
+  messages: TaskMessagePayload[];
+}
+
+/** What a `task:message` event carries; read it with `taskMessagePayloads`. */
+export type TaskMessageEventPayload = TaskMessagePayload | TaskMessageBatchPayload;
+
 export interface TaskQueuedPayload {
   task_id: string;
   agent_id: string;
@@ -793,7 +804,7 @@ export interface WSEventPayloadMap {
   "task:completed": TaskCompletedPayload;
   "task:owner_completed": TaskOwnerCompletedPayload;
   "task:failed": TaskFailedPayload;
-  "task:message": TaskMessagePayload;
+  "task:message": TaskMessageEventPayload;
   "task:cancelled": TaskCancelledPayload;
   "task:progress": unknown;
   "task:usage": TaskUsageUpdatedPayload;

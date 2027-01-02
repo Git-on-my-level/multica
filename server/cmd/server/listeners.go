@@ -355,8 +355,8 @@ func registerListeners(bus *events.Bus, b realtime.Broadcaster, audience ...priv
 			return
 		}
 
-		if payload, ok := restrictedToolMessage(e); ok {
-			sendRestrictedToolMessage(b, e, payload, projectAudience)
+		if carriesRestrictedToolDetails(e) {
+			sendRestrictedToolMessage(b, e, projectAudience)
 			return
 		}
 

@@ -147,6 +147,32 @@ describe("useRealtimeSync — task:message fanout guards (MUL-6396)", () => {
     release();
   });
 
+  it("writes a batched frame once and coalesces the batches that follow it", () => {
+    const handler = mount();
+    const release = holdTimeline(HELD_TASK);
+    const writes = vi.spyOn(qc, "setQueryData");
+    const batch = (taskId: string, ...seqs: number[]) => ({
+      task_id: taskId,
+      issue_id: "issue-1",
+      messages: seqs.map((seq) => msg(taskId, seq)),
+    });
+
+    handler(batch(UNHELD_TASK, 1, 2));
+    expect(writes).not.toHaveBeenCalled();
+
+    handler(batch(HELD_TASK, 1, 2, 3));
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(cached(qc, HELD_TASK)?.map((m) => m.seq)).toEqual([1, 2, 3]);
+
+    handler(batch(HELD_TASK, 4, 5));
+    handler(msg(HELD_TASK, 6));
+    handler(batch(HELD_TASK, 7, 8));
+    vi.advanceTimersByTime(FLUSH_MS);
+    expect(writes).toHaveBeenCalledTimes(2);
+    expect(cached(qc, HELD_TASK)?.map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    release();
+  });
+
   it("flushes on a fixed window rather than being starved by a continuous stream", () => {
     const handler = mount();
     const release = holdTimeline(HELD_TASK);

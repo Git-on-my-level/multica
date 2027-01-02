@@ -493,7 +493,9 @@ func (m *TypingIndicatorManager) writeProgress(ctx context.Context, sessionID pg
 }
 
 // progressSeqOf reads what the subscriber needs off a task:message payload: its
-// seq, and whether it is a kind the bubble shows at all (stepFromMessage).
+// seq, and whether it is a kind the bubble shows at all (stepFromMessage). A
+// batch answers with its last such message: a read takes every row past what is
+// already shown, so the lane would merge the rest into that one anyway.
 // Typed in-process or in its map form after a serialization round trip (where
 // a JSON number arrives as float64).
 func progressSeqOf(payload any) (int32, bool) {
@@ -509,6 +511,13 @@ func progressSeqOf(payload any) (int32, bool) {
 			return 0, false
 		}
 		msgType, seq = p.Type, p.Seq
+	case protocol.TaskMessageBatchPayload:
+		for i := len(p.Messages) - 1; i >= 0; i-- {
+			if last, ok := progressSeqOf(p.Messages[i]); ok {
+				return last, true
+			}
+		}
+		return 0, false
 	case map[string]any:
 		msgType, _ = p["type"].(string)
 		if f, ok := p["seq"].(float64); ok {
